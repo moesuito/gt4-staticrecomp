@@ -3430,3 +3430,25 @@ compatibility pin (executable, target, disc, renderer, settings); a disposable d
 an uninterrupted run at the same guest boundary; a coordinated capture boundary (EE, VU and GS workers fenced, GPU work finished,
 in-flight card and disc I/O settled); a CoreGS 2.0 logical state independent of Vulkan handles (the external GS process separate
 or excluded); then the launcher's save and resume flow. Effort is not measured. Starts only on the owner's word after 1.3.0.
+
+## Contributed from a fork: disc overlays (task number to be assigned by the maintainer)
+
+🧪 Waiting for owner test. docs/fork/DISC-OVERLAY.md. Byte ranges laid over the player's disc as the game reads it, and
+data of another of the player's discs added after its end, without writing or copying any image (`native/disc_overlay.*`,
+laid in `open_window` before the runtime boots). One overlay per feature (`GT4_DISC_OVERLAY*`); each record and source is
+checked against the player's disc, and anything that does not match leaves the disc as it is. Used by the Spec II LAN
+menus and the Spec II course movies. Checks: CTest `native_disc_overlay`.
+
+## Contributed from a fork: Spec II course movies (task number to be assigned by the maintainer)
+
+🧪 Waiting for owner test. docs/fork/COURSE-MOVIES.md. Builds on the disc overlays entry. A launcher option (off by
+default) gives Spec II's Course Select the course movies of the player's Gran Turismo 4 and of the asset discs
+(Settings > Games: Gran Turismo 4 of any region or Tourist Trophy, linked for assets only, not playable): a disc overlay
+adds the movies after the end of the Spec II image, read from those images, and rewrites Spec II's `GT4.VOL` catalogue so `mpeg/main`
+lists them (`gt4l_disc::spec2_movies`). No image is written or copied. A PAL disc's movies (640x512 at 25 fps, which
+stop Spec II's player) are left out until converted: "Convert for Spec II" re-encodes them with ffmpeg, a separate GPL program
+never bundled (one the player has, or a pinned build downloaded only when asked, SHA-256 checked; `gt4l_disc::pal_movies`,
+`pss`). One more option (off by default) opens Spec II and Gran Turismo 4 (NTSC) with the European opening from a converted
+PAL disc and gives them the 32 songs only the PAL disc has (`gt4l_disc::mads`). Checks: unit tests of the catalogue pages, index and rebuild, the asset
+disc list, the movie layout; an ignored test on real images. Confirmed in game with GT4 NTSC and with converted Tourist
+Trophy movies as source.

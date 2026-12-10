@@ -2,15 +2,21 @@
 //! `CORE.GT4` extraction, the ELF rebuild (a port of `scripts/ee_producer.py`) and the prepared folder.
 //! No UI here; the launcher runs [`setup::run`] on a worker thread and shows its progress.
 
+pub mod asset_discs;
 pub mod cnf;
 pub mod elf;
 pub mod identify;
 pub mod iso;
+pub mod mads;
+pub mod media_pack;
+pub mod pal_movies;
 pub mod pins;
+pub mod pss;
 pub mod setup;
 pub mod spec2;
 pub mod spec2_elf;
 pub mod spec2_pins;
+pub mod spec2_movies;
 pub mod testing;
 
 pub use identify::{DiscGame, Identified};

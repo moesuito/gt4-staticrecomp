@@ -300,6 +300,26 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "on",
         connected: true,
     },
+    SettingDef {
+        id: "spec2_course_movies",
+        page: Page::General,
+        group: "Spec II",
+        title: "Course movies in Spec II",
+        info: "On, Spec II's Course Select plays each course's movie, read from your Gran Turismo 4 disc image set up in the launcher and from the asset discs in Settings > Games. No disc image is changed or copied. Off, the course preview stays still, as on the Spec II disc.",
+        kind: TOGGLE,
+        default: "off",
+        connected: true,
+    },
+    SettingDef {
+        id: "pal_extras",
+        page: Page::General,
+        group: "Asset discs",
+        title: "PAL opening and music",
+        info: "On, the European Gran Turismo 4's opening (another song) and the 32 songs only that disc has, in place of the game's own race and photo music, in Gran Turismo 4 and in Spec II (both keep their track list, so some songs come round more than once). Both are read from a PAL Gran Turismo 4 asset disc (Settings > Games); the opening once its movies are converted. No disc image is changed or copied. Off, or without that disc, each game keeps its own.",
+        kind: TOGGLE,
+        default: "off",
+        connected: true,
+    },
 ];
 
 /// Settings that earlier launchers stored and that are now fixed (owner, 2026-10-21). A value of one of these in

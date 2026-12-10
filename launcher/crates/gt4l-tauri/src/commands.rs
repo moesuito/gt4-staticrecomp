@@ -434,6 +434,24 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
         extra.push(("SDL_GAMECONTROLLERCONFIG_FILE".into(), mappings.display().to_string()));
     }
     if game.id == games::GT4.id {
+        // Fork: the PAL opening and music for Gran Turismo 4 too (`pal_extras`, `gt4l_disc::spec2_movies::gt4_overlay_bytes`),
+        // read from the asset discs (a PAL disc and its converted movies) through a disc overlay.
+        if state.config.settings.is_on("pal_extras") {
+            let wants = gt4l_disc::spec2_movies::Wants { courses: false, intro: true, music: true };
+            let sources = overlay_sources(&state, false);
+            let overlay = if sources.is_empty() {
+                Err("no asset disc linked".to_string())
+            } else {
+                gt4l_disc::spec2_movies::ensure_gt4_overlay(&disc, &sources, &dirs.prepared(), wants)
+            };
+            match overlay {
+                Ok(overlay) => {
+                    state::log(&dirs, &format!("PAL opening and music: on ({})", overlay.display()));
+                    extra.push(("GT4_DISC_OVERLAY_PAL".into(), overlay.display().to_string()));
+                }
+                Err(error) => state::log_warn(&dirs, &format!("PAL opening and music: off for this session ({error})")),
+            }
+        }
         let ra_cfg = gt4l_core::retroachievements::RaConfig::load(&state.user_dirs.retroachievements_file());
         for (key, value) in ra_cfg.launch_environment(&dirs.retroachievements_cache(), language) {
             extra.push((key, value.to_string_lossy().into_owned()));
@@ -442,6 +460,34 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
         // For Spec II force RA off after inherited GT4_RA_* values are removed; do not send its process credentials,
         // original-game hash or enabled RA options. Native target guard stays intact.
         extra.push(("GT4_RA_ENABLED".into(), "0".into()));
+        // Fork: Spec II's course movies, read from the Gran Turismo 4 image set up in the launcher and from the asset discs
+        // (Settings > Games; `gt4l_disc::spec2_movies`: each gives the courses the ones before it lack), laid over
+        // the disc through their own overlay. Without a usable source Play goes on without them and the log says why.
+        // The PAL opening (from a converted PAL disc) and the PAL music (from a PAL disc), one option (`pal_extras`,
+        // for both games), come through the same overlay.
+        // Only Spec II takes this overlay: another game of this branch (a later target) has no course movies, PAL opening
+        // or PAL music of Spec II to receive.
+        let spec2 = game.id == games::SPEC2.id;
+        let wants = gt4l_disc::spec2_movies::Wants {
+            courses: spec2 && state.config.settings.is_on("spec2_course_movies"),
+            intro: spec2 && state.config.settings.is_on("pal_extras"),
+            music: spec2 && state.config.settings.is_on("pal_extras"),
+        };
+        if wants.courses || wants.intro || wants.music {
+            let sources = overlay_sources(&state, true);
+            let overlay = if sources.is_empty() {
+                Err("no Gran Turismo 4 set up and no asset disc linked".to_string())
+            } else {
+                gt4l_disc::spec2_movies::ensure_overlay(&disc, &sources, &dirs.prepared(), wants)
+            };
+            match overlay {
+                Ok(overlay) => {
+                    state::log(&dirs, &format!("course movies: {wants:?} ({})", overlay.display()));
+                    extra.push(("GT4_DISC_OVERLAY_MOVIES".into(), overlay.display().to_string()));
+                }
+                Err(error) => state::log_warn(&dirs, &format!("course movies: off for this session ({error})")),
+            }
+        }
     }
     // GSdx runs the game (decision 0070) unless the player chose CoreGS 2.0 (in the game executable): without a
     // verified GSdx such a session stops here with the error.
@@ -1041,6 +1087,305 @@ pub async fn saves_import(app: AppHandle, game: Option<String>, shared: State<'_
 #[tauri::command]
 pub async fn replays_import(app: AppHandle, game: Option<String>, shared: State<'_, Shared>) -> Result<Option<LibraryView>, String> {
     import_with_picker(app, shared.inner().clone(), Kind::Replays, game).await
+}
+
+/// Fork: the folder of `settings.toml`, where the asset disc list is kept.
+/// The images a disc overlay reads from (`gt4l_disc::spec2_movies`), in order: the Gran Turismo 4 set up in the launcher
+/// when `with_gt4`, then the asset discs; each followed by its movies converted for Spec II, when there are any (a PAL
+/// disc's, `gt4l_disc::pal_movies`).
+fn overlay_sources(state: &state::AppState, with_gt4: bool) -> Vec<PathBuf> {
+    let gt4 = if with_gt4 { installed_image(state, &games::GT4) } else { None };
+    sources_from(gt4, &config_folder(state), &converted_movies_root(state))
+}
+
+/// The image of a game set up in the launcher, as the game reads it.
+fn installed_image(state: &state::AppState, game: &'static games::Game) -> Option<PathBuf> {
+    match state.installed_of(game) {
+        Installed::Ready { image, .. } => Some(image),
+        _ => None,
+    }
+}
+
+/// [`overlay_sources`] from its parts: the Gran Turismo 4 image (when given), the asset discs listed in `config` and
+/// the movies converted under `converted_root`, then the media packs.
+fn sources_from(gt4: Option<PathBuf>, config: &Path, converted_root: &Path) -> Vec<PathBuf> {
+    let mut images: Vec<PathBuf> = gt4.into_iter().collect();
+    images.extend(gt4l_disc::asset_discs::load(config));
+    let mut sources = Vec::new();
+    for image in images {
+        let converted = gt4l_disc::pal_movies::folder_for(converted_root, &image);
+        sources.extend(gt4l_platform::disk::game_readable_path(&image));
+        if gt4l_disc::pal_movies::converted_count(&converted) > 0 {
+            sources.push(converted);
+        }
+    }
+    // Fork: the imported media packs, after the discs (each gives what the sources before it lack).
+    sources.extend(gt4l_disc::media_pack::packs(&media_root(converted_root)));
+    sources
+}
+
+/// Fork: the games the asset discs serve, for the Games page's counts: the Spec II and Gran Turismo 4 images set up.
+#[derive(Clone, Default)]
+struct AssetGames {
+    spec2: Option<PathBuf>,
+    gt4: Option<PathBuf>,
+}
+
+/// Fork: the movies of the asset disc `path` the games will use (`disc_gives`, given the sources ahead of it: the course
+/// movies Spec II lacks, the PAL opening), as their names. `None` when an image cannot be read.
+fn used_movies(games: &AssetGames, config: &Path, converted_root: &Path, path: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let spec2 = games.spec2.as_ref().and_then(|image| gt4l_platform::disk::game_readable_path(image));
+    let own = gt4l_platform::disk::game_readable_path(path);
+    let sources = sources_from(games.gt4.clone(), config, converted_root);
+    let before: Vec<PathBuf> = sources.iter().take_while(|source| Some(*source) != own.as_ref()).cloned().collect();
+    gt4l_disc::spec2_movies::disc_gives(spec2.as_deref(), &before, path).ok().map(|gives| gives.movies())
+}
+
+/// Fork: how many of the movies the games use from the asset disc `path` are not converted yet (`used_movies`).
+fn movie_needs(games: &AssetGames, config: &Path, converted_root: &Path, path: &Path) -> Option<usize> {
+    let needed = used_movies(games, config, converted_root, path)?;
+    let folder = gt4l_disc::pal_movies::folder_for(converted_root, path);
+    Some(needed.iter().filter(|name| !folder.join(format!("{name}.pss")).is_file()).count())
+}
+
+/// Fork: where imported media packs are unpacked (`<data>\media`), from the converted movies folder
+/// (`<data>\games\spec2\converted-movies`).
+fn media_root(converted: &Path) -> PathBuf {
+    converted.ancestors().nth(3).unwrap_or(converted).join("media")
+}
+
+fn config_folder(state: &state::AppState) -> PathBuf {
+    state.user_dirs.config_file().parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// Fork: where the course movies converted for Spec II go (`<data>\games\spec2\converted-movies\<image name>`).
+fn converted_movies_root(state: &state::AppState) -> PathBuf {
+    state.game_dirs(&games::SPEC2).game_root().join("converted-movies")
+}
+
+/// Fork: the asset discs (Settings > Games), each as `{path, ok, kind, name, region, serial, course_movies,
+/// other_format_movies, converted_movies, size_bytes}` when it can be read, or `{path, ok: false, reason}`; and the
+/// ffmpeg found to convert with (`ffmpeg`, null when there is none).
+fn asset_discs_view(config: &Path, converted: &Path, games: &AssetGames) -> Value {
+    let discs: Vec<Value> = gt4l_disc::asset_discs::load(config)
+        .into_iter()
+        .map(|path| match gt4l_disc::asset_discs::identify(&path) {
+            Ok(disc) => {
+                let mut row = json!(disc);
+                row["path"] = json!(path.display().to_string());
+                row["ok"] = json!(true);
+                row["converted_movies"] = json!(gt4l_disc::pal_movies::converted_count(&gt4l_disc::pal_movies::folder_for(converted, &path)));
+                // Fork: how many of the movies the games use from this disc still need converting (`movie_needs`): the
+                // Convert button follows it when it is known.
+                if let Some(missing) = movie_needs(games, config, converted, &path) {
+                    row["unconverted_movies"] = json!(missing);
+                }
+                row
+            }
+            Err(reason) => json!({ "path": path.display().to_string(), "ok": false, "reason": reason }),
+        })
+        .collect();
+    let ffmpeg = gt4l_disc::pal_movies::find_ffmpeg(config, &ffmpeg_tools(converted)).map(|path| path.display().to_string());
+    let packs: Vec<Value> =
+        gt4l_disc::media_pack::packs(&media_root(converted)).iter().map(|folder| json!(gt4l_disc::media_pack::describe(folder))).collect();
+    json!({ "discs": discs, "packs": packs, "ffmpeg": ffmpeg, "ffmpeg_download_bytes": gt4l_disc::pal_movies::FFMPEG_BYTES })
+}
+
+/// Fork: where a downloaded ffmpeg is kept: `<data>\tools\ffmpeg`, from the converted movies folder
+/// (`<data>\games\spec2\converted-movies`).
+fn ffmpeg_tools(converted: &Path) -> PathBuf {
+    converted.ancestors().nth(3).unwrap_or(converted).join("tools").join("ffmpeg")
+}
+
+/// Fork: downloads the pinned ffmpeg build (`gt4l_disc::pal_movies::download_ffmpeg`, SHA-256 checked) when the player
+/// asks; the answer is the new list.
+#[tauri::command]
+pub async fn asset_discs_download_ffmpeg(shared: State<'_, Shared>) -> Result<Value, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    let dirs = lock(&shared).game_dirs(&games::SPEC2);
+    tauri::async_runtime::spawn_blocking(move || {
+        let program = gt4l_disc::pal_movies::download_ffmpeg(&ffmpeg_tools(&converted))?;
+        state::log(&dirs, &format!("course movies: ffmpeg downloaded ({})", program.display()));
+        Ok(asset_discs_view(&config, &converted, &asset_games))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Fork: the folders the asset disc commands use: the configuration folder and the converted movies folder.
+fn asset_folders(shared: &Shared) -> (PathBuf, PathBuf, AssetGames) {
+    let state = lock(shared);
+    let games = AssetGames { spec2: installed_image(&state, &games::SPEC2), gt4: installed_image(&state, &games::GT4) };
+    (config_folder(&state), converted_movies_root(&state), games)
+}
+
+#[tauri::command]
+pub async fn asset_discs_list(shared: State<'_, Shared>) -> Result<Value, String> {
+    // Off the main thread: counting the movies Spec II uses reads the disc images (about a second each).
+    let (config, converted, asset_games) = asset_folders(&shared);
+    tauri::async_runtime::spawn_blocking(move || asset_discs_view(&config, &converted, &asset_games)).await.map_err(|error| error.to_string())
+}
+
+/// Fork: opens the disc picker and links the image as an asset disc when it is one; the answer is the new list, or
+/// `None` when the picker is closed. A disc that is not an asset disc is refused with the reason.
+#[tauri::command]
+pub async fn asset_discs_add(app: AppHandle, shared: State<'_, Shared>) -> Result<Option<Value>, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    tauri::async_runtime::spawn_blocking(move || {
+        let language = state::current_language();
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(messages::text("games.asset_picker_title", language))
+            .add_filter(messages::text("setup.picker_filter", language), &["iso"])
+            .blocking_pick_file();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|error| error.to_string())?;
+        gt4l_disc::asset_discs::add(&config, &path)
+            .map_err(|reason| messages::render("games.asset_refused", language, &[("reason", &reason)]))?;
+        Ok(Some(asset_discs_view(&config, &converted, &asset_games)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Fork: unlinks an asset disc; the image itself is not touched.
+#[tauri::command]
+pub async fn asset_discs_remove(path: String, shared: State<'_, Shared>) -> Result<Value, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    gt4l_disc::asset_discs::remove(&config, Path::new(&path))?;
+    tauri::async_runtime::spawn_blocking(move || asset_discs_view(&config, &converted, &asset_games)).await.map_err(|error| error.to_string())
+}
+
+/// Fork: converts the course movies of an asset disc that Spec II cannot play (a PAL disc's) with the ffmpeg found
+/// (`gt4l_disc::pal_movies`), emitting `asset-convert-progress` `{path, done, total}` after each movie. The disc is only
+/// read; the movies go to the converted movies folder. The answer is the new list; a movie ffmpeg could not convert
+/// is named in the log and the answer is an error that counts them.
+#[tauri::command]
+pub async fn asset_discs_convert(path: String, app: AppHandle, shared: State<'_, Shared>) -> Result<Value, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    // Only the movies the games will use from this disc (`used_movies`): those the sources ahead of it (the Gran
+    // Turismo 4 set up, the asset discs listed before it) do not give.
+    let dirs = lock(&shared).game_dirs(&games::SPEC2);
+    tauri::async_runtime::spawn_blocking(move || {
+        let language = state::current_language();
+        let ffmpeg = gt4l_disc::pal_movies::find_ffmpeg(&config, &ffmpeg_tools(&converted)).ok_or_else(|| messages::text("games.ffmpeg_missing", language))?;
+        let image = PathBuf::from(&path);
+        let folder = gt4l_disc::pal_movies::folder_for(&converted, &image);
+        let only = used_movies(&asset_games, &config, &converted, &image);
+        if only.is_none() {
+            state::log_warn(&dirs, &format!("course movies: converting all of {} (the discs could not be compared)", image.display()));
+        }
+        let result = gt4l_disc::pal_movies::convert(&image, &ffmpeg, &folder, only.as_ref(), |done, total| {
+            let _ = app.emit("asset-convert-progress", json!({ "path": path, "done": done, "total": total }));
+        })?;
+        state::log(&dirs, &format!("course movies: converted {} of {} ({})", result.converted, image.display(), folder.display()));
+        for failure in &result.failed {
+            state::log_warn(&dirs, &format!("course movies: not converted: {failure}"));
+        }
+        if !result.failed.is_empty() {
+            let count = result.failed.len().to_string();
+            return Err(messages::render("games.asset_convert_failed", language, &[("count", &count)]));
+        }
+        Ok(asset_discs_view(&config, &converted, &asset_games))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Fork: packs what the asset discs give (the PAL opening, the PAL music the game lacks, converted course movies) into
+/// a zip the player picks (`gt4l_disc::media_pack::export`), emitting `media-export-progress` `{done, total}` in bytes.
+/// The course movies of the player's own Gran Turismo 4 image go in too (another player may have only Spec II). The
+/// answer is `{movies, music, bytes}`, or
+/// `None` when the picker is closed.
+#[tauri::command]
+pub async fn media_pack_export(app: AppHandle, shared: State<'_, Shared>) -> Result<Option<Value>, String> {
+    let (own_game, sources, dirs) = {
+        let state = lock(&shared);
+        let own_game = match state.installed_of(&games::GT4) {
+            Installed::Ready { image, .. } => gt4l_platform::disk::game_readable_path(&image),
+            _ => None,
+        };
+        (own_game, overlay_sources(&state, true), state.game_dirs(&games::SPEC2))
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let language = state::current_language();
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(messages::text("media.export_title", language))
+            .set_file_name("GT4Recomp media.zip")
+            .add_filter(messages::text("media.filter", language), &["zip"])
+            .blocking_save_file();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let out = picked.into_path().map_err(|error| error.to_string())?;
+        let exported = gt4l_disc::media_pack::export(own_game.as_deref(), &sources, &out, |done, total| {
+            let _ = app.emit("media-export-progress", json!({ "done": done, "total": total }));
+        })
+        .map_err(|reason| messages::render("media.export_failed", language, &[("reason", &reason)]))?;
+        state::log(&dirs, &format!("media pack: exported {exported:?} to {}", out.display()));
+        Ok(Some(json!({ "movies": exported.movies, "music": exported.music, "bytes": exported.bytes })))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Fork: unpacks a media pack the player picks into the media folder (`gt4l_disc::media_pack::import`); the overlays
+/// then read it like an asset disc. The answer is the new asset list, or `None` when the picker is closed.
+#[tauri::command]
+pub async fn media_pack_import(app: AppHandle, shared: State<'_, Shared>) -> Result<Option<Value>, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    let dirs = lock(&shared).game_dirs(&games::SPEC2);
+    tauri::async_runtime::spawn_blocking(move || {
+        let language = state::current_language();
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(messages::text("media.import_title", language))
+            .add_filter(messages::text("media.filter", language), &["zip"])
+            .blocking_pick_file();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let zip = picked.into_path().map_err(|error| error.to_string())?;
+        let folder = gt4l_disc::media_pack::import(&zip, &media_root(&converted))
+            .map_err(|reason| messages::render("media.import_failed", language, &[("reason", &reason)]))?;
+        state::log(&dirs, &format!("media pack: imported {} into {}", zip.display(), folder.display()));
+        Ok(Some(asset_discs_view(&config, &converted, &asset_games)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Fork: deletes an imported media pack (its unpacked folder; the zip it came from is not touched).
+#[tauri::command]
+pub async fn media_pack_remove(path: String, shared: State<'_, Shared>) -> Result<Value, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    gt4l_disc::media_pack::remove(&media_root(&converted), Path::new(&path))?;
+    tauri::async_runtime::spawn_blocking(move || asset_discs_view(&config, &converted, &asset_games)).await.map_err(|error| error.to_string())
+}
+
+/// Fork: opens a picker for the ffmpeg to convert with and keeps it when it is ffmpeg; the answer is the new list, or
+/// `None` when the picker is closed.
+#[tauri::command]
+pub async fn asset_discs_choose_ffmpeg(app: AppHandle, shared: State<'_, Shared>) -> Result<Option<Value>, String> {
+    let (config, converted, asset_games) = asset_folders(&shared);
+    tauri::async_runtime::spawn_blocking(move || {
+        let language = state::current_language();
+        let picked = app.dialog().file().set_title(messages::text("games.ffmpeg_picker_title", language)).add_filter("ffmpeg", &["exe"]).blocking_pick_file();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|error| error.to_string())?;
+        gt4l_disc::pal_movies::choose_ffmpeg(&config, &path).map_err(|_| messages::text("games.ffmpeg_refused", language))?;
+        Ok(Some(asset_discs_view(&config, &converted, &asset_games)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// The game the page shows for an import: the page's answer when it names a game of the launcher, else the selected one.
