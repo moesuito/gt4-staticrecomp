@@ -291,6 +291,12 @@
       help: "Shows that you are playing in your Discord profile while a game runs.", default: true, current: true
     };
   }
+  function lanRow() {
+    return {
+      id: "lan", label: "LAN races", group: "general", page: "basic", control: "toggle",
+      help: "Spec II gets a network adaptor and shows Multi-LAN Race.", default: false, current: false
+    };
+  }
 
   // TASK-109 version picker: a fake GitHub release list with stable releases, candidates and drafts that must not show.
   // The mock applies the same rules as gt4l-core version_list.rs (minimum 1.3.0-rc5, drafts out, dates for candidates,
@@ -359,7 +365,7 @@
     fillDisplayRows();
     return {
       max_upscale: maxUpscale,
-      rows: [languageRow(), channelRow(), discordRow()].concat(rows.map(function (row) {
+      rows: [languageRow(), channelRow(), discordRow(), lanRow()].concat(rows.map(function (row) {
         return JSON.parse(JSON.stringify(row));
       }))
     };
@@ -662,6 +668,16 @@
     return v;
   }
 
+  // Fork: Settings > LAN.
+  var mockLanGiven = ["10.70.0.3"];
+  function mockLanView() {
+    return {
+      port: 31800,
+      this_pc: [{ adapter: "Wi-Fi", address: "192.168.1.20" }, { adapter: "wg0", address: "10.70.0.10" }],
+      tailscale: { installed: false, running: false, peers: [] },
+      given: mockLanGiven.slice()
+    };
+  }
   function invoke(command, args) {
     args = args || {};
     if (command === "ra_login") {
@@ -707,6 +723,17 @@
           version: discGame === "spec2" ? "1.10" : "2.00", name: gameById(discGame).disc_name, game: discGame,
           gameName: gameById(discGame).name, mismatch: !!asked && asked !== discGame, requested: asked };
       }
+      case "lan_status":
+        return mockLanView();
+      case "lan_peer_add":
+        if (!/^[A-Za-z0-9._-]+(:[0-9]{1,5})?$/.test(String(args.address).trim())) {
+          throw new Error("Not added: " + args.address + " is not one address");
+        }
+        mockLanGiven.push(String(args.address).trim());
+        return mockLanView();
+      case "lan_peer_remove":
+        mockLanGiven = mockLanGiven.filter(function (address) { return address !== args.address; });
+        return mockLanView();
       case "games_list":
         return gamesView();
       case "select_game":
