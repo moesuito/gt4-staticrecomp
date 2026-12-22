@@ -213,6 +213,8 @@ PadState ControllerInput::poll_sdl(bool focused) {
   PadState pad;
   // Refresh the gamepad states once per poll (SDL does not pump them on its own without events).
   SDL_UpdateGamepads();
+  // Nothing reads SDL's event queue: without this it fills with stick movements up to its limit of 65,535.
+  SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
   if (sdl_pad_ && !SDL_GamepadConnected(sdl_pad_)) {
     std::fprintf(stderr, "[input] SDL gamepad disconnected\n");
     close_sdl_pad();

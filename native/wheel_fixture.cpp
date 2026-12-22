@@ -180,6 +180,10 @@ void test_identity() {
   require(extract_guid_vid_pid("030000006d0400009bc2000000000000", vid, pid) && vid == 0x046D && pid == 0xC29B,
           "VID:PID from an SDL GUID");
   require(!extract_guid_vid_pid("short", vid, pid), "a short GUID has no VID:PID");
+  require(uses_plain_haptic_start(0x046D, 0xC262) && uses_plain_haptic_start(0x046D, 0xC26E),
+          "the G920 and the Xbox G923 start effects as the launcher's test does");
+  require(!uses_plain_haptic_start(0x046D, 0xC29B) && !uses_plain_haptic_start(0x346E, 0xC262),
+          "the G27 and other makers keep the sequence that works on them");
 
   DeviceReading pad{};
   pad.guid = "030000005e0400008e02000000007801";
@@ -191,6 +195,32 @@ void test_identity() {
   config.device_guid = pad.guid;
   require(select_primary_device(config, {pad}) == 0, "an explicit GUID selects any device");
   require(select_primary_device(config, {pad, pad}) == -1, "a duplicate explicit GUID is ambiguous");
+  // A Logitech G920 listed twice: a gamepad node beside the wheel's own, which is the one that plays forces (issue #243).
+  DeviceReading g920;
+  g920.guid = "030000006d04000062c2000000000000";
+  g920.name = "Logitech G920 Driving Force Racing Wheel USB";
+  g920.is_wheel = true;
+  DeviceReading g920_gamepad = g920;
+  g920_gamepad.is_gamepad = true;
+  for (const std::string &chosen : {g920.guid, std::string()}) {
+    config.device_guid = chosen;
+    require(select_primary_device(config, {g920_gamepad, g920}) == 1, "the G920's own node wins over its gamepad node");
+    require(select_primary_device(config, {g920, g920_gamepad}) == 0, "the G920's own node wins in either order");
+    require(select_primary_device(config, {g920_gamepad}) == 0, "a wheel with only a gamepad node still works");
+  }
+  // A pedal the wheel has not reported yet reads as released, not half pressed (issue #242).
+  auto resting = default_wheel_config();
+  resting.enabled = true;
+  resting.throttle.source = parse_source_ref("axis:1", "fixture", 1);
+  resting.throttle.mode = PedalAxisMode::normal;
+  resting.brake.source = parse_source_ref("axis:2", "fixture", 1);
+  resting.brake.mode = PedalAxisMode::inverted;
+  DeviceReading silent = g920;
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    silent.axes.push_back(resting_axis_value(resting, axis));
+  const auto released = map_dfp_input(resting, {silent}, 0, 900);
+  require(released.throttle == 0 && released.brake == 0, "pedals not reported yet are released");
+  require(released.steering == 0x1FFF, "steering not reported yet is centred");
 }
 
 // ---------------------------------------------------------------------------------------------------- DFP input

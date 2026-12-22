@@ -168,6 +168,12 @@ WheelFileResult load_wheel_from_environment();
 double normalize_pedal_axis(PedalAxisMode mode, std::int16_t raw);
 std::uint8_t read_pedal(const PedalConfig &config, std::int16_t raw_axis, bool digital_pressed = false);
 
+// Logitech's Xbox wheels stay silent in the game while the launcher's force test moves them, with no error from SDL (issues
+// #243, #298). For them the game starts effects as that test does: the gain stays at 100% from the opening instead of going
+// through 0, and an effect of infinite length is played once instead of an infinite number of times. The cause is a
+// Hypothesis: it needs a player with one of these wheels to confirm it.
+bool uses_plain_haptic_start(std::uint16_t vid, std::uint16_t pid);
+
 // VID:PID from an SDL GUID string (bytes 4-5 and 8-9, little-endian). False for other GUID layouts.
 bool extract_guid_vid_pid(std::string_view guid, std::uint16_t &vid, std::uint16_t &pid);
 // Wheel bases by USB VID:PID (docs/research/WHEEL-AUTOMAP-TABLE.md), including models SDL's own wheel list lacks
@@ -182,6 +188,9 @@ bool is_candidate_wheel_device(bool sdl_is_wheel_type, bool sdl_is_gamepad, std:
 // Selects the primary device index from `devices` according to `config.device_guid`.
 // Returns -1 when no matching wheel device is present.
 int select_primary_device(const WheelConfig &config, const std::vector<DeviceReading> &devices);
+
+// What an axis reads before the wheel's first report of it: the resting end of the pedal it drives, else the centre.
+std::int16_t resting_axis_value(const WheelConfig &config, std::size_t axis);
 
 // The DFP's input for a device snapshot. Steering: the host wheel's physical angle (rotation_degrees across the full
 // axis) on the range the game set (`game_range_degrees`, 200 or 900), 14 bits, 0 = full left, 0x1FFF centre, 0x3FFF
