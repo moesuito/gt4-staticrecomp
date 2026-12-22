@@ -705,6 +705,11 @@ void on_vblank() {
   if (audio_output) {
     // Paced mode: move ring data to the device without waiting.
     audio_output->pump();
+    // The blocking audio path lost its device: the frame clock paces the game from here (as TASK-129 does at the start).
+    if (audio_output->silent() && pacing_mode == gt4::pacing::Mode::audio) {
+      pacing_mode = gt4::pacing::Mode::paced;
+      std::fprintf(stderr, "[pacing] mode=paced: no audio output to pace on\n");
+    }
     pacing_diagnostics.record_queue_frames(audio_output->queued_frames());
     if (audio_output->mode() == gt4::pacing::Mode::paced)
       pacing_diagnostics.record_ratio(audio_output->resampler_ratio());

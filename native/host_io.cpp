@@ -30,14 +30,17 @@ static_assert(gt4::controls::xinput::x == XINPUT_GAMEPAD_X);
 static_assert(gt4::controls::xinput::y == XINPUT_GAMEPAD_Y);
 
 namespace {
-void check_audio(MMRESULT result, const char *operation) {
-  if (result == MMSYSERR_NOERROR)
-    return;
+std::string audio_error(MMRESULT result) {
   char description[MAXERRORLENGTH]{};
   waveOutGetErrorTextA(result, description, MAXERRORLENGTH);
-  throw std::runtime_error(std::string(operation) + ": " + description + " (" +
-                           std::to_string(result) + ")");
+  return std::string(description) + " (" + std::to_string(result) + ")";
 }
+
+// A device that finishes no queued buffer for this long is lost: some drivers answer every call and stop playing.
+constexpr ULONGLONG paced_stall_ms = 2000;
+constexpr ULONGLONG blocking_stall_ms = 5000;
+constexpr ULONGLONG first_open_retry_ms = 1000;
+constexpr ULONGLONG longest_open_retry_ms = 15000;
 
 void press(PadState &pad, std::uint8_t bit, std::uint8_t pressure) {
   pad.buttons |= static_cast<std::uint16_t>(1u << bit);
@@ -363,8 +366,29 @@ bool running_under_wine() {
   return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
 }
 
-AudioOutput::AudioOutput(std::function<bool()> pump_messages, gt4::pacing::Mode mode, AudioDevice requested)
-    : mode_(mode), pump_messages_(std::move(pump_messages)) {
+UINT WaveDriver::device_count() { return waveOutGetNumDevs(); }
+MMRESULT WaveDriver::open(HWAVEOUT *device, const WAVEFORMATEX &format, HANDLE completion) {
+  return waveOutOpen(device, WAVE_MAPPER, &format, reinterpret_cast<DWORD_PTR>(completion), 0, CALLBACK_EVENT);
+}
+MMRESULT WaveDriver::prepare(HWAVEOUT device, WAVEHDR *header) {
+  return waveOutPrepareHeader(device, header, sizeof(WAVEHDR));
+}
+MMRESULT WaveDriver::write(HWAVEOUT device, WAVEHDR *header) { return waveOutWrite(device, header, sizeof(WAVEHDR)); }
+MMRESULT WaveDriver::reset(HWAVEOUT device) { return waveOutReset(device); }
+MMRESULT WaveDriver::unprepare(HWAVEOUT device, WAVEHDR *header) {
+  return waveOutUnprepareHeader(device, header, sizeof(WAVEHDR));
+}
+MMRESULT WaveDriver::close(HWAVEOUT device) { return waveOutClose(device); }
+ULONGLONG WaveDriver::now_ms() { return GetTickCount64(); }
+
+WaveDriver &system_wave_driver() {
+  static WaveDriver driver;
+  return driver;
+}
+
+AudioOutput::AudioOutput(std::function<bool()> pump_messages, gt4::pacing::Mode mode, AudioDevice requested,
+                         WaveDriver &driver)
+    : driver_(driver), mode_(mode), pump_messages_(std::move(pump_messages)) {
   const bool paced = mode_ == gt4::pacing::Mode::paced;
   const bool wine = paced && running_under_wine();
   frames_per_buffer_ = blocking_frames_per_buffer;
@@ -377,116 +401,188 @@ AudioOutput::AudioOutput(std::function<bool()> pump_messages, gt4::pacing::Mode 
     controller_ = gt4::pacing::RateController{static_cast<double>(target_latency_frames_),
                                               1.0 / static_cast<double>(gt4::pacing::guest_vblank_rate)};
   }
-  event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!event_)
-    throw std::runtime_error("Cannot create audio completion event");
-  try {
-    WAVEFORMATEX format{};
-    format.wFormatTag = WAVE_FORMAT_PCM;
-    format.nChannels = 2;
-    format.nSamplesPerSec = 48000;
-    format.wBitsPerSample = 16;
-    format.nBlockAlign = 4;
-    format.nAvgBytesPerSec = 192000;
-    // TASK-129: no device (a PC without speakers or with every output disabled answers MMSYSERR_BADDEVICEID), or any
-    // failure to open it, leaves the game without sound but running. Failures after a successful open still stop it.
-    const UINT devices = waveOutGetNumDevs();
-    MMRESULT opened = MMSYSERR_BADDEVICEID;
-    if (requested == AudioDevice::system && devices != 0)
-      opened = waveOutOpen(&device_, WAVE_MAPPER, &format, reinterpret_cast<DWORD_PTR>(event_), 0, CALLBACK_EVENT);
-    if (opened != MMSYSERR_NOERROR) {
-      char description[MAXERRORLENGTH]{};
-      if (requested == AudioDevice::system)
-        waveOutGetErrorTextA(opened, description, MAXERRORLENGTH);
-      device_ = nullptr;
-      silent_ = true;
-      std::fprintf(stderr, "[audio] no sound: %s (%u output devices, result %u); the game runs without audio\n",
-                   requested == AudioDevice::none ? "GT4_AUDIO=none" : description, devices,
-                   static_cast<unsigned>(opened));
-      return;
-    }
-    for (std::size_t index = 0; index < buffer_count_; ++index) {
-      auto &buffer = buffers_[index];
-      buffer.header.lpData = reinterpret_cast<LPSTR>(buffer.samples.data());
-      buffer.header.dwBufferLength =
-          static_cast<DWORD>(frames_per_buffer_ * 2 * sizeof(std::int16_t));
-      check_audio(
-          waveOutPrepareHeader(device_, &buffer.header, sizeof(WAVEHDR)),
-          "waveOutPrepareHeader");
-      buffer.prepared = true;
-    }
-    if (paced)
-      std::fprintf(stderr,
-                   "[audio] Windows PCM stereo16 48000 Hz, paced: %zu x %zu "
-                   "frames, %zu ms target%s, non-blocking, rate control +-0.5 percent\n",
-                   buffer_count_, frames_per_buffer_, target_latency_frames_ / 48u, wine ? " (Wine)" : "");
-    else
-      std::fprintf(stderr,
-                   "[audio] Windows PCM stereo16 48000 Hz, 4 x 512 frames\n");
-  } catch (...) {
-    try {
-      close(false);
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "[audio] fatal construction cleanup failure: %s\n",
-                   error.what());
-      std::terminate();
-    }
-    throw;
+  // TASK-129: no device (a PC without speakers or with every output disabled answers MMSYSERR_BADDEVICEID), or any
+  // failure to open it, leaves the game without sound but running.
+  const UINT devices = driver_.device_count();
+  MMRESULT opened = MMSYSERR_BADDEVICEID;
+  if (requested == AudioDevice::system && devices != 0)
+    opened = open_device();
+  if (opened != MMSYSERR_NOERROR) {
+    silent_ = true;
+    std::fprintf(stderr, "[audio] no sound: %s (%u output devices, result %u); the game runs without audio\n",
+                 requested == AudioDevice::none ? "GT4_AUDIO=none" : audio_error(opened).c_str(), devices,
+                 static_cast<unsigned>(opened));
+    return;
   }
+  if (paced)
+    std::fprintf(stderr,
+                 "[audio] Windows PCM stereo16 48000 Hz, paced: %zu x %zu "
+                 "frames, %zu ms target%s, non-blocking, rate control +-0.5 percent\n",
+                 buffer_count_, frames_per_buffer_, target_latency_frames_ / 48u, wine ? " (Wine)" : "");
+  else
+    std::fprintf(stderr,
+                 "[audio] Windows PCM stereo16 48000 Hz, 4 x 512 frames\n");
 }
 
-AudioOutput::~AudioOutput() {
-  try {
-    close(false);
-  } catch (const std::exception &error) {
-    // Never release storage still owned by a failed audio driver.
-    std::fprintf(stderr, "[audio] fatal cleanup failure: %s\n", error.what());
-    std::terminate();
+AudioOutput::~AudioOutput() { close(false); }
+
+// Opens the Windows default device with fresh buffers. On a failure nothing stays open.
+MMRESULT AudioOutput::open_device() {
+  auto storage = std::make_unique<DeviceStorage>();
+  storage->completion = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!storage->completion)
+    return MMSYSERR_NOMEM;
+  WAVEFORMATEX format{};
+  format.wFormatTag = WAVE_FORMAT_PCM;
+  format.nChannels = 2;
+  format.nSamplesPerSec = 48000;
+  format.wBitsPerSample = 16;
+  format.nBlockAlign = 4;
+  format.nAvgBytesPerSec = 192000;
+  HWAVEOUT device = nullptr;
+  const MMRESULT opened = driver_.open(&device, format, storage->completion);
+  if (opened != MMSYSERR_NOERROR) {
+    CloseHandle(storage->completion);
+    return opened;
   }
+  storage_ = std::move(storage);
+  device_ = device;
+  next_buffer_ = 0;
+  progress_ms_ = driver_.now_ms();
+  for (std::size_t index = 0; index < buffer_count_; ++index) {
+    auto &buffer = storage_->buffers[index];
+    buffer.header.lpData = reinterpret_cast<LPSTR>(buffer.samples.data());
+    buffer.header.dwBufferLength = static_cast<DWORD>(frames_per_buffer_ * 2 * sizeof(std::int16_t));
+    const MMRESULT prepared = driver_.prepare(device_, &buffer.header);
+    if (prepared != MMSYSERR_NOERROR) {
+      release_device();
+      return prepared;
+    }
+    buffer.prepared = true;
+  }
+  return MMSYSERR_NOERROR;
+}
+
+// Closes the device and returns true when it gave every buffer back. A driver that refuses (its device is gone) may still
+// own the buffers and the event, so their storage is then never freed: a few tens of kilobytes per lost device instead of a
+// crash.
+bool AudioOutput::release_device() {
+  bool returned = driver_.reset(device_) == MMSYSERR_NOERROR;
+  for (std::size_t index = 0; index < buffer_count_; ++index) {
+    auto &buffer = storage_->buffers[index];
+    if (buffer.queued) {
+      canceled_ += buffer.header.dwBufferLength / 4;
+      buffer.queued = false;
+    }
+    if (buffer.prepared) {
+      returned = driver_.unprepare(device_, &buffer.header) == MMSYSERR_NOERROR && returned;
+      buffer.prepared = false;
+    }
+  }
+  returned = driver_.close(device_) == MMSYSERR_NOERROR && returned;
+  device_ = nullptr;
+  if (returned) {
+    CloseHandle(storage_->completion);
+    storage_.reset();
+  } else {
+    (void)storage_.release();
+  }
+  return returned;
+}
+
+void AudioOutput::lose_device(const char *operation, MMRESULT result) {
+  reap();
+  const bool returned = release_device();
+  ++devices_lost_;
+  pending_frames_ = 0;
+  const bool paced = mode_ == gt4::pacing::Mode::paced;
+  std::fprintf(stderr, "[audio] the output device was lost (%s: %s%s); the game goes on without sound%s\n", operation,
+               result == MMSYSERR_NOERROR ? "no progress" : audio_error(result).c_str(),
+               returned ? "" : ", buffers kept", paced ? " until a device is back" : "");
+  if (!paced) {
+    silent_ = true;
+    return;
+  }
+  open_retry_ms_ = first_open_retry_ms;
+  next_open_ms_ = driver_.now_ms() + open_retry_ms_;
+}
+
+// Paced mode, once per VBlank while the device is lost. Opening can take tens of milliseconds, so it is tried only when
+// Windows lists a device, and less often each time it fails.
+void AudioOutput::reopen_device() {
+  const ULONGLONG now = driver_.now_ms();
+  if (now < next_open_ms_)
+    return;
+  next_open_ms_ = now + open_retry_ms_;
+  if (driver_.device_count() == 0)
+    return;
+  if (open_device() != MMSYSERR_NOERROR) {
+    open_retry_ms_ = std::min(open_retry_ms_ * 2, longest_open_retry_ms);
+    return;
+  }
+  ++devices_reopened_;
+  // Start again as at the first open: an empty ring that fills up to the target before anything plays.
+  ring_ = gt4::pacing::FrameRing{gt4::pacing::paced_ring_frames};
+  controller_ = gt4::pacing::RateController{static_cast<double>(target_latency_frames_),
+                                            1.0 / static_cast<double>(gt4::pacing::guest_vblank_rate)};
+  resampler_.set_ratio(1.0);
+  started_ = false;
+  std::fprintf(stderr, "[audio] sound is back on the Windows default device\n");
 }
 
 std::size_t AudioOutput::reap() {
   std::size_t queued = 0;
+  if (!device_)
+    return queued;
+  bool progress = false;
   for (std::size_t index = 0; index < buffer_count_; ++index) {
-    auto &buffer = buffers_[index];
+    auto &buffer = storage_->buffers[index];
     if (buffer.queued && (buffer.header.dwFlags & WHDR_DONE)) {
       completed_ += buffer.header.dwBufferLength / 4;
 #if defined(GT4_PERF_PROBE) && !defined(GT4_PERF_FRAME_ONLY)
       gt4::perf::Probe::shared().audio(0, buffer.header.dwBufferLength / 4);
 #endif
       buffer.queued = false;
+      progress = true;
     }
     queued += buffer.queued;
   }
+  if (progress || queued == 0)
+    progress_ms_ = driver_.now_ms();
   return queued;
 }
 
 std::size_t AudioOutput::queued_device_buffers() const {
   std::size_t queued = 0;
+  if (!device_)
+    return queued;
   for (std::size_t index = 0; index < buffer_count_; ++index)
-    queued += buffers_[index].queued;
+    queued += storage_->buffers[index].queued;
   return queued;
 }
 
+// Audio mode only. Returns false when the window closed; a lost device ends the wait with true and device_ null.
 bool AudioOutput::wait_for(Buffer *buffer) {
-  const ULONGLONG deadline = GetTickCount64() + 5000;
+  const ULONGLONG deadline = driver_.now_ms() + blocking_stall_ms;
   for (;;) {
     // Reset before rescanning headers: coalesced notifications cannot lose
     // completion.
-    if (!ResetEvent(event_))
+    if (!ResetEvent(storage_->completion))
       throw std::runtime_error("Cannot reset audio completion event");
     const auto queued = reap();
     if (buffer ? !buffer->queued : queued == 0)
       return true;
     if (pump_messages_ && !pump_messages_())
       return false;
-    if (GetTickCount64() >= deadline)
-      throw std::runtime_error("Windows audio device stalled for five seconds");
+    if (driver_.now_ms() >= deadline) {
+      lose_device("wait", MMSYSERR_NOERROR);
+      return true;
+    }
     ++waits_;
     DWORD result;
     {
       GT4_PERF_SCOPE(gt4::perf::Category::audio_wait);
-      result = MsgWaitForMultipleObjects(1, &event_, FALSE, 50, QS_ALLINPUT);
+      result = MsgWaitForMultipleObjects(1, &storage_->completion, FALSE, 50, QS_ALLINPUT);
     }
     if (result == WAIT_FAILED)
       throw std::runtime_error("Waiting for audio completion failed");
@@ -496,9 +592,11 @@ bool AudioOutput::wait_for(Buffer *buffer) {
 bool AudioOutput::submit() {
   if (!pending_frames_)
     return true;
-  auto &buffer = buffers_[next_buffer_];
+  auto &buffer = storage_->buffers[next_buffer_];
   if (!wait_for(&buffer))
     return false;
+  if (!device_)
+    return true;
   const auto queued = reap();
   if (!queued && submitted_) {
     ++empty_queue_;
@@ -508,8 +606,11 @@ bool AudioOutput::submit() {
   }
   std::copy_n(pending_.data(), pending_frames_ * 2, buffer.samples.data());
   buffer.header.dwBufferLength = static_cast<DWORD>(pending_frames_ * 4);
-  check_audio(waveOutWrite(device_, &buffer.header, sizeof(WAVEHDR)),
-              "waveOutWrite");
+  const MMRESULT written = driver_.write(device_, &buffer.header);
+  if (written != MMSYSERR_NOERROR) {
+    lose_device("waveOutWrite", written);
+    return true;
+  }
   buffer.queued = true;
   submitted_ += pending_frames_;
   peak_ = std::max(peak_, queued + 1);
@@ -519,12 +620,15 @@ bool AudioOutput::submit() {
 }
 
 void AudioOutput::submit_paced_block() {
-  auto &buffer = buffers_[next_buffer_];
+  auto &buffer = storage_->buffers[next_buffer_];
   // Callers check that at least one full block is in the ring.
   ring_.read(buffer.samples.data(), frames_per_buffer_);
   buffer.header.dwBufferLength = static_cast<DWORD>(frames_per_buffer_ * 4);
-  check_audio(waveOutWrite(device_, &buffer.header, sizeof(WAVEHDR)),
-              "waveOutWrite");
+  const MMRESULT written = driver_.write(device_, &buffer.header);
+  if (written != MMSYSERR_NOERROR) {
+    lose_device("waveOutWrite", written);
+    return;
+  }
   buffer.queued = true;
   submitted_ += frames_per_buffer_;
   peak_ = std::max(peak_, queued_device_buffers());
@@ -541,10 +645,10 @@ bool AudioOutput::push_paced(const std::int16_t *samples, std::size_t frames) {
 
 bool AudioOutput::push(const std::int16_t *samples, std::size_t frames) {
   GT4_PERF_SCOPE(gt4::perf::Category::audio_push);
-  if (closed_ || (!device_ && !silent_) || (frames && !samples))
+  if (closed_ || (frames && !samples))
     throw std::runtime_error("Invalid audio sink input/lifetime");
   received_ += frames;
-  if (silent_)
+  if (!device_)
     return true;
 #if defined(GT4_PERF_PROBE) && !defined(GT4_PERF_FRAME_ONLY)
   gt4::perf::Probe::shared().audio(frames, 0);
@@ -559,14 +663,23 @@ bool AudioOutput::push(const std::int16_t *samples, std::size_t frames) {
     pending_frames_ += count;
     if (pending_frames_ == frames_per_buffer_ && !submit())
       return false;
+    if (!device_)
+      return true;
   }
   return true;
 }
 
 void AudioOutput::pump() {
-  if (mode_ != gt4::pacing::Mode::paced || !device_)
+  if (mode_ != gt4::pacing::Mode::paced || silent_ || closed_)
     return;
-  reap();
+  if (!device_) {
+    reopen_device();
+    return;
+  }
+  if (reap() != 0 && driver_.now_ms() - progress_ms_ >= paced_stall_ms) {
+    lose_device("playback", MMSYSERR_NOERROR);
+    return;
+  }
   if (!started_ && ring_.size() >= target_latency_frames_)
     started_ = true;
   if (!started_)
@@ -578,39 +691,33 @@ void AudioOutput::pump() {
   resampler_.set_ratio(controller_.update(static_cast<double>(queued_frames())));
   // Submit only while the device stays within the target: the excess waits in
   // the ring, where the controller can see it.
-  while (ring_.size() >= frames_per_buffer_ &&
+  while (device_ && ring_.size() >= frames_per_buffer_ &&
          (queued_device_buffers() + 1) * frames_per_buffer_ <= target_latency_frames_ &&
-         !buffers_[next_buffer_].queued)
+         !storage_->buffers[next_buffer_].queued)
     submit_paced_block();
 }
 
 std::uint64_t AudioOutput::queued_frames() {
   reap();
+  if (!device_)
+    return 0;
   const std::uint64_t device = queued_device_buffers() * frames_per_buffer_;
   return device + (mode_ == gt4::pacing::Mode::paced ? ring_.size() : pending_frames_);
 }
 
 void AudioOutput::close(bool drain) {
+  if (closed_)
+    return;
+  if (device_ && drain && submit() && device_)
+    wait_for(nullptr);
   if (device_) {
-    if (drain && submit())
-      wait_for(nullptr);
     reap();
-    check_audio(waveOutReset(device_), "waveOutReset");
-    for (std::size_t index = 0; index < buffer_count_; ++index) {
-      auto &buffer = buffers_[index];
-      if (buffer.queued) {
-        canceled_ += buffer.header.dwBufferLength / 4;
-        buffer.queued = false;
-      }
-      if (buffer.prepared) {
-        check_audio(
-            waveOutUnprepareHeader(device_, &buffer.header, sizeof(WAVEHDR)),
-            "waveOutUnprepareHeader");
-        buffer.prepared = false;
-      }
-    }
-    check_audio(waveOutClose(device_), "waveOutClose");
-    device_ = nullptr;
+    if (!release_device())
+      std::fprintf(stderr, "[audio] the output device did not close cleanly; its buffers are kept\n");
+  }
+  if (silent_ && devices_lost_ == 0) {
+    std::fprintf(stderr, "[audio] silent: received=%llu frames dropped\n", static_cast<unsigned long long>(received_));
+  } else {
     std::fprintf(
         stderr,
         "[audio] received=%llu submitted=%llu completed=%llu canceled=%llu "
@@ -628,13 +735,9 @@ void AudioOutput::close(bool drain) {
                    static_cast<unsigned long long>(underruns_),
                    static_cast<unsigned long long>(overflow_frames_),
                    ring_.size(), resampler_.ratio());
+    if (devices_lost_ != 0)
+      std::fprintf(stderr, "[audio] output devices lost %llu, opened again %llu\n",
+                   static_cast<unsigned long long>(devices_lost_), static_cast<unsigned long long>(devices_reopened_));
   }
-  if (silent_ && !closed_)
-    std::fprintf(stderr, "[audio] silent: received=%llu frames dropped\n",
-                 static_cast<unsigned long long>(received_));
   closed_ = true;
-  if (event_) {
-    CloseHandle(event_);
-    event_ = nullptr;
-  }
 }
