@@ -4813,3 +4813,11 @@ launcher round-trips.
 
 **State:** planned for rc17; study first. The split-screen tasks TASK-209/210 live on `task/205-variant-coverage`
 (459bdfda); merge their TASKS entry into the rc17 line before branching the release.
+
+### TASK-217: a switch for the right stick's 360 camera (PR #300 by Pablo-Ortiz-Lopez, issue #269; rc17)
+
+🧪 Waiting for owner test. A "Right stick: 360 camera" toggle on the launcher's Controls page, next to the right stick
+deadzone, for TASK-159's camera: `camera_360`, sent as `GT4_CAMERA_360` and written to `game.ini` for direct starts. Off
+gives the right stick back to the game (throttle and brake on the stick, as on the PS2). On by default, as the game is
+without the variable. Checks: `launch_contract` (the variable is always stated, the `game.ini` key matches Play), the
+settings table test (the toggle sits with the right stick), `native_standalone` (eight keys in the sample `game.ini`).

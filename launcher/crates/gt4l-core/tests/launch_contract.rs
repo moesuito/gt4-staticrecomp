@@ -63,7 +63,9 @@ fn default_settings_send_the_main_profile_variables_plus_the_launcher_defaults()
     assert_eq!(environment["GT4_TRIGGER_FULL_RANGE"], "1");
     // TASK-186: GT4_GS_HIDE_FLARES is always stated, 0 with the effect on (the default).
     assert_eq!(environment["GT4_GS_HIDE_FLARES"], "0");
-    assert_eq!(environment.len(), 12, "the GSdx variables: renderer, process pin, config, PS2_GS, the flare toggle and the common holds");
+    // The right stick's 360 camera is always stated, on by default as in the game itself (TASK-159; PR #300).
+    assert_eq!(environment["GT4_CAMERA_360"], "1");
+    assert_eq!(environment.len(), 13, "the GSdx variables: renderer, process pin, config, PS2_GS, the flare toggle and the common holds");
 }
 
 #[test]
@@ -768,6 +770,9 @@ fn variables_of_game_ini(text: &str) -> std::collections::BTreeMap<String, Strin
             "wheel_file" => {
                 variables.insert("GT4_WHEEL_FILE".to_string(), value.to_string());
             }
+            "camera_360" => {
+                variables.insert("GT4_CAMERA_360".to_string(), value.to_string());
+            }
             other => panic!("unknown game.ini key {other}"),
         }
     }
@@ -784,6 +789,7 @@ fn every_game_ini_key_stands_for_the_variable_the_launcher_sets_at_play() {
         vec![("performance_report", "on"), ("check_vu_code", "100")],
         vec![("check_vu_code", "1000"), ("fullscreen", "off"), ("vsync", "on")],
         vec![("trigger_full_range", "on")],
+        vec![("camera_360", "off")],
     ];
     let display = display_target(r"\\.\DISPLAY1", 2560, 1440);
     for changes in variants {
@@ -801,7 +807,7 @@ fn every_game_ini_key_stands_for_the_variable_the_launcher_sets_at_play() {
                 assert_eq!(at_play.get(name), Some(value), "{name} for {changes:?}, display {}", shown.is_some());
             }
             // And the file leaves out nothing that Play sets and the game does not default itself.
-            for name in ["GT4_FULLSCREEN", "GT4_PRESENT_MODE", "GT4_GS_SYNC", "GT4_PERF", "GT4_VU1_VERIFY", "GT4_VU0_VERIFY", "GT4_MONITOR", "GT4_OUTPUT_SIZE"] {
+            for name in ["GT4_FULLSCREEN", "GT4_PRESENT_MODE", "GT4_GS_SYNC", "GT4_PERF", "GT4_VU1_VERIFY", "GT4_VU0_VERIFY", "GT4_MONITOR", "GT4_OUTPUT_SIZE", "GT4_CAMERA_360"] {
                 assert_eq!(from_ini.get(name), at_play.get(name), "{name} for {changes:?}, display {}", shown.is_some());
             }
         }
