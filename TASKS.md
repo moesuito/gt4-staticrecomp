@@ -4814,6 +4814,34 @@ launcher round-trips.
 **State:** planned for rc17; study first. The split-screen tasks TASK-209/210 live on `task/205-variant-coverage`
 (459bdfda); merge their TASKS entry into the rc17 line before branching the release.
 
+### TASK-216: rc17, the corrections (owner, 2026-12-22)
+
+**Why.** The owner wants every known correction in rc17; new things (the in-game menu) go to rc18.
+
+**What is in it** (branch `release/1.3.0-rc17`, from `v1.3.0-rc16`):
+- **The game slowed down for as long as it ran with a wheel** (#247, #264, #290). The game's wheel driver sets and cancels
+  an IOP alarm several times per frame; the donor kept every cancelled alarm and walked them all at each cancel.
+  `scripts/prepare_iop_libs_runtime.py` (slice426) erases them. Confirmed by the call counts and by an A/B race.
+- **The game closed when the sound device went away** (#268, #307): a Bluetooth headset switched off, for example. The game
+  goes on without sound and opens the Windows default device again by itself (`native/host_io.cpp`, a fake device in the
+  fixture).
+- **Wheels** (ideas of luanantony's PRs #256 and #258, ported to the rc16 wheel code): a Logitech G920 listed twice uses its
+  own node; its second node is never read as a gamepad; a pedal the wheel has not reported yet reads as released.
+- **Logitech G920 and Xbox G923 without force in the game** (#243, #298): these wheels now start effects the way the
+  launcher's force test does, and the log says whether the wheel plays them. The cause is a **Hypothesis**; it needs a player
+  with one of these wheels.
+- **A switch for the 360 camera** (#269): TASK-217.
+- **A cut disc image is refused** (#249): a v1.01 image with its end missing gave a black screen at the opening movie.
+- **Launcher fixes by mrbean56**: PRs #226 (#224), #228 (#210), #229, #230, #231, #238.
+- **`--skip-launcher` and `--game`** (TASK-211): launcher only, already tested by its suite.
+- **SDL's event queue is emptied** every VBlank (it filled up to 65,535 entries; 1 us per frame, not the slowdown's cause).
+- **A clean PC can build the game again**: the hand-edited adapter of slice200 was lost; slice425 derives it by script.
+
+**Not in rc17:** #212 (Spec II, a null call when leaving GT Mode after three hours: `missing code at 0x00000000`, `ra
+0x00500700`) is Unknown and needs a reproduction; #201 and #202 are rc11/rc12 reports with no answer on a newer version.
+
+**State:** implemented; owner test pending.
+
 ### TASK-217: a switch for the right stick's 360 camera (PR #300 by Pablo-Ortiz-Lopez, issue #269; rc17)
 
 🧪 Waiting for owner test. A "Right stick: 360 camera" toggle on the launcher's Controls page, next to the right stick
@@ -4821,3 +4849,34 @@ deadzone, for TASK-159's camera: `camera_360`, sent as `GT4_CAMERA_360` and writ
 gives the right stick back to the game (throttle and brake on the stick, as on the PS2). On by default, as the game is
 without the variable. Checks: `launch_contract` (the variable is always stated, the `game.ini` key matches Play), the
 settings table test (the toggle sits with the right stick), `native_standalone` (eight keys in the sample `game.ini`).
+
+### TASK-218: our own menu over the game (owner, 2026-12-22; rc18)
+
+**Why.** The owner prefers a menu of our own, drawn over the game and opened with a shortcut, to changing GT4's own menus:
+one design, the same in GT4 and Spec II, and settings that change while the game runs. It replaces the native-menu route of
+TASK-213; the studies on `task/213-native-settings` stay as the map of what can change live.
+
+**What (the owner's words, 2026-12-22).**
+- Opens with a shortcut, on the keyboard and on the controller. Navigation: D-pad, A (Cross) enters, B (Circle) goes back;
+  arrows, Enter and Esc on the keyboard; the mouse too, if it is cheap (the game never uses it).
+- Changes settings on the fly. The first example is the 360 camera on the right stick: on by default, and off gives the
+  stick back to the throttle and brake. Each option carries a short explanation.
+
+**Plan (proposal, for the owner's word before the code).**
+1. **The layer.** One panel drawn over the finished picture, from the CoreGS 2.0 HUD layer of TASK-135
+   (`native/hw_gs/hud/`: our own, MIT, 26.6 us per presentation). While it is open the game reads a neutral pad and the
+   wheel's forces stop; closed, it costs nothing. GSdx draws in another process, so its menu is a second step.
+2. **The model.** One table of options (name, help, values, live or next start) with fixtures for navigation and both
+   languages, apart from the drawing and the input.
+3. **First options, all live:** 360 camera, field of view, full trigger range, performance display, fullscreen, wheel force
+   strength; then Quit Game with a confirmation (the goal of TASK-212). Options that need a restart say so.
+4. **Saving.** The game writes its changes to a small file and the launcher merges them, so the launcher and the menu never
+   disagree (the `game-changes.toml` idea of TASK-213).
+
+**Open questions for the owner:** the shortcut on the controller (proposal: hold Select + Start for one second; F1 on the
+keyboard), and whether a single-player race pauses while the menu is open (proposal: yes, by opening the game's own pause).
+
+**Acceptance:** with the menu closed every identity gate is unchanged; with it open the race clock is identical; the owner's
+test with a controller, a keyboard and a wheel in both games.
+
+**State:** planned for rc18.
