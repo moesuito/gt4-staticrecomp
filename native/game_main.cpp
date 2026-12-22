@@ -49,6 +49,15 @@ namespace {
 
 namespace sa = gt4::standalone;
 
+// The donor's main, with its buffered output written before the process ends. Windows stops the remaining threads first, and
+// one that holds a stream then loses everything still buffered: about one start in ten of --portable-check printed nothing
+// (rc17; the exact thread is Unknown), and a session's log could lose its last lines the same way.
+int run_donor(int argc, char **argv) {
+  const int result = gt4_donor_main(argc, argv);
+  std::fflush(nullptr);
+  return result;
+}
+
 constexpr int kExitProblem = 3;      // a missing piece: a message was shown
 constexpr int kExitAlreadyRunning = 4;
 
@@ -283,7 +292,7 @@ int run_standalone(int argc, char **argv) {
   gt4::camera360::configure_from_environment();  // TASK-159: game.ini camera_360 arrives here as GT4_CAMERA_360
   gt4::fov_adjust::configure_from_environment();  // TASK-160: game.ini fov_adjust arrives here as GT4_FOV_ADJUST
   configure_trigger_range();                       // TASK-161: game.ini trigger_full_range as GT4_TRIGGER_FULL_RANGE
-  return gt4_donor_main(static_cast<int>(storage.size()), pointers.data());
+  return run_donor(static_cast<int>(storage.size()), pointers.data());
 }
 
 } // namespace
@@ -311,7 +320,7 @@ int main(int argc, char **argv) {
     gt4::fov_adjust::configure_from_environment();  // TASK-160: an invalid GT4_FOV_ADJUST stops the start here
     configure_trigger_range();                       // TASK-161: an invalid GT4_TRIGGER_FULL_RANGE stops the start here
     if (!window && !install_input_replay_without_window()) return 1;
-    return gt4_donor_main(argc, argv);
+    return run_donor(argc, argv);
   }
   return run_standalone(argc, argv);
 }
