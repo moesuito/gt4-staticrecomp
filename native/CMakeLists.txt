@@ -273,6 +273,26 @@ if(GT4_SPU2_RUNTIME_SOURCE)
         INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop;${CMAKE_CURRENT_SOURCE_DIR}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spu2_capsule}/spu2.cpp")
 endif()
+# Issues #247, #264, #290: IOP library capsule (scripts/prepare_iop_libs_runtime.py). Replaces the donor iop/libs.cpp with the
+# derived source whose cancelled alarms are erased, so the game's USB driver no longer slows the game down with a wheel; the
+# manifest pins the derived file's SHA-256.
+set(GT4_IOP_LIBS_RUNTIME_SOURCE "" CACHE PATH "Verified IOP library capsule: derived iop/libs.cpp and runtime.json")
+if(GT4_IOP_LIBS_RUNTIME_SOURCE)
+    get_filename_component(iop_libs_capsule "${GT4_IOP_LIBS_RUNTIME_SOURCE}" ABSOLUTE)
+    if(NOT EXISTS "${iop_libs_capsule}/libs.cpp" OR NOT EXISTS "${iop_libs_capsule}/runtime.json")
+        message(FATAL_ERROR "The IOP library capsule needs libs.cpp and runtime.json")
+    endif()
+    file(READ "${iop_libs_capsule}/runtime.json" iop_libs_manifest)
+    string(JSON iop_libs_expected GET "${iop_libs_manifest}" libs_sha256)
+    file(SHA256 "${iop_libs_capsule}/libs.cpp" iop_libs_actual)
+    if(NOT iop_libs_actual STREQUAL iop_libs_expected)
+        message(FATAL_ERROR "IOP libs.cpp differs from its runtime.json pin")
+    endif()
+    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/iop/libs\\.cpp$")
+    list(APPEND RUNTIME_FILES "${iop_libs_capsule}/libs.cpp")
+    set_source_files_properties("${iop_libs_capsule}/libs.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${iop_libs_capsule}/libs.cpp")
+endif()
 # TASK-018 (native DFP wheel): USB capsule (scripts/prepare_usb_runtime.py). Replaces the donor iop/hw.cpp with the
 # derived source whose OHCI registers reach native/usb_ohci.cpp (the virtual Driving Force Pro of native/usb_dfp.cpp); the
 # manifest pins the derived file's SHA-256. Without a wheel in DFP mode the derived file answers as the donor stub.

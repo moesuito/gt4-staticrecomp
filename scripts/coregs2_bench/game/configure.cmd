@@ -37,6 +37,7 @@ cmake -S "%WT%" -B "%WT%\build\%DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
  -DGT4_PERF_RUNTIME_SOURCE=%RUNTIME% ^
  -DGT4_SPU2_RUNTIME_SOURCE=%A%/private/slice396-spu2-runtime ^
  -DGT4_USB_RUNTIME_SOURCE=%USBRT% ^
+ -DGT4_IOP_LIBS_RUNTIME_SOURCE=%A%/private/slice426-iop-libs-runtime ^
  -DGT4_PORT_DIR=%A%/private/slice425-port ^
  -DGT4_PYTHON=%A%/private/tooling-venv/Scripts/python.exe ^
  -DGT4_RELEASE_DISTRIBUTION=ON ^
