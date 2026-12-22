@@ -7,7 +7,7 @@ use gt4saves::{Card, Library, SaveNames};
 use std::fs;
 use std::path::PathBuf;
 
-const GT4: SaveNames = SaveNames::new("BASCUS-97328GAMEDATA", "BASCUS-97328");
+const GT4: SaveNames = SaveNames::new("BASCUS-97328GAMEDATA", "BASCUS-97328", "Gran Turismo 4");
 const GT4_GAME_SAVE: &str = "BASCUS-97328GAMEDATA";
 const REPLAY: &str = "BASCUS-97328R0001";
 const STAMP: [u8; 8] = [0, 39, 50, 7, 12, 10, 0xEA, 0x07];
