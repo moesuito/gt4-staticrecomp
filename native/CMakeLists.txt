@@ -56,9 +56,11 @@ if(GT4_PERF_RUNTIME_SOURCE)
     set(GT4_PERF_ASYNC_PORT OFF)
     set(GT4_PERF_PACING_PORT OFF)
     set(GT4_GS_STREAM_PORT OFF)
-    # slice200-port is the slice191 adapter with a --portable-check entry point (main.cpp only).
+    # slice200-port is the slice191 adapter with a --portable-check entry point (main.cpp only). slice425-port is the same
+    # entry point derived by prepare_external_vulkan.py --installed-game (the hand-edited slice200 text is lost).
     if((PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice191-gs-stream-port" OR
-        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice200-port") AND
+        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice200-port" OR
+        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice425-port") AND
        SHADERS STREQUAL "${GT4_PRIVATE_BASE}/private/slice153-pacing-shaders")
         # TASK-035 (slice191): the slice153 pacing port with the GS stream seam in gs.cpp
         # (prepare_external_vulkan.py --gs-stream-hooks); needs the slice191 runtime capsule.
@@ -709,7 +711,15 @@ if(GT4_PERF_RUNTIME_SOURCE)
        NOT perf_donor_head STREQUAL "1b4808793a12c45125262fd2d5f50a9ec9f7c020" OR perf_donor_dirty)
         message(FATAL_ERROR "Performance donor requires pinned clean checkout")
     endif()
+    set(perf_capsule_manifest "${perf_manifest}")
     foreach(directory IN ITEMS PORT SHADERS)
+        # The slice425 adapter has its own pin; the runtime capsule manifests name the slice200 one.
+        set(perf_manifest "${perf_capsule_manifest}")
+        if(directory STREQUAL "PORT" AND PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice425-port")
+            set(perf_port_pin "${GT4_ROOT}/docs/inputs/slice425-port.json")
+            file(READ "${perf_port_pin}" perf_manifest)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${perf_port_pin}")
+        endif()
         string(JSON perf_input_count LENGTH "${perf_manifest}" inputs "${directory}")
         math(EXPR perf_input_last "${perf_input_count} - 1")
         set(expected_input_files)
@@ -730,6 +740,7 @@ if(GT4_PERF_RUNTIME_SOURCE)
             message(FATAL_ERROR "Unexpected file in performance ${directory} capsule")
         endif()
     endforeach()
+    set(perf_manifest "${perf_capsule_manifest}")
     file(GLOB perf_files CONFIGURE_DEPENDS RELATIVE "${perf_source}" "${perf_source}/*")
     list(SORT perf_files)
     set(perf_sources system.cpp vif.cpp vu_micro.cpp)
