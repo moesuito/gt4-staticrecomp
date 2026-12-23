@@ -743,8 +743,10 @@ digest and state dump of every scene are equal to `off`.
 
 - **Cycles** are equal in every run but the licence replay at 3x on the RTX, where two of seven gates (one on an earlier build) found 396 cycles less in the run with
   **everything off**, never in the others of the same gate; everything else was equal, and both repeats on the final build passed. It is the number of
-  sections 9.6 and 10.6. Here it also came inside a group of runs started together, so the PC's time of day (9.6) does not explain it by itself. **Cause Unknown.**
-  In other runs of this step the odd count also came up with switches on.
+  sections 9.6 and 10.6. Here it also came inside a group of runs started together, so the PC's time of day (9.6) does not explain it by itself. **Reviewed later the same day: the published rc18 does it too.** Licence replay at 3x, three
+  games started together, five rounds each: rc18 gave 396 cycles less in all three games of one round and in no other (3 of 15 runs), this
+  build 0 of 15; 16 runs of rc18 one after the other were equal. So it is older than this work and comes from the moment the games start, as
+  section 9.6 supposed: the game reads the PC's clock, seconds included (`sceCdReadClock`), and a group can straddle a second (**High confidence**).
 - **Every new switch off, against the build of 9ceb63e7, 3x on the RTX:** licence replay and night race identical, cycles included.
 - **Every new switch on at once** (textures and additions too): licence replay identical, RTX at 3x and Intel at 1x.
 - **CTest:** 48 of 48 without a graphics card. On it 46 tests per card, 0 failures at the end. On the first round `hw_core2_rop` failed on the RTX and `hw_core2_self_copy_draw` on
@@ -752,7 +754,8 @@ digest and state dump of every scene are equal to `off`.
   asks for it.
 - **Python:** 831 run, 2 errors, 65 skipped. Both are timeouts of 15 to 20 s, alone too: `test_real_windows_audio_and_input_fixture_if_built`, whose program was built before this step and waits for
   the real audio device, and `test_native_card_lock_refuses_overlapping_game_process`, which times out with the build of 9ceb63e7 as well. Both passed in step 4, so something
-  in the PC's present state is the likely cause (**Hypothesis**). They have to be run again before a merge.
+  in the PC's present state is the likely cause. **Reviewed (C):** the default sound device of the PC, a USB headphone adapter, had stopped answering;
+  `waveOutOpen` on it took 7.2 s and then failed over, against 0.01 to 0.14 s for the other devices. Run both again with a working device before a merge.
 - **Validation layer**, licence replay to VBlank 1,500, both cards: one error, `VUID-VkSubpassDependency-srcSubpass-02243`, in the baseline too. The storage pass declares its
   self-dependency without the by-region flag. Adding the flag would be wrong by itself: batches that sample another target inside the pass wait for other pixels than their own.
   Those batches need a pass of their own first; not done here. The new passes are clean.

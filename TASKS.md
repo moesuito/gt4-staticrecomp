@@ -5868,3 +5868,18 @@ graphics and so on".
 New rows: resolution, 60 or 30 FPS, VSync, anti-aliasing, sharpening, small effects, lights glare, road sheen, custom textures, and the
 dead zones and curves of the sticks and triggers. All go back to the launcher. What changes how, what still needs a new start and why:
 `docs/tasks/RC18-LIVE-SETTINGS.md`.
+
+### TASK-223: CoreGS 2.0 drops blocks of pixels after a batch that lowers the depth (found by TASK-090, 2026-12-23)
+
+**Why.** In the licence replay the emblem over the car sometimes loses blocks. The published rc18 does it (3 of 8 runs).
+
+**State: fixed on `task/090-coregs3` (33aa4919), not in `main`.** Cause, proof and the switch `GT4_CORE2_PEEK_ORDER`:
+`docs/COREGS3-COURSE-CUTOVER.md` section 9.5. Waits for the owner's word on the next rc.
+
+### TASK-224: a sound device that does not answer must not hold the game (2026-12-23)
+
+**Why.** On the owner's notebook the default device, a USB headphone adapter, stopped answering: opening the sound took 7.2 s. The game opens
+it on its own thread, so it would stand still that long at the start, and again when a lost device is opened again (rc17, #268).
+
+**State: open.** Open the device on a thread of its own; the game plays on without sound until it is there. Test with the fake driver of
+`host_io_fixture`, whose open can wait.
