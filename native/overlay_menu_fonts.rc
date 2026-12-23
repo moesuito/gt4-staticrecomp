@@ -1,0 +1,5 @@
+// TASK-218: the faces of the menu over the game, the launcher's own files (Apache 2.0 and OFL 1.1: launcher/crates/gt4l-tauri/ui/assets).
+MENU_FONT_TEXT RCDATA "../launcher/crates/gt4l-tauri/ui/assets/Roboto-Regular.ttf"
+MENU_FONT_STRONG RCDATA "../launcher/crates/gt4l-tauri/ui/assets/Roboto-Medium.ttf"
+MENU_FONT_LABEL RCDATA "../launcher/crates/gt4l-tauri/ui/assets/RobotoCondensed-Bold.ttf"
+MENU_FONT_TITLE RCDATA "../launcher/crates/gt4l-tauri/ui/assets/Michroma-Regular.ttf"

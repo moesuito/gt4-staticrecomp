@@ -110,6 +110,27 @@ pub enum Curve {
 }
 
 impl Curve {
+    pub const ALL: [Curve; 7] = [
+        Curve::Linear,
+        Curve::Quadratic,
+        Curve::Cubic,
+        Curve::SCurve,
+        Curve::SmoothPower,
+        Curve::Sublinear,
+        Curve::Logarithmic,
+    ];
+
+    /// The curve of a name in `controls.toml`; the file's short forms are read too (native/controls.cpp).
+    pub fn from_name(name: &str) -> Option<Curve> {
+        match name {
+            "scurve" | "s-curve" => Some(Curve::SCurve),
+            "smooth" => Some(Curve::SmoothPower),
+            "root" => Some(Curve::Sublinear),
+            "log" => Some(Curve::Logarithmic),
+            _ => Curve::ALL.into_iter().find(|curve| curve.as_str() == name),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Curve::Linear => "linear",
@@ -304,17 +325,36 @@ impl Controls {
         }
     }
 
+    /// The response curve of a stick (its first controller axis); linear when the file names none.
+    pub fn stick_curve(&self, stick: Stick) -> Curve {
+        stick
+            .inputs()
+            .iter()
+            .find_map(|input| self.sources(input)?.iter().find(|source| is_axis_source(source)))
+            .and_then(|source| split_options(source).1.into_iter().find_map(|option| option.strip_prefix("curve=")))
+            .and_then(Curve::from_name)
+            .unwrap_or(Curve::Linear)
+    }
+
+    /// Writes the response curve on every controller axis of both axes of the stick. Other options are kept.
+    pub fn set_stick_curve(&mut self, stick: Stick, curve: Curve) -> Result<(), ControlsError> {
+        self.set_stick_option(stick, "curve", curve.as_str())
+    }
+
     /// Writes `deadzone` (clamped to [0, MAX_DEADZONE]) on every XInput axis source of both axes of the stick.
     /// Other options (`invert`, `curve`, `scale`) are kept.
     pub fn set_stick_deadzone(&mut self, stick: Stick, deadzone: f32) -> Result<(), ControlsError> {
-        let value = format!("{:.3}", deadzone.clamp(0.0, MAX_DEADZONE));
+        self.set_stick_option(stick, "deadzone", &format!("{:.3}", deadzone.clamp(0.0, MAX_DEADZONE)))
+    }
+
+    fn set_stick_option(&mut self, stick: Stick, name: &str, value: &str) -> Result<(), ControlsError> {
         let mut next = self.clone();
         for input in stick.inputs() {
             let updated: Vec<String> = self
                 .sources(input)
                 .unwrap_or(&[])
                 .iter()
-                .map(|source| if is_axis_source(source) { with_option(source, "deadzone", &value) } else { source.clone() })
+                .map(|source| if is_axis_source(source) { with_option(source, name, value) } else { source.clone() })
                 .collect();
             next.set_sources(input, updated)?;
         }
@@ -796,6 +836,39 @@ mod tests {
         let text = controls.render();
         assert!(text.contains("l2 = [\"xinput:LT | deadzone=0.050 curve=quadratic\", \"key:F\"]"));
         assert!(Controls::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn stick_curves_round_trip_and_preserve_existing_options() {
+        let mut controls = Controls::default();
+        assert_eq!(controls.stick_curve(Stick::Left), Curve::Linear);
+        assert_eq!(controls.stick_curve(Stick::Right), Curve::Linear);
+
+        controls.set_stick_deadzone(Stick::Left, 0.125).unwrap();
+        controls.set_stick_curve(Stick::Left, Curve::Quadratic).unwrap();
+        assert_eq!(controls.stick_curve(Stick::Left), Curve::Quadratic);
+        assert!((controls.stick_deadzone(Stick::Left) - 0.125).abs() < 1e-6);
+        for input in ["lstick_x", "lstick_y"] {
+            let source = &controls.sources(input).unwrap()[0];
+            assert!(source.contains("curve=quadratic") && source.contains("deadzone=0.125"), "{source}");
+        }
+        assert!(controls.sources("lstick_y").unwrap()[0].contains("invert=true"));
+
+        controls.set_stick_deadzone(Stick::Left, 0.2).unwrap();
+        controls.set_stick_curve(Stick::Right, Curve::Cubic).unwrap();
+        let restored = Controls::parse(&controls.render()).unwrap();
+        assert_eq!(restored.stick_curve(Stick::Left), Curve::Quadratic);
+        assert_eq!(restored.stick_curve(Stick::Right), Curve::Cubic);
+        assert!((restored.stick_deadzone(Stick::Left) - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn every_curve_is_read_by_its_name() {
+        for curve in Curve::ALL {
+            assert_eq!(Curve::from_name(curve.as_str()), Some(curve));
+        }
+        assert_eq!(Curve::from_name("root"), Some(Curve::Sublinear));
+        assert_eq!(Curve::from_name("steep"), None);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 #include "standalone.hpp"
 
+#include "controls.hpp"
+#include "overlay_menu_scales.hpp"
 #include "pad_mapping.hpp"
 
 #include <algorithm>
@@ -346,7 +348,7 @@ Config parse_config(std::string_view text) {
       valid = value == "0" || value == "1";
     } else if (key == "present_mode") {
       valid = value == "fifo" || value == "mailbox" || value == "immediate";
-    } else if (key == "pad") {
+    } else if (key == "pad" || key == "pad2") {
       gt4::pad::PadChoice choice;  // TASK-148: the controller chosen in the launcher
       valid = gt4::pad::parse_pad_choice(value.c_str(), choice);
     } else if (key == "monitor") {
@@ -375,8 +377,17 @@ Config parse_config(std::string_view text) {
       valid = value == "0" || value == "1";  // TASK-159: the 360-degree chase camera on the right stick (absent = 1)
     } else if (key == "fov_adjust") {
       valid = value == "0" || value == "1";  // TASK-160: the field of view adjustment on R3 + D-pad (absent = 1)
+    } else if (key == "camera_zoom") {
+      valid = (value.size() == 2 || value.size() == 3) && std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+              std::stoi(value) >= 50 && std::stoi(value) <= 200;  // TASK-221: the saved zoom, in percent (absent = 100)
     } else if (key == "trigger_full_range") {
       valid = value == "0" || value == "1";  // TASK-161: the full trigger range (absent = 0, the launcher's toggle)
+    } else if (key == "menu_language") {
+      valid = value == "en-US" || value == "pt-BR";  // TASK-218: the launcher's language, for the game's own menu
+    } else if (key == "menu_render_scales") {
+      valid = !gt4::overlay_menu::parse_render_scales(value.c_str()).empty();  // TASK-222: "50:2,75:3,100:4"
+    } else if (key == "menu_textures") {
+      valid = !value.empty();  // TASK-222: the folder, also while the packs are off
     } else if (key == "hw_hud") {
       valid = value == "1" || value == "fps";  // TASK-135, TASK-175: the performance HUD, the full panel or the frame rate alone
     } else if (key == "hw_present_shared_queue") {
@@ -402,6 +413,61 @@ Config parse_config(std::string_view text) {
     config.values[key] = value;
   }
   return config;
+}
+
+void apply_menu_changes(Config &config, const gt4::menu_changes::Changes &changes) {
+  for (const auto &[id, value] : changes) {
+    if (id == "fullscreen" || id == "camera_360" || id == "trigger_full_range") {
+      if (value == "on" || value == "off") config.values[id] = value == "on" ? "1" : "0";
+    } else if (id == "language") {
+      if (value == "en-US" || value == "pt-BR") config.values["menu_language"] = value;
+    } else if (id == "camera_zoom") {
+      const Config zoom = parse_config("camera_zoom=" + value);
+      if (zoom.values.contains(id)) config.values[id] = value;
+    } else if (gt4::controls::ControlMap map; gt4::controls::set_analog(map, id, value)) {
+      std::string &analog = config.values["analog"];  // over controls.toml
+      analog += (analog.empty() ? "" : ";") + id + "=" + value;
+    } else if (id == "vsync") {
+      if (value == "on" || value == "off") {
+        config.values["present_mode"] = value == "on" ? "fifo" : "immediate";
+        config.values.erase("hw_present_mode");
+      }
+    } else if (id == "render_scale") {
+      // The launcher's percentage; what it is in the renderer's multipliers comes from the launcher too.
+      const auto scales = config.values.find("menu_render_scales");
+      if (scales != config.values.end())
+        for (const gt4::overlay_menu::RenderScale &scale : gt4::overlay_menu::parse_render_scales(scales->second.c_str()))
+          if (std::to_string(scale.percent) == value) config.values["hw_scale"] = std::to_string(scale.multiplier);
+    } else if (id == "frame_rate") {
+      if (value == "30") {
+        config.values["hw_frame_skip"] = "2";
+        config.values.erase("hw_frame_skip_adaptive");
+      } else if (value == "60") {
+        config.values["hw_frame_skip_adaptive"] = "1";
+        config.values.erase("hw_frame_skip");
+      }
+    } else if (id == "effect_flares" || id == "effect_road_sheen") {
+      if (value == "true" || value == "false") config.values["hw_" + id] = value == "true" ? "0" : "1";  // the variable turns it off
+    } else if (id == "effect_targets") {
+      if (value == "full" || value == "1x") config.values["hw_effect_targets"] = value == "1x" ? "1" : "0";
+    } else if (id == "fxaa") {
+      if (value == "true") config.values["hw_postfx"] = "fxaa";
+      if (value == "false") config.values.erase("hw_postfx");
+    } else if (id == "coregs_sharpening") {
+      if (value == "off") config.values.erase("hw_sharpening");
+      if (value == "mild") config.values["hw_sharpening"] = "2";
+      if (value == "medium") config.values["hw_sharpening"] = "0.2";
+      if (value == "strong") config.values["hw_sharpening"] = "0";
+    } else if (id == "texture_load") {
+      const auto folder = config.values.find("menu_textures");
+      if (value == "true" && folder != config.values.end()) config.values["hw_textures"] = folder->second;
+      if (value == "false") config.values.erase("hw_textures");
+    } else if (id == "performance_hud") {
+      if (value == "off") config.values.erase("hw_hud");
+      if (value == "fps") config.values["hw_hud"] = "fps";
+      if (value == "full") config.values["hw_hud"] = "1";
+    }
+  }
 }
 
 // TASK-117: a direct start with Performance mode on gets the flare limits too. At Play the launcher sets
@@ -442,9 +508,15 @@ Environment config_environment(const Config &config) {  Environment out;
   if (const auto *value = get("monitor")) out.emplace_back("GT4_MONITOR", *value);
   if (const auto *value = get("output_size")) out.emplace_back("GT4_OUTPUT_SIZE", *value);
   if (const auto *value = get("pad")) out.emplace_back("GT4_PAD", *value);
+  if (const auto *value = get("pad2")) out.emplace_back("GT4_PAD2", *value);
   if (const auto *value = get("camera_360")) out.emplace_back("GT4_CAMERA_360", *value);
   if (const auto *value = get("fov_adjust")) out.emplace_back("GT4_FOV_ADJUST", *value);
+  if (const auto *value = get("camera_zoom")) out.emplace_back("GT4_CAMERA_ZOOM", *value);
+  if (const auto *value = get("analog")) out.emplace_back("GT4_ANALOG", *value);
+  if (const auto *value = get("menu_render_scales")) out.emplace_back("GT4_MENU_RENDER_SCALES", *value);
+  if (const auto *value = get("menu_textures")) out.emplace_back("GT4_MENU_TEXTURES", *value);
   if (const auto *value = get("trigger_full_range")) out.emplace_back("GT4_TRIGGER_FULL_RANGE", *value);
+  if (const auto *value = get("menu_language")) out.emplace_back("GT4_MENU_LANGUAGE", *value);
   if (const auto *value = get("wheel_file")) out.emplace_back("GT4_WHEEL_FILE", *value);
   if (const auto *value = get("async_gs"); value && *value == "0") out.emplace_back("GT4_GS_SYNC", "1");
   if (const auto *value = get("performance_report"); value && *value == "1") out.emplace_back("GT4_PERF", "1");

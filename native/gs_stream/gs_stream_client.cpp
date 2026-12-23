@@ -1392,16 +1392,41 @@ void post_read_fifo_nowait(std::uint32_t qwords) {
   if (Client *c = client()) c->post_queued_readback(qwords);
 }
 
+namespace {
+void (*g_after_vsync)() = nullptr;  // EE thread only
+}
+
 void on_vsync(bool odd_field) {
   // TASK-084 step 3 holds the VSYNC until the frame's VU1 output is in stream order; this applies to the in-process
   // hw sink as well (TASK-027), whose VSYNC flushes and presents the frame.
   if (g_defer_vsync) {
     g_pending_vsync = odd_field;
     g_has_pending_vsync = true;
-    return;
+  } else if (const InProcessSink *sink = hw_sink()) {
+    sink->vsync(odd_field);
+  } else if (Client *c = client()) {
+    c->vsync(odd_field);
   }
-  if (const InProcessSink *sink = hw_sink()) return sink->vsync(odd_field);
-  if (Client *c = client()) c->vsync(odd_field);
+  if (g_after_vsync) g_after_vsync();
+}
+
+void set_after_vsync(void (*hook)()) { g_after_vsync = hook; }
+
+bool can_repaint() {
+  const InProcessSink *sink = hw_sink();
+  return sink != nullptr && sink->repaint != nullptr;
+}
+
+void repaint() {
+  if (can_repaint()) hw_sink()->repaint();
+}
+
+gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted) {
+  return can_repaint() && hw_sink()->apply_graphics != nullptr ? hw_sink()->apply_graphics(wanted) : wanted;
+}
+
+void prepare_scale(int scale, gt4::live::ShaderWork &work) {
+  if (can_repaint() && hw_sink()->prepare_scale != nullptr) hw_sink()->prepare_scale(scale, work);
 }
 
 void set_vsync_deferral(bool defer) { g_defer_vsync = defer; }

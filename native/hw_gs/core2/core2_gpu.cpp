@@ -204,6 +204,8 @@ struct Gpu::Impl {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     bool inFlight = false;
     std::uint32_t passTimestamps = 0;  // B4: draw pass timestamp pairs written in this slot's recording
+    std::uint32_t catCount = 0;        // TASK-182: category marks written in this slot's recording
+    std::uint8_t catKinds[512] = {};
     std::vector<Image> doomed;  // released once this slot's submission is complete
     std::uint64_t serial = 0;   // IN-439: the number of the submission this slot carries (1, 2, ...)
     // TASK-178 diagnostics (timestamp ticks, 0: none): this slot's last finished command buffer end, and, for the first
@@ -235,6 +237,14 @@ struct Gpu::Impl {
                                     : std::getenv("GT4_PERF") || std::getenv("GT4_HW_PROFILE_EVERY") || std::getenv("GT4_MTVU_REPORT_EVERY");
   static constexpr std::uint32_t kTimestampsPerSlot = 2u + 2u * kPassTimestampPairs;
   VkQueryPool timestamps = VK_NULL_HANDLE;
+  // TASK-182 (GT4_CORE2_GPU_CATEGORIES=1, diagnostics): where the GPU time of a recording goes by kind of work. Each change of
+  // kind writes a bottom-of-pipe timestamp (no barrier), so a kind owns the time from its mark to the next one: the work
+  // that finishes in between, including the tail of an earlier command that overlapped it. Times are read in wait_slot.
+  enum : std::uint32_t { kCatDraw, kCatCompose, kCatDeinterlace, kCatFxaa, kCatPresent, kCatUpload, kCatCompute,
+                         kCatReadback, kCatStartGap, kCatKinds };
+  static constexpr std::uint32_t kCatPoints = 512;
+  const bool catOn = std::getenv("GT4_CORE2_GPU_CATEGORIES") != nullptr;
+  VkQueryPool catPool = VK_NULL_HANDLE;
   // IN-422: the window of the next texture decode (SetDecodeWindow).
   const std::uint8_t *windowMemory = nullptr;
   std::uint32_t windowFirstPage = 0, windowPages = 0;
@@ -344,6 +354,12 @@ struct Gpu::Impl {
   // (hw_postfx_fxaa.comp: 0 source, 1 output), each with its own set layout; the images follow the display size.
   Image deinterlaceHistory[gpu::kGpuDeinterlaceHistory];
   Image deinterlaceWoven, deinterlaceOutput, fxaa;
+  // TASK-182 R8: the image the post chain last produced (the display image, or with GT4_CORE2_DEINT_FIELD_COMPOSE=1 still
+  // the display image: the deinterlace writes its result there). FXAA, the presentation resample and the host read use it.
+  Image *post = &display;
+  // TASK-182 R8: the history entry the next display merge composes into (PrepareDeinterlace), or null when the merge
+  // writes the display image.
+  Image *fieldTarget = nullptr;
   // IN-432: presentation resampling (core2_present_scale.comp: 0 source, 1 output); two passes ping-pong through
   // presentA and presentB, the last one writes presentOut.
   Image presentA, presentB, presentOut;
@@ -908,6 +924,26 @@ struct Gpu::Impl {
     return &selfCopies.back().image;
   }
 
+  // TASK-182 step 2a, row R1 of docs/hw-renderer-spec/STUDY-BARRIER-SCOPE.md: the self copy drawn inside the open
+  // render pass. core2_self_copy.frag moves the sampled rectangle (the rectangle the transfer copies) into the pooled
+  // image as a storage-image write from the fragment stage, ordered with fragment barriers (draw to draw), instead of a
+  // vkCmdCopyImage that needs the pass closed. GT4_CORE2_SELF_COPY_DRAW=1 turns it on; the default is the transfer.
+  //
+  // The transfer stays the path wherever the draw cannot apply: the colour-attachment path (IN-481, `ropOn`: a sampled
+  // image may be an attachment of the open pass), a rectangle the framebuffer scissor cannot hold, and
+  // GT4_CORE2_LAZY_BARRIERS=0 (which orders every command with a full barrier, illegal inside a pass). Every decision
+  // is counted in the TASK-182 trace.
+  bool selfCopyDraw = std::getenv("GT4_CORE2_SELF_COPY_DRAW") != nullptr &&
+                      std::strcmp(std::getenv("GT4_CORE2_SELF_COPY_DRAW"), "0") != 0;
+  VkDescriptorSetLayout selfCopySetLayout = VK_NULL_HANDLE;  // 0 the source view, 1 the pooled copy view
+  VkPipelineLayout selfCopyLayout = VK_NULL_HANDLE;          // no push constants: the scissor says what to copy
+  VkShaderModule selfCopyVertexModule = VK_NULL_HANDLE, selfCopyModule = VK_NULL_HANDLE;
+  VkPipeline selfCopyPipeline = VK_NULL_HANDLE;  // core2_self_copy.vert + .frag, the storage draw pass
+  // True while a pooled self-copy image may have been written or read since the last full barrier. The draws of a pass
+  // are ordered by its fragment barriers; a copy recorded when no pass is open (a compute or transfer command ended it)
+  // records a full barrier first. full_barrier() clears it.
+  bool copyImagesUnordered = false;
+
   VkShaderModule make_module(const std::uint32_t *words, std::size_t count, std::string &error) {
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     info.codeSize = count * sizeof(std::uint32_t);
@@ -1017,6 +1053,57 @@ struct Gpu::Impl {
     return pipeline;
   }
 
+  // TASK-182 R1: the pipeline of the self copy draw (core2_self_copy.vert/.frag). No vertex input and no vertex buffer
+  // (the three corners of a full-screen triangle come from gl_VertexIndex), no colour attachment (the fragment stage
+  // stores the source word at its own pixel of the destination), dynamic viewport and scissor, and the draw pass's
+  // render pass so that the draw runs inside a pass the targets' own draws opened.
+  VkPipeline make_self_copy_pipeline(std::string &error) {
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = selfCopyVertexModule;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = selfCopyModule;
+    stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount = 0;
+    VkDynamicState dynamicStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamicStates;
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertexInput;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = selfCopyLayout;
+    info.renderPass = renderPass;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    check(gt4_hwd_vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline),
+          "vkCreateGraphicsPipelines", error);
+    return pipeline;
+  }
+
   // IN-496: the key's ROP slot for a batch of an interlock GPU drawn with the plain module: its primitives share no pixel,
   // so they need no order among them, and a read-modify-write of one image costs half on the HD 620 without the interlock
   // (GT4's full-screen colour passes). A wait before and after keeps it in order with the other batches.
@@ -1025,6 +1112,7 @@ struct Gpu::Impl {
   // GT4_CORE2_PLAIN_DISJOINT=0 or 1 overrides that (A/B).
   bool plainDisjoint = false;
   bool skipRoadSheen = false;  // IN-501
+  gt4::hw::DeviceProfile profile;  // TASK-222: asked again when the scale changes
   // IN-503: the plain variant of the road's sheen: a pixel with no destination alpha gets no colour, so it leaves before it
   // samples or stores. Its alpha lane stays as it was instead of taking the texel's, which the next pass overwrites.
   // GT4_CORE2_SHEEN_EARLY=0 turns it off (A/B).
@@ -1259,7 +1347,7 @@ struct Gpu::Impl {
     // something the driver has not compiled before. Only the prepare's own stamp proves that; without it this session
     // keeps the uber pipeline (same pixels) and records its variants for the next prepare.
     if (!compiles_in_play()) {
-      const PreparedStamp stamp = prepared_stamp();
+      const PreparedStamp stamp = prepared_stamp(scale);
       if (!prepared_for(stamp)) {
         std::fprintf(stderr, "[core2] shader cache: no prepare for the %u recorded variants at %ux on this card and driver; "
                      "this session draws them with the uber pipeline (the same pixels) and compiles nothing (TASK-204)\n",
@@ -1334,7 +1422,7 @@ struct Gpu::Impl {
     return h;
   }
 
-  PreparedStamp prepared_stamp() const {
+  PreparedStamp prepared_stamp(std::uint32_t atScale) const {
     PreparedStamp stamp{};  // TASK-204: braces zero the padding too, and prepared_for compares every byte
     stamp.shaderSet = shaderSetHash;
     stamp.list = hash_shader_words(1469598103934665603ull, kKnownVariantWords, std::size(kKnownVariantWords));
@@ -1349,7 +1437,7 @@ struct Gpu::Impl {
     const std::vector<SpecKey> listed = variants_file_keys();
     stamp.variantCount = static_cast<std::uint32_t>(listed.size());
     stamp.variants = variant_list_hash(listed);
-    stamp.scale = scale;  // TASK-206: the scale its list was expanded for
+    stamp.scale = atScale;  // TASK-206: the scale its list was expanded for
     return stamp;
   }
 
@@ -1366,14 +1454,14 @@ struct Gpu::Impl {
            std::filesystem::exists(shaderCacheFolder / "variants.bin");
   }
 
-  // The shipped list and the sessions' own, at this renderer's scale and without what this card never asks for.
+  // The shipped list and the sessions' own, for a session at `atScale` and without what this card never asks for.
   // TASK-206: every source key is expanded to the shape(s) a session at this scale can ask for (variant_scaled_keys):
   // the sampled image at 1x and, above 1x, that image as a target drawn at the scale. A source key recorded at another
   // scale is not added as it is, because no session at this scale can ask for it; its state is kept through its 1x
   // shape. TASK-204: `recorded` receives how many of the returned keys came from the sessions' own list (variants.bin)
   // and were not already in the shipped one, `added` how many keys the scale expansion added beyond the 1x shapes (0 at
   // 1x).
-  std::vector<SpecKey> variants_to_prepare(std::size_t *recorded = nullptr, std::size_t *added = nullptr) const {
+  std::vector<SpecKey> variants_to_prepare(std::uint32_t atScale, std::size_t *recorded = nullptr, std::size_t *added = nullptr) const {
     std::vector<SpecKey> keys;
     std::unordered_set<SpecKey, SpecKeyHash> seen;
     const auto add = [&](const std::uint32_t *words) {
@@ -1403,7 +1491,7 @@ struct Gpu::Impl {
     for (std::size_t pass = 0; pass < 2; ++pass) {
       for (std::size_t i = 0; i < sources.size(); ++i) {
         std::uint32_t twins[2][kKeyWords];
-        const std::size_t shapes = variant_scaled_keys(sources[i].data(), scale, twins);
+        const std::size_t shapes = variant_scaled_keys(sources[i].data(), atScale, twins);
         if (pass >= shapes || !add(twins[pass])) continue;
         if (pass == 1) ++fromScale;
         else if (i >= shippedCount) ++fromFile;
@@ -1412,6 +1500,73 @@ struct Gpu::Impl {
     if (recorded) *recorded = fromFile;
     if (added) *added = fromScale;
     return keys;
+  }
+
+  // TASK-222: the compile thread ends and the shader files hold what this session asked for so far. It starts again with the next
+  // variant, or with take_prepared_variants().
+  void stop_variant_worker() {
+    if (specThread.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(specMutex);
+        specStop = true;
+      }
+      specWake.notify_all();
+      specThread.join();
+      specStop = false;
+    }
+    save_shader_cache();
+  }
+
+  // TASK-222: the session went to another scale. When the shader cache was prepared for it, its variants are created now, on the
+  // worker and from the cache, as at a start (queue_known_variants); else their draws keep the uber pipeline (the same pixels)
+  // and the next prepare has them.
+  void take_prepared_variants() {
+    if (shaderCacheFolder.empty() || specMode != SpecMode::async || compiles_in_play() || !prepared_for(prepared_stamp(scale))) return;
+    const std::vector<SpecKey> listed = variants_file_keys();
+    std::lock_guard<std::mutex> lock(specMutex);
+    take_spec_results();
+    specKnown = listed;
+    specKnownFromFile = listed.size();
+    specQueue.clear();
+    for (const SpecKey &key : listed) {
+      const std::uint32_t rop = key[kSpecFieldCount + 2];
+      if (rop != 0 && rop != kPlainWord && rop != kPlainSheenWord && (!ropOn || (rop_blend_mode(rop) && ropBlendModule == VK_NULL_HANDLE))) continue;
+      if (specLocal.count(key) != 0 || quarantined.count(key) != 0) continue;
+      if (specSeen.insert(key).second || specDeferred.erase(key) != 0) specQueue.push_back(key);
+    }
+    if (!specQueue.empty()) specThread = std::thread([this] { spec_worker(); });
+  }
+
+  // TASK-222: what depends on the scale beside the images: the framebuffer's limits, the clears and how a point is drawn.
+  bool set_scale(std::uint32_t wanted, float wantedShift, std::string &error) {
+    scale = wanted;
+    shift = wantedShift;
+    if (clearWholeSetting < 0) clearTopZero = integrated || scale > 1;  // IN-494
+    if (framebuffer) gt4_hwd_vkDestroyFramebuffer(device, framebuffer, nullptr);
+    framebuffer = VK_NULL_HANDLE;
+    if (!make_framebuffer(error)) return false;
+    // A device without points of this size draws them as triangles, at every scale from then on.
+    const char *quadSwitch = std::getenv("GT4_CORE2_POINT_QUADS");
+    if (pointQuads || quadSwitch || profile.points_of_size(static_cast<float>(scale))) return true;
+    if (!pointQuadModule) pointQuadModule = make_module(hwgs::shaders::hw_vertex_point_quad_words, hwgs::shaders::hw_vertex_point_quad_word_count, error);
+    if (!pointQuadModule) return false;
+    const VkPipeline points = make_graphics(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, fragmentModule, error, nullptr, 0, false, true);
+    if (!points) return false;
+    gt4_hwd_vkDestroyPipeline(device, pipelines[0], nullptr);
+    pipelines[0] = points;
+    pointQuads = true;
+    return true;
+  }
+
+  bool make_framebuffer(std::string &error) {
+    framebufferWidth = std::min<std::uint32_t>(limits.maxFramebufferWidth, 2048u * scale);
+    framebufferHeight = std::min<std::uint32_t>(limits.maxFramebufferHeight, 2048u * scale);
+    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fb.renderPass = renderPass;
+    fb.width = framebufferWidth;
+    fb.height = framebufferHeight;
+    fb.layers = 1;
+    return check(gt4_hwd_vkCreateFramebuffer(device, &fb, nullptr, &framebuffer), "vkCreateFramebuffer", error);
   }
 
   // Worker thread, or the GS thread once the worker has stopped.
@@ -1817,7 +1972,7 @@ struct Gpu::Impl {
 
   // ---- Recording ---------------------------------------------------------------------------------------
   // Diagnostics: full barriers by the command that needed one and why (BarrierReport, GT4_CORE2_BARRIER_TRACE=1).
-  // Labels are string literals, so they are compared by address.
+  // Labels are string literals (or __builtin_FUNCTION names), compared by address first and then by text.
   const char *barrierLabel = "other";
   const char *barrierKind = "";
   struct BarrierReason {
@@ -1827,24 +1982,60 @@ struct Gpu::Impl {
   };
   std::vector<BarrierReason> barrierReasons;
 
-  void full_barrier() {
+  // TASK-182 diagnostics (GT4_CORE2_BARRIER_TRACE=1): how the GPU is synchronised and fed, as counts only; nothing here
+  // changes what is recorded. Rows are keyed by text so a reason can name its command and its hazard.
+  struct SyncTrace {
+    bool on = std::getenv("GT4_CORE2_BARRIER_TRACE") != nullptr;
+    struct Row {
+      std::string key;
+      std::uint64_t count = 0;
+      std::uint64_t batches = 0, commands = 0, fragmentBarriers = 0;  // passes: what the ended passes held
+    };
+    std::vector<Row> fragmentBarriers;  // by reason, in-pass (and rop pass switches)
+    std::vector<Row> passEnds;          // render pass ends by reason
+    std::vector<Row> flushes;           // draw flushes (the deferred batches recorded) by what asked for them
+    std::vector<Row> submits;           // submissions by caller
+    std::vector<Row> setAllocations;    // transient descriptor sets by kind
+    // TASK-182 step 2a: spec 8.8 self copies by the path they took and whether the copied rectangle meets the rectangle
+    // the batch that samples it draws (the oracle's D3 path 2 needs a disjoint one to copy nothing at all).
+    std::vector<Row> selfCopies;
+    std::uint64_t passBatches = 0, passCommands = 0, passFragmentBarriers = 0;  // the open pass so far
+    std::uint64_t updateCalls = 0, updateWrites = 0;
+    std::uint64_t bindDescriptorSets = 0, bindPipelines = 0, bindVertexBuffers = 0, setViewports = 0, setScissors = 0,
+                  pushConstants = 0, drawCalls = 0, batchesRecorded = 0;
+    static Row &row(std::vector<Row> &rows, const std::string &key) {
+      for (Row &candidate : rows) {
+        if (candidate.key == key) return candidate;
+      }
+      rows.push_back(Row{key});
+      return rows.back();
+    }
+  } trace;
+
+  void full_barrier(const char *why = __builtin_FUNCTION()) {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
                                 &barrier, 0, nullptr, 0, nullptr);
     stats.fullBarriers++;
-    bool counted = false;
-    for (BarrierReason &reason : barrierReasons) {
-      if (reason.label == barrierLabel && reason.kind == barrierKind) {
-        ++reason.count;
-        counted = true;
-        break;
+    if (trace.on) {
+      // A barrier no command labelled is named after the function that recorded it.
+      const char *label = std::strcmp(barrierLabel, "other") == 0 ? why : barrierLabel;
+      bool counted = false;
+      for (BarrierReason &reason : barrierReasons) {
+        if ((reason.label == label || std::strcmp(reason.label, label) == 0) &&
+            (reason.kind == barrierKind || std::strcmp(reason.kind, barrierKind) == 0)) {
+          ++reason.count;
+          counted = true;
+          break;
+        }
       }
+      if (!counted) barrierReasons.push_back({label, barrierKind, 1});
     }
-    if (!counted) barrierReasons.push_back({barrierLabel, barrierKind, 1});
     drewSinceBarrier = false;
     mayLowerDepth.clear();
+    copyImagesUnordered = false;  // a full barrier covers every pooled self-copy image
     pendingBufferReads = pendingBufferWrites = 0;  // everything before is ordered against everything after
     pendingGlmReads.clear();
     pendingGlmWrites.clear();
@@ -2006,15 +2197,22 @@ struct Gpu::Impl {
     const bool glmRaw = glmReads.meets(pendingGlmWrites) || glmWrites.meets(pendingGlmWrites);
     const bool glmWar = glmWrites.meets(pendingGlmReads);
     bool hazard = clutHazard || glmRaw || glmWar;
-    for (const Use &use : reads) hazard = hazard || pendingWrites.conflicts(use.serial, use.region);
-    for (const Use &use : writes) {
-      hazard = hazard || pendingWrites.conflicts(use.serial, use.region) || pendingReads.conflicts(use.serial, use.region);
+    bool imageRaw = false, imageWaw = false, imageWar = false;  // TASK-182: which image pair (diagnostics)
+    for (const Use &use : reads) {
+      imageRaw = imageRaw || pendingWrites.conflicts(use.serial, use.region);
     }
+    for (const Use &use : writes) {
+      imageWaw = imageWaw || pendingWrites.conflicts(use.serial, use.region);
+      imageWar = imageWar || pendingReads.conflicts(use.serial, use.region);
+    }
+    hazard = hazard || imageRaw || imageWaw || imageWar;
     if (hazard || pendingReads.size() + pendingWrites.size() > 512) {
       barrierKind = clutHazard ? ((pendingBufferWrites & (bufferReads | bufferWrites)) != 0 ? "clut buffer" : "clut buffer war")
                     : glmRaw   ? "glm pages"
                     : glmWar   ? "glm pages war"
-                    : hazard   ? "image"
+                    : imageRaw ? "image raw"
+                    : imageWaw ? "image waw"
+                    : imageWar ? "image war"
                                : "overflow";
       full_barrier();
       barrierKind = "";
@@ -2041,12 +2239,15 @@ struct Gpu::Impl {
     }
     if (!deferred.empty()) {
       bool dependsOnDraws = false;
+      const char *dependency = "reads what a draw writes";  // TASK-182 diagnostics
       for (const Use &use : reads) dependsOnDraws = dependsOnDraws || drawWrites.conflicts(use.serial, use.region);
       for (const Use &use : writes) {
+        if (!dependsOnDraws && drawWrites.conflicts(use.serial, use.region)) dependency = "writes what a draw writes";
+        else if (!dependsOnDraws && drawReads.conflicts(use.serial, use.region)) dependency = "writes what a draw reads";
         dependsOnDraws = dependsOnDraws || drawWrites.conflicts(use.serial, use.region) ||
                          drawReads.conflicts(use.serial, use.region);
       }
-      if (dependsOnDraws) flush_draws();
+      if (dependsOnDraws) flush_draws(label, dependency);
     }
     const GlmPages glmRead = (bufferReads & kGlmBuffer) == 0 ? GlmPages{} : glmReads ? *glmReads : GlmPages::all();
     const GlmPages glmWrite = (bufferWrites & kGlmBuffer) == 0 ? GlmPages{} : glmWrites ? *glmWrites : GlmPages::all();
@@ -2072,12 +2273,28 @@ struct Gpu::Impl {
   std::uint32_t profileNext = 0;
   std::vector<std::string> profileLabels;  // label of query pair (2i, 2i + 1)
   // TASK-134: a view, so the commands' labels (touch passes a C string) build no std::string while nothing profiles.
+  static std::uint32_t category_of(std::string_view label) {
+    if (label == "compose") return kCatCompose;
+    for (const char *upload : {"upload atlas", "upload image", "glm upload", "copy image", "self copy", "glm write (target)",
+                               "patch (cpu words)"}) {
+      if (label == upload) return kCatUpload;
+    }
+    return kCatCompute;  // clear, fill, decode, dirty patch, palette row, clut work, tone
+  }
+  void cat_mark(std::uint32_t kind) {
+    if (!catOn || !catPool) return;
+    Slot &current = slots[slot];
+    if (current.catCount >= kCatPoints || (current.catCount != 0 && current.catKinds[current.catCount - 1] == kind)) return;
+    gt4_hwd_vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, catPool, slot * kCatPoints + current.catCount);
+    current.catKinds[current.catCount++] = static_cast<std::uint8_t>(kind);
+  }
   void prof_begin(std::string_view label) {
+    if (catOn && !profiling && !label.empty()) cat_mark(category_of(label));
     if (!profiling || profileOpen || profileNext + 2u > kProfileQueries) return;
     if (renderPassOpen) {
-      fragment_barrier();
+      fragment_barrier("profile");
     } else {
-      full_barrier();
+      full_barrier("profile");
     }
     gt4_hwd_vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, profileNext);
     profileLabels.emplace_back(label);
@@ -2108,6 +2325,7 @@ struct Gpu::Impl {
     VkViewport viewport{};
     std::uint32_t push[8] = {};
     bool textureFromTarget = false;
+    const char *sampleKind = "memory texture";  // TASK-182 diagnostics: what textureFromTarget samples
     // IN-492, image serials (0: none): the depth image this batch reads before the interlock, the one it writes other than
     // upwards, and the frame it writes (a frame's words may be read as depth by another batch).
     std::uint64_t peeksDepth = 0, lowersDepth = 0, frameSerial = 0;
@@ -2162,6 +2380,7 @@ struct Gpu::Impl {
     stats.renderPasses++;
     renderPassOpen = true;
     passState = PassState{};
+    trace.passBatches = trace.passCommands = trace.passFragmentBarriers = 0;
   }
 
   // One batch's commands, inside the open render pass; `first` is the pass's first batch (no barrier before it).
@@ -2195,6 +2414,7 @@ struct Gpu::Impl {
     stats.renderPasses++;
     renderPassOpen = true;
     passState = PassState{};
+    trace.passBatches = trace.passCommands = trace.passFragmentBarriers = 0;
   }
 
   // Between a pass of storage writes and one of attachment writes (either order), or two of attachments.
@@ -2206,17 +2426,18 @@ struct Gpu::Impl {
     const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     gt4_hw_vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     stats.fragmentBarriers++;
+    if (trace.on) ++SyncTrace::row(trace.fragmentBarriers, "rop pass switch (between passes)").count;
     drewSinceBarrier = false;
     mayLowerDepth.clear();
   }
 
   void record_draw(const DeferredDraw &draw, bool first) {
     prof_begin(draw.profileLabel);
-    if (draw.plain && drewSinceBarrier) fragment_barrier();  // IN-496
+    if (draw.plain && drewSinceBarrier) fragment_barrier("plain batch, wait before (IN-496)");
     if (earlyOut) {  // IN-492
       if (draw.peeksDepth != 0 && !draw.rop &&
           std::find(mayLowerDepth.begin(), mayLowerDepth.end(), draw.peeksDepth) != mayLowerDepth.end()) {
-        fragment_barrier();
+        fragment_barrier("depth peek before the interlock (IN-492)");
       }
       if (draw.frameSerial != 0 && std::find(mayLowerDepth.begin(), mayLowerDepth.end(), draw.frameSerial) == mayLowerDepth.end()) {
         mayLowerDepth.push_back(draw.frameSerial);
@@ -2228,12 +2449,18 @@ struct Gpu::Impl {
     if (!draw.rop && !first && drewSinceBarrier && ((!interlock && !groupDisjoint) || draw.textureFromTarget)) {
       // A texture taken from a target reads pixels other than its own (no interlock order). Without pixel interlock a
       // batch waits for the one before through its first command (IN-471), or always with GT4_CORE2_GROUP_DISJOINT=0.
-      fragment_barrier();
+      fragment_barrier(draw.textureFromTarget ? draw.sampleKind : "batches wait for each other (no interlock, group off)");
     }
     PassState &bound = passState;
+    if (trace.on) {
+      ++trace.batchesRecorded;
+      ++trace.passBatches;
+      trace.passCommands += draw.commandCount;
+    }
     if (!skipRedundant || draw.set != bound.set || draw.uniformOffset != bound.uniformOffset) {
       gt4_hwd_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 1, &draw.set, 1,
                                       &draw.uniformOffset);
+      if (trace.on) ++trace.bindDescriptorSets;
       bound.set = draw.set;
       bound.uniformOffset = draw.uniformOffset;
     }
@@ -2244,35 +2471,41 @@ struct Gpu::Impl {
       if (!bound.vertexRing) {
         const VkDeviceSize ringStart = 0;
         gt4_hwd_vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &ringStart);
+        if (trace.on) ++trace.bindVertexBuffers;
         bound.vertexRing = true;
       }
       baseVertex = static_cast<std::uint32_t>(draw.vertexOffset / sizeof(gpu::GpuVertex));
     } else {
       gt4_hwd_vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &draw.vertexOffset);
+      if (trace.on) ++trace.bindVertexBuffers;
       bound.vertexRing = false;
     }
     if (!skipRedundant || !bound.viewportSet || std::memcmp(&draw.viewport, &bound.viewport, sizeof draw.viewport) != 0) {
       gt4_hwd_vkCmdSetViewport(cmd, 0, 1, &draw.viewport);
+      if (trace.on) ++trace.setViewports;
       bound.viewportSet = true;
       bound.viewport = draw.viewport;
     }
     if (!skipRedundant || !bound.pushSet || std::memcmp(draw.push, bound.push, sizeof draw.push) != 0) {
       gt4_hwd_vkCmdPushConstants(cmd, drawLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                  sizeof draw.push, draw.push);
+      if (trace.on) ++trace.pushConstants;
       bound.pushSet = true;
       std::memcpy(bound.push, draw.push, sizeof draw.push);
     }
     for (std::uint32_t i = 0; i < draw.commandCount; ++i) {
       const DeferredCommand &command = deferredCommands[draw.firstCommand + i];
-      if (!draw.rop && command.barrierFirst && drewSinceBarrier) fragment_barrier();
+      if (!draw.rop && command.barrierFirst && drewSinceBarrier) fragment_barrier("primitive may share a pixel with an earlier one");
       if (!skipRedundant || !bound.scissorSet ||
           std::memcmp(&command.scissor, &bound.scissor, sizeof command.scissor) != 0) {
         gt4_hwd_vkCmdSetScissor(cmd, 0, 1, &command.scissor);
+        if (trace.on) ++trace.setScissors;
         bound.scissorSet = true;
         bound.scissor = command.scissor;
       }
       if (!skipRedundant || command.pipeline != bound.pipeline) {
         gt4_hwd_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, command.pipeline);
+        if (trace.on) ++trace.bindPipelines;
         bound.pipeline = command.pipeline;
       }
       if (pointQuads && command.pipeline == pipelines[0]) {
@@ -2284,15 +2517,74 @@ struct Gpu::Impl {
       }
       if (command.pipeline == pipelines[0]) stats.points += command.count;
       stats.draws++;
+      if (trace.on) ++trace.drawCalls;
       drewSinceBarrier = true;
     }
-    if (draw.plain) fragment_barrier();  // IN-496
+    if (draw.plain) fragment_barrier("plain batch, wait after (IN-496)");
     prof_end();
   }
 
+  // TASK-182 R1: the self copy (spec 8.8) recorded as a draw inside the open render pass, in place of a vkCmdCopyImage
+  // that needs the pass closed. `left, top, right, bottom` are the copied rectangle in output pixels, half-open. The
+  // pass is the storage draw pass (no attachments), so a fragment barrier orders the earlier draws' stores to the
+  // source before the copy's loads, and the batch that samples the copy (recorded right after it) is ordered by its own
+  // texture-from-target barrier. A word keeps its own pixel, exactly what the transfer copied.
+  bool record_self_copy(const Image &source, Image &destination, std::int32_t left, std::int32_t top,
+                        std::int32_t right, std::int32_t bottom, std::string &error) {
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!allocate_set(selfCopySetLayout, set, error)) return false;  // may submit: before the pass, never inside it
+    VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, source.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, destination.view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet writes[2]{};
+    for (std::uint32_t i = 0; i < 2; ++i) {
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = set;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      writes[i].pImageInfo = &images[i];
+    }
+    update_sets(2, writes);
+    if (!renderPassOpen) {
+      // A pass was ended by a compute or transfer command since the last copy: a full barrier is the only thing that
+      // orders the pooled copy image's earlier readers against this write across the pass boundary.
+      if (copyImagesUnordered) full_barrier("self copy draw: the pooled copy was used before this pass");
+      if (!begin_recording(error)) return false;
+      begin_draw_pass();
+    }
+    fragment_barrier("self copy draw: after the draws that wrote the source");
+    gt4_hwd_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, selfCopyPipeline);
+    gt4_hwd_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, selfCopyLayout, 0, 1, &set, 0, nullptr);
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(framebufferWidth), static_cast<float>(framebufferHeight),
+                              0.0f, 1.0f};
+    gt4_hwd_vkCmdSetViewport(cmd, 0, 1, &viewport);
+    const VkRect2D scissor{{left, top},
+                           {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(bottom - top)}};
+    gt4_hwd_vkCmdSetScissor(cmd, 0, 1, &scissor);
+    gt4_hwd_vkCmdDraw(cmd, 3, 1, 0, 0);
+    passState = PassState{};  // the copy bound its own pipeline, set and viewport: the batch sets its own again
+    drewSinceBarrier = true;
+    copyImagesUnordered = true;
+    stats.selfCopies++;
+    stats.selfCopyDraws++;
+    stats.selfCopyPixels += static_cast<std::uint64_t>(right - left) * static_cast<std::uint64_t>(bottom - top);
+    if (trace.on) ++trace.drawCalls;
+    return true;
+  }
+
   // Records the deferred batches in one render pass, ordered against the pending compute and transfer accesses.
-  void flush_draws() {
+  // `why` names what asked (a command's label, or the calling function); `detail` the dependency (diagnostics only).
+  // `keepPassOpen` (TASK-182 R1, the self copy draw): the pass stays open after the batches, so the copy draw and the
+  // batch that samples it join it instead of paying a pass end and a pass begin here.
+  void flush_draws(const char *why = __builtin_FUNCTION(), const char *detail = "", bool keepPassOpen = false) {
     if (deferred.empty()) return;
+    cat_mark(kCatDraw);
+    std::string flushKey;  // TASK-182 diagnostics
+    if (trace.on) {
+      flushKey = std::string(why);
+      if (*detail) flushKey += std::string(": ") + detail;
+      ++SyncTrace::row(trace.flushes, flushKey).count;
+    }
     bool hazard = false;
     for (std::size_t i = 0; i < drawReads.live; ++i) {
       const AccessSet::Entry &entry = drawReads.entries[i];
@@ -2310,8 +2602,10 @@ struct Gpu::Impl {
       }
     }
     if (hazard) {
+      // A full barrier cannot be recorded inside a render pass; a pass the self copy draw left open ends here.
+      end_render_pass("a full barrier before the draws");
       barrierLabel = "draws";
-      full_barrier();
+      full_barrier(why);
       barrierLabel = "other";
     } else {
       stats.barriersSkipped++;
@@ -2321,16 +2615,23 @@ struct Gpu::Impl {
     const std::uint32_t query = slot * kTimestampsPerSlot + 2u + 2u * pair;
     if (timed) gt4_hwd_vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps, query);
     // IN-481: a new pass when the way of writing or the attachments change; a texture taken from a target must see what
-    // the attachments of the current pass wrote.
-    const DeferredDraw *open = nullptr;
+    // the attachments of the current pass wrote. TASK-182 R1: a pass the self copy draw left open takes the first batch
+    // as a continuation (no new pass, and the barrier of record_draw orders the batch against the copy draw).
+    bool passOpen = renderPassOpen;
+    const DeferredDraw *open = nullptr;  // the batch that began or continued the pass
     for (std::size_t i = 0; i < deferred.size(); ++i) {
       const DeferredDraw &draw = deferred[i];
-      const bool newPass = open == nullptr || draw.rop != open->rop ||
+      const bool sameKind = open == nullptr ? !draw.rop : draw.rop == open->rop;
+      const bool newPass = !passOpen || !sameKind ||
                            (draw.rop && (draw.ropFramebuffer != open->ropFramebuffer || draw.ropPass != open->ropPass ||
                                          (draw.textureFromTarget && drewSinceBarrier)));
       if (newPass) {
-        if (open != nullptr) {
-          end_render_pass();
+        if (passOpen) {
+          end_render_pass(open == nullptr || draw.rop != open->rop
+                              ? "pass change: colour attachments on or off"
+                          : draw.ropFramebuffer != open->ropFramebuffer || draw.ropPass != open->ropPass
+                              ? "pass change: other colour attachments"
+                              : "pass change: texture from target after a draw (attachments)");
           rop_barrier();
         }
         if (draw.rop) {
@@ -2339,10 +2640,17 @@ struct Gpu::Impl {
           begin_draw_pass();
         }
         open = &draw;
+        passOpen = true;
       }
       record_draw(draw, newPass);
     }
-    end_render_pass();
+    if (!keepPassOpen) {
+      if (trace.on) {
+        end_render_pass_as("draws recorded for " + flushKey);
+      } else {
+        end_render_pass();
+      }
+    }
     if (timed) {
       gt4_hwd_vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, query + 1u);
       slots[slot].passTimestamps = pair + 1u;
@@ -2357,8 +2665,12 @@ struct Gpu::Impl {
   }
 
   // Inside the render pass (the subpass self-dependency): later fragments see earlier fragment stores.
-  void fragment_barrier() {
+  void fragment_barrier(const char *why) {
     stats.fragmentBarriers++;
+    if (trace.on) {
+      ++SyncTrace::row(trace.fragmentBarriers, why).count;
+      ++trace.passFragmentBarriers;
+    }
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -2368,16 +2680,33 @@ struct Gpu::Impl {
     mayLowerDepth.clear();
   }
 
-  void end_render_pass() {
+  // `why` is the function (or reason) that ended the pass; it only feeds the TASK-182 diagnostics.
+  void end_render_pass_as(const std::string &why) {
     if (!renderPassOpen) return;
+    gt4_hwd_vkCmdEndRenderPass(cmd);
+    renderPassOpen = false;
+    if (trace.on) {
+      SyncTrace::Row &row = SyncTrace::row(trace.passEnds, why);
+      ++row.count;
+      row.batches += trace.passBatches;
+      row.commands += trace.passCommands;
+      row.fragmentBarriers += trace.passFragmentBarriers;
+    }
+  }
+  void end_render_pass(const char *why = __builtin_FUNCTION()) {
+    if (!renderPassOpen) return;
+    if (trace.on) {
+      end_render_pass_as(why);
+      return;
+    }
     gt4_hwd_vkCmdEndRenderPass(cmd);
     renderPassOpen = false;
   }
 
   // Leaves the render pass; without IN-419 also orders everything before against everything after (compute,
   // transfer). With it, the command's touch() decides.
-  void outside_pass() {
-    end_render_pass();
+  void outside_pass(const char *why = __builtin_FUNCTION()) {
+    end_render_pass(why);
     if (!lazyBarriers) full_barrier();
   }
 
@@ -2390,6 +2719,7 @@ struct Gpu::Impl {
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count());
     stats.waits++;
     s.endTick = 0;
+    std::uint64_t startTick = 0;
     if (timestamps) {
       std::uint64_t ticks[2] = {};
       if (gt4_hwd_vkGetQueryPoolResults(device, timestamps, index * kTimestampsPerSlot, 2, sizeof ticks, ticks,
@@ -2398,6 +2728,7 @@ struct Gpu::Impl {
         stats.gpuNs += static_cast<std::uint64_t>(static_cast<double>(ticks[1] - ticks[0]) * timestampNs);
         stats.timedSubmissions++;
         s.endTick = ticks[1];
+        startTick = ticks[0];
         if (s.idleFromTick != 0 && ticks[0] >= s.idleFromTick) {  // TASK-178: the first submission after a drain
           stats.drainIdleNs += static_cast<std::uint64_t>(static_cast<double>(ticks[0] - s.idleFromTick) * timestampNs);
           stats.drainIdles++;
@@ -2415,6 +2746,18 @@ struct Gpu::Impl {
         }
       }
       s.passTimestamps = 0;
+      if (catPool && s.catCount != 0 && s.endTick != 0) {  // TASK-182: tile the recording's span by the marks
+        std::uint64_t marks[kCatPoints] = {};
+        if (gt4_hwd_vkGetQueryPoolResults(device, catPool, index * kCatPoints, s.catCount, sizeof marks, marks,
+                                          sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+          const auto add = [&](std::uint32_t kind, std::uint64_t from, std::uint64_t to) {
+            if (to >= from) stats.catNs[kind] += static_cast<std::uint64_t>(static_cast<double>(to - from) * timestampNs);
+          };
+          add(kCatStartGap, startTick, marks[0]);
+          for (std::uint32_t i = 0; i < s.catCount; ++i) add(s.catKinds[i], marks[i], i + 1 < s.catCount ? marks[i + 1] : s.endTick);
+        }
+      }
+      s.catCount = 0;
     }
     if (statistics) {
       std::uint64_t counts[3] = {};
@@ -2453,6 +2796,8 @@ struct Gpu::Impl {
     if (!check(gt4_hwd_vkResetDescriptorPool(device, transientPool, 0), "vkResetDescriptorPool", error)) return false;
     if (timestamps) {
       gt4_hwd_vkCmdResetQueryPool(cmd, timestamps, slot * kTimestampsPerSlot, kTimestampsPerSlot);
+      if (catPool) gt4_hwd_vkCmdResetQueryPool(cmd, catPool, slot * kCatPoints, kCatPoints);
+      slots[slot].catCount = 0;
       gt4_hwd_vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps, slot * kTimestampsPerSlot);
       slots[slot].passTimestamps = 0;
     }
@@ -2489,12 +2834,12 @@ struct Gpu::Impl {
     return true;
   }
 
-  bool submit(bool wait, std::string &error) {
+  bool submit(bool wait, std::string &error, const char *why = __builtin_FUNCTION()) {
     if (!recording) {
       return wait ? wait_all_drained(error) : true;
     }
-    flush_draws();
-    end_render_pass();
+    flush_draws(why, "submission");
+    end_render_pass(why);
     if (timestamps) {
       gt4_hwd_vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, slot * kTimestampsPerSlot + 1u);
     }
@@ -2516,6 +2861,7 @@ struct Gpu::Impl {
     const VkResult submitted = queueLock ? queueLock->run(gt4::hw::QueueLock::Caller::gs_thread, submitCall) : submitCall();
     if (!check(submitted, "vkQueueSubmit", error)) return false;
     stats.submissions++;
+    if (trace.on) ++SyncTrace::row(trace.submits, std::string(why) + (wait ? " (waited)" : "")).count;
     batchesSinceSubmit = 0;
     afterWait = false;
     slots[slot].inFlight = true;
@@ -2536,7 +2882,27 @@ struct Gpu::Impl {
     allocate.pSetLayouts = &layout;
     if (!check(gt4_hwd_vkAllocateDescriptorSets(device, &allocate, &set), "vkAllocateDescriptorSets", error)) return false;
     transientSetsUsed++;
+    if (trace.on) {
+      const char *kind = layout == drawSetLayout        ? "draw"
+                         : layout == computeSetLayout   ? "compute"
+                         : layout == decodeSetLayout    ? "decode"
+                         : layout == deinterlaceSetLayout ? "deinterlace"
+                         : layout == fxaaSetLayout      ? "fxaa"
+                         : layout == presentSetLayout   ? "present"
+                         : layout == selfCopySetLayout  ? "self copy"
+                                                        : "other";
+      ++SyncTrace::row(trace.setAllocations, kind).count;
+    }
     return true;
+  }
+
+  // Every descriptor write goes through here (counted for TASK-182).
+  void update_sets(std::uint32_t count, const VkWriteDescriptorSet *writes) {
+    if (trace.on) {
+      ++trace.updateCalls;
+      trace.updateWrites += count;
+    }
+    gt4_hwd_vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
   }
 
   const Image *image_of(ImageId id) const {
@@ -2568,7 +2934,7 @@ struct Gpu::Impl {
         writes[i].pImageInfo = &imageInfo[i - 1];
       }
     }
-    gt4_hwd_vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+    update_sets(4, writes);
     return true;
   }
 
@@ -2614,6 +2980,7 @@ Gpu::~Gpu() {
   s.release(s.presentB);
   s.release(s.presentOut);
   if (s.timestamps) gt4_hwd_vkDestroyQueryPool(s.device, s.timestamps, nullptr);
+  if (s.catPool) gt4_hwd_vkDestroyQueryPool(s.device, s.catPool, nullptr);
   if (s.statistics) gt4_hwd_vkDestroyQueryPool(s.device, s.statistics, nullptr);
   for (Impl::MemoryBlock &block : s.imageBlocks) gt4_hwd_vkFreeMemory(s.device, block.memory, nullptr);
   // IN-517: the rings and the descriptor pools, the largest objects, go with the renderer: a fixture makes dozens on one device.
@@ -2632,18 +2999,21 @@ bool Gpu::Ready() const { return impl_->ready; }
 bool Gpu::Integrated() const { return impl_->integrated; }
 bool Gpu::RoadSheenSkipped() const { return impl_->skipRoadSheen; }
 
-bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std::size_t *recorded, std::size_t *added) {
+bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std::size_t *recorded, std::size_t *added,
+                         std::uint32_t atScale, const std::atomic<bool> *stop) {
   Impl &s = *impl_;
+  if (atScale == 0) atScale = s.scale;
   if (recorded) *recorded = 0;
   if (added) *added = 0;
   if (s.shaderCacheFolder.empty() || s.specMode != Impl::SpecMode::async || !s.pipelineCache) {
     error = "no shader cache to prepare (GT4_HW_SHADER_CACHE)";
     return false;
   }
-  const Impl::PreparedStamp wanted = s.prepared_stamp();
+  s.stop_variant_worker();  // TASK-222: in a running game the files have one writer
+  const Impl::PreparedStamp wanted = s.prepared_stamp(atScale);
   if (s.prepared_for(wanted)) return true;
   std::size_t fromSessions = 0, forScale = 0;
-  const std::vector<Impl::SpecKey> keys = s.variants_to_prepare(&fromSessions, &forScale);
+  const std::vector<Impl::SpecKey> keys = s.variants_to_prepare(atScale, &fromSessions, &forScale);
   if (recorded) *recorded = fromSessions;
   if (added) *added = forScale;
   // TASK-204: the stamp names the list this prepare writes, so the next start finds variants.bin prepared; a session that
@@ -2658,6 +3028,7 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
     s.specKnownFromFile = keys.size();
   }
   std::atomic<std::size_t> next{0}, done{0}, failures{0};
+  const auto stopped = [stop] { return stop != nullptr && stop->load(std::memory_order_relaxed); };
   // TASK-170: one variant at a time on a card where a parallel prepare died.
   const unsigned threadCount = s.serialPrepare ? 1u
                                : std::max(1u, std::thread::hardware_concurrency() > 1u ? std::thread::hardware_concurrency() - 1u : 1u);
@@ -2667,7 +3038,7 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
 #ifdef _WIN32
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // the launcher's window stays smooth
 #endif
-      for (std::size_t index = next.fetch_add(1); index < keys.size(); index = next.fetch_add(1)) {
+      for (std::size_t index = next.fetch_add(1); index < keys.size() && !stopped(); index = next.fetch_add(1)) {
         std::string compileError;
         if (!s.begin_compile(keys[index])) return;  // TASK-170 (tests: the run ends here)
         const VkPipeline pipeline = s.make_specialised(keys[index], compileError);
@@ -2684,7 +3055,7 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
   // A closed launcher or a cut power loses at most half a minute: the next Play finds the rest in the cache.
   auto lastSave = std::chrono::steady_clock::now();
   std::size_t reported = 0;
-  while (done.load() < keys.size() && !s.abandoned.load()) {
+  while (done.load() < keys.size() && !s.abandoned.load() && !stopped()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (const std::size_t now = done.load(); now != reported && now < keys.size()) {
       reported = now;
@@ -2709,10 +3080,14 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
     s.specKnownChanged = true;
   }
   s.save_shader_cache();
+  if (done.load() < keys.size()) {  // TASK-222: what was compiled stays in the cache, and the next prepare finds it there
+    error = "stopped";
+    return false;
+  }
   Impl::write_whole_file(s.shaderCacheFolder / "prepared.bin", &stamp, sizeof stamp, nullptr, 0);
   progress(keys.size(), keys.size());
   std::fprintf(stderr, "[core2] shader cache prepared: %zu variants for %ux (%zu recorded by the sessions, %zu added for "
-               "the scale), %zu failed, %u threads, %zu quarantined\n", keys.size(), s.scale, fromSessions, forScale,
+               "the scale), %zu failed, %u threads, %zu quarantined\n", keys.size(), atScale, fromSessions, forScale,
                failures.load(), threadCount, s.quarantined.size());
   return true;
 }
@@ -2749,6 +3124,58 @@ std::string Gpu::BarrierReport() const {
   return report;
 }
 
+// TASK-182 (GT4_CORE2_BARRIER_TRACE=1): the cumulative counts of how the GPU is synchronised and fed, one row per line:
+// "[core2] sync <section> <key>: count=... [batches=... commands=... fragment_barriers=...]". Empty without the switch.
+std::string Gpu::SyncReport(std::uint64_t vblanks) const {  const Impl::SyncTrace &t = impl_->trace;
+  if (!t.on) return std::string();
+  std::string report;
+  char line[640];
+  const auto rows = [&](const char *section, const std::vector<Impl::SyncTrace::Row> &list, bool pass) {
+    for (const Impl::SyncTrace::Row &row : list) {
+      if (pass) {
+        std::snprintf(line, sizeof line, "[core2] sync vblank=%llu %s %s: count=%llu batches=%llu commands=%llu fragment_barriers=%llu\n",
+                      static_cast<unsigned long long>(vblanks), section, row.key.c_str(), static_cast<unsigned long long>(row.count),
+                      static_cast<unsigned long long>(row.batches), static_cast<unsigned long long>(row.commands),
+                      static_cast<unsigned long long>(row.fragmentBarriers));
+      } else {
+        std::snprintf(line, sizeof line, "[core2] sync vblank=%llu %s %s: count=%llu\n", static_cast<unsigned long long>(vblanks),
+                      section, row.key.c_str(), static_cast<unsigned long long>(row.count));
+      }
+      report += line;
+    }
+  };
+  rows("fragment_barrier", t.fragmentBarriers, false);
+  rows("pass_end", t.passEnds, true);
+  rows("flush", t.flushes, false);
+  rows("submit", t.submits, false);
+  rows("set_allocation", t.setAllocations, false);
+  rows("self_copy", t.selfCopies, false);
+  std::snprintf(line, sizeof line,
+                "[core2] sync vblank=%llu totals: full_barriers=%llu fragment_barriers=%llu render_passes=%llu draw_flushes=%llu "
+                "batches_recorded=%llu draw_calls=%llu bind_descriptor_sets=%llu bind_pipelines=%llu bind_vertex_buffers=%llu "
+                "set_viewports=%llu set_scissors=%llu push_constants=%llu descriptor_update_calls=%llu descriptor_writes=%llu "
+                "submissions=%llu\n",
+                static_cast<unsigned long long>(vblanks), static_cast<unsigned long long>(impl_->stats.fullBarriers),
+                static_cast<unsigned long long>(impl_->stats.fragmentBarriers), static_cast<unsigned long long>(impl_->stats.renderPasses),
+                static_cast<unsigned long long>(impl_->stats.drawFlushes), static_cast<unsigned long long>(t.batchesRecorded),
+                static_cast<unsigned long long>(t.drawCalls), static_cast<unsigned long long>(t.bindDescriptorSets),
+                static_cast<unsigned long long>(t.bindPipelines), static_cast<unsigned long long>(t.bindVertexBuffers),
+                static_cast<unsigned long long>(t.setViewports), static_cast<unsigned long long>(t.setScissors),
+                static_cast<unsigned long long>(t.pushConstants), static_cast<unsigned long long>(t.updateCalls),
+                static_cast<unsigned long long>(t.updateWrites), static_cast<unsigned long long>(impl_->stats.submissions));
+  report += line;
+  return report;
+}
+
+void Gpu::NoteSelfSampleNoCopy(SelfSampleNoCopy why) {
+  Impl &s = *impl_;
+  if (!s.trace.on) return;
+  ++Impl::SyncTrace::row(s.trace.selfCopies, why == SelfSampleNoCopy::Disjoint
+                                                    ? "no copy: sampled rectangle disjoint from the drawn one"
+                                                    : "no copy: frame untouched (IN-495)")
+        .count;
+}
+
 bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shift, std::string &error) {
   Impl &s = *impl_;
   if (s.ready) return true;
@@ -2778,6 +3205,7 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
   s.integrated = handles.profile.probed ? handles.profile.integrated_defaults
                                         : gt4::hw::integrated_defaults(static_cast<std::uint32_t>(properties.deviceType));
   s.deviceProperties = properties;  // IN-507
+  s.profile = handles.profile;      // TASK-222
   {
     if (s.clearWholeSetting < 0) s.clearTopZero = s.integrated || scale > 1;  // IN-494
     const char *plainSwitch = std::getenv("GT4_CORE2_PLAIN_DISJOINT");  // IN-496
@@ -2833,6 +3261,10 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
     queryInfo.queryCount = Impl::kMaxSlots * Impl::kTimestampsPerSlot;
     if (gt4_hwd_vkCreateQueryPool(s.device, &queryInfo, nullptr, &s.timestamps) == VK_SUCCESS) {
       s.timestampNs = s.limits.timestampPeriod;
+      if (s.catOn) {
+        queryInfo.queryCount = Impl::kMaxSlots * Impl::kCatPoints;
+        if (gt4_hwd_vkCreateQueryPool(s.device, &queryInfo, nullptr, &s.catPool) != VK_SUCCESS) s.catPool = VK_NULL_HANDLE;
+      }
     }
   }
   {
@@ -2952,16 +3384,7 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
     if (!check(gt4_hwd_vkCreateRenderPass(s.device, &info, nullptr, &s.renderPass), "vkCreateRenderPass", error)) {
       return false;
     }
-    s.framebufferWidth = std::min<std::uint32_t>(s.limits.maxFramebufferWidth, 2048u * s.scale);
-    s.framebufferHeight = std::min<std::uint32_t>(s.limits.maxFramebufferHeight, 2048u * s.scale);
-    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fb.renderPass = s.renderPass;
-    fb.width = s.framebufferWidth;
-    fb.height = s.framebufferHeight;
-    fb.layers = 1;
-    if (!check(gt4_hwd_vkCreateFramebuffer(s.device, &fb, nullptr, &s.framebuffer), "vkCreateFramebuffer", error)) {
-      return false;
-    }
+    if (!s.make_framebuffer(error)) return false;
   }
   s.open_shader_cache();  // IN-489
   s.vertexModule = s.make_module(hwgs::shaders::hw_vertex_core2_words, hwgs::shaders::hw_vertex_core2_word_count, error);
@@ -3052,10 +3475,38 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
   if (!s.fillModule) return false;
   s.fillPipeline = s.make_compute(s.fillModule, error);
   if (!s.fillPipeline) return false;
+  // TASK-182 R1: the self copy draw's descriptor set (0 the source view, 1 the pooled copy view) and its pipeline, only
+  // when the switch asks for the path (GT4_CORE2_SELF_COPY_DRAW).
+  if (s.selfCopyDraw) {
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layoutInfo.bindingCount = 2;
+    layoutInfo.pBindings = bindings;
+    if (!check(gt4_hwd_vkCreateDescriptorSetLayout(s.device, &layoutInfo, nullptr, &s.selfCopySetLayout),
+               "vkCreateDescriptorSetLayout", error)) {
+      return false;
+    }
+    VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pipelineLayout.setLayoutCount = 1;
+    pipelineLayout.pSetLayouts = &s.selfCopySetLayout;
+    if (!check(gt4_hwd_vkCreatePipelineLayout(s.device, &pipelineLayout, nullptr, &s.selfCopyLayout),
+               "vkCreatePipelineLayout", error)) {
+      return false;
+    }
+    s.selfCopyVertexModule = s.make_module(hwgs::shaders::core2_self_copy_vertex_words,
+                                           hwgs::shaders::core2_self_copy_vertex_word_count, error);
+    s.selfCopyModule =
+        s.make_module(hwgs::shaders::core2_self_copy_words, hwgs::shaders::core2_self_copy_word_count, error);
+    if (!s.selfCopyVertexModule || !s.selfCopyModule) return false;
+    s.selfCopyPipeline = s.make_self_copy_pipeline(error);
+    if (!s.selfCopyPipeline) return false;
+  }
   {
     const std::uint32_t deinterlaceCounts[7] = {gpu::kGpuDeinterlaceHistory, 0, 0, 0, 1, 1, 1};
     const std::uint32_t fxaaCounts[2] = {1, 1};
-    if (!s.image_layouts(deinterlaceCounts, 7, 14 * 4, s.deinterlaceSetLayout, s.deinterlaceLayout, error) ||
+    if (!s.image_layouts(deinterlaceCounts, 7, 16 * 4, s.deinterlaceSetLayout, s.deinterlaceLayout, error) ||
         !s.image_layouts(fxaaCounts, 2, 2 * 4, s.fxaaSetLayout, s.fxaaLayout, error)) {
       return false;
     }
@@ -3241,6 +3692,45 @@ bool Gpu::GrowImage(ImageId id, std::uint32_t nativeWidth, std::uint32_t nativeH
   return true;
 }
 
+bool Gpu::RescaleImage(ImageId id, std::uint32_t wanted, std::string &error) {
+  Impl &s = *impl_;
+  if (!s.image_of(id)) {
+    error = "CORE2 rescales an image that does not exist";
+    return false;
+  }
+  Image &old = s.images[static_cast<std::size_t>(id)];
+  if (old.scale == wanted) return true;
+  s.flush_draws();
+  Image fresh;
+  if (!s.make_image(fresh, old.nativeWidth, old.nativeHeight, wanted, error)) return false;
+  VkImageBlit region{};
+  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.srcOffsets[1] = {static_cast<std::int32_t>(old.width), static_cast<std::int32_t>(old.height), 1};
+  region.dstOffsets[1] = {static_cast<std::int32_t>(fresh.width), static_cast<std::int32_t>(fresh.height), 1};
+  gt4_hwd_vkCmdBlitImage(s.cmd, old.image, VK_IMAGE_LAYOUT_GENERAL, fresh.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_NEAREST);
+  s.full_barrier();
+  s.doom(old);
+  old = fresh;
+  return true;
+}
+
+bool Gpu::ChangeScale(std::uint32_t scale, float shift, std::string &error) {
+  Impl &s = *impl_;
+  if (!s.submit(true, error)) return false;
+  s.stop_variant_worker();
+  for (Image &image : s.recycled) s.release(image);  // sizes of the old scale
+  s.recycled.clear();
+  s.recycledBytes = 0;
+  for (Impl::SelfCopy &copy : s.selfCopies) s.release(copy.image);
+  s.selfCopies.clear();
+  if (!s.set_scale(scale, shift, error)) return false;
+  s.take_prepared_variants();
+  std::fprintf(stderr, "[core2] scale changed to %u, shift %.3f\n", s.scale, static_cast<double>(s.shift));
+  return true;
+}
+
+void Gpu::SetRoadSheenSkipped(bool skipped) { impl_->skipRoadSheen = skipped; }
+
 void Gpu::DestroyImage(ImageId id) {
   Impl &s = *impl_;
   if (!s.image_of(id)) return;
@@ -3423,6 +3913,11 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
 
   // Spec 8.8: the texture is the target this batch draws into and the batch samples where it draws. Its sampled
   // rectangle is copied first (after the draws that wrote it) and the batch samples the copy.
+  // TASK-182 R1: with GT4_CORE2_SELF_COPY_DRAW the copy is a draw inside the open render pass (record_self_copy), taken
+  // after the draws of the pass and before this batch; the transfer below stays the fallback. The rectangle is the same
+  // either way, so the batch samples the same words.
+  std::int32_t selfCopyLeft = 0, selfCopyTop = 0, selfCopyRight = 0, selfCopyBottom = 0;  // output pixels, half-open
+  bool selfCopyInPass = false;
   if (batch.selfCopy && !paletted) {
     Image *copy = s.self_copy_image(*texture, error);
     if (!copy) return false;
@@ -3431,19 +3926,52 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     const std::int32_t right = std::min(batch.copyX1 + 1, static_cast<std::int32_t>(texture->nativeWidth));
     const std::int32_t bottom = std::min(batch.copyY1 + 1, static_cast<std::int32_t>(texture->nativeHeight));
     if (right > left && bottom > top) {
-      s.outside_pass();
-      s.touch("self copy", {texture}, {copy}, 0, 0);
-      VkImageCopy region{};
-      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      region.srcOffset = {left * sc, top * sc, 0};
-      region.dstOffset = region.srcOffset;
-      region.extent = {static_cast<std::uint32_t>((right - left) * sc), static_cast<std::uint32_t>((bottom - top) * sc), 1};
-      gt4_hwd_vkCmdCopyImage(s.cmd, texture->image, VK_IMAGE_LAYOUT_GENERAL, copy->image, VK_IMAGE_LAYOUT_GENERAL, 1,
-                             &region);
-      s.after_op();
-      s.stats.selfCopies++;
-      s.stats.selfCopyPixels += static_cast<std::uint64_t>(region.extent.width) * region.extent.height;
+      selfCopyLeft = left * sc;
+      selfCopyTop = top * sc;
+      selfCopyRight = right * sc;
+      selfCopyBottom = bottom * sc;
+      // The copy as a draw applies where the pass has no attachments (IN-481 puts the targets there on an integrated GPU,
+      // and a sampled image may be one), where LAZY_BARRIERS orders the commands that are not draws (a full barrier per
+      // command cannot be recorded inside a pass), and where the rectangle fits the pass's framebuffer scissor. Every
+      // core 2 image is one r32ui storage image (make_image), so the fragment stage can write the pooled copy.
+      selfCopyInPass = s.selfCopyDraw && s.lazyBarriers && !s.ropOn &&
+                       selfCopyRight <= static_cast<std::int32_t>(s.framebufferWidth) &&
+                       selfCopyBottom <= static_cast<std::int32_t>(s.framebufferHeight);
+      // TASK-182 step 2a diagnostics: does the copied rectangle meet what the batch draws? The renderer takes the copy only
+      // when the sampled footprint meets the drawn rectangle, so this is always yes here; the counter is the check that it
+      // stays so, and the disjoint case is counted where the renderer decides (`no copy: sampled rectangle disjoint`).
+      bool meetsDrawn = false;
+      for (const gpu::GpuDraw &draw : *batch.draws) {
+        if (draw.count != 0 && draw.x1 >= left && draw.x0 <= right - 1 && draw.y1 >= top && draw.y0 <= bottom - 1) {
+          meetsDrawn = true;
+          break;
+        }
+      }
+      if (s.trace.on) {
+        std::string row = selfCopyInPass ? "drawn in the pass, " : "vkCmdCopyImage, ";
+        row += meetsDrawn ? "overlapping the batch" : "disjoint from the batch";
+        ++Impl::SyncTrace::row(s.trace.selfCopies, row).count;
+      }
+      if (!selfCopyInPass) {
+        s.outside_pass();
+        s.touch("self copy", {texture}, {copy}, 0, 0);
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.srcOffset = {left * sc, top * sc, 0};
+        region.dstOffset = region.srcOffset;
+        region.extent = {static_cast<std::uint32_t>((right - left) * sc), static_cast<std::uint32_t>((bottom - top) * sc), 1};
+        gt4_hwd_vkCmdCopyImage(s.cmd, texture->image, VK_IMAGE_LAYOUT_GENERAL, copy->image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                               &region);
+        s.after_op();
+        s.stats.selfCopies++;
+        s.stats.selfCopyPixels += static_cast<std::uint64_t>(region.extent.width) * region.extent.height;
+      } else {
+        s.flush_draws("self copy", "reads what a draw writes", /*keepPassOpen=*/true);
+        if (!s.record_self_copy(*texture, *copy, selfCopyLeft, selfCopyTop, selfCopyRight, selfCopyBottom, error)) {
+          return false;
+        }
+      }
     }
     texture = copy;
   }
@@ -3671,7 +4199,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
         writes[i].pImageInfo = &imageInfo[i - 1];
       }
     }
-    gt4_hwd_vkUpdateDescriptorSets(s.device, 6, writes, 0, nullptr);
+    s.update_sets(6, writes);
   }
 
   const std::uint32_t sc = frame->scale;
@@ -3692,6 +4220,12 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   // are on.
   record.push[7] = pushTexScale;
   record.textureFromTarget = batch.texture != kNoImage;
+  if (batch.texture != kNoImage) {  // TASK-182 diagnostics
+    const bool copied = batch.selfCopy && !paletted;
+    record.sampleKind = batch.texture == batch.frame ? (copied ? "texture is the frame (copied first)" : "texture is the frame (sampled in place)")
+                        : batch.texture == batch.depth ? (copied ? "texture is the depth (copied first)" : "texture is the depth (sampled in place)")
+                                                      : "texture is another target";
+  }
   {  // IN-492
     namespace g = gpu::gpufield;
     const auto &f = state.fields;
@@ -3925,7 +4459,25 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   // TASK-168: and the palette rows of its later palette segments (every row its vertices name).
   static const std::vector<std::int32_t> kNoSegmentRows;
   const std::vector<std::int32_t> &segmentRows = paletted && batch.segmentPaletteRows ? *batch.segmentPaletteRows : kNoSegmentRows;
-  if (s.deferDraws) {
+  if (selfCopyInPass) {
+    // TASK-182 R1: the copy was drawn into the pass the flush left open; this batch follows it there. Its
+    // texture-from-target barrier orders it after the copy (the fragment barrier of record_draw).
+    if (!s.renderPassOpen) {  // a descriptor-set allocation may have submitted in between
+      s.full_barrier("self copy draw: the batch's descriptor set began a new recording");
+      s.begin_draw_pass();
+    }
+    s.record_draw(record, false);
+    s.deferredCommands.resize(record.firstCommand);
+    // The accesses of the batch, as the non-deferred path records them: a later compute or transfer command is ordered
+    // against them. The copy draw's own write of the pooled image is ordered by the barriers around it (a full barrier
+    // would be illegal inside the pass), so it is not added to the pending writes.
+    s.pendingReads.add(textureUse.serial, textureUse.region);
+    for (const Impl::Use &use : {Impl::Use(texels), Impl::Use(frame), Impl::Use(depth)}) {
+      s.pendingReads.add(use.serial, use.region);
+    }
+    for (const std::int32_t row : segmentRows) s.pendingReads.add(texture->serial, static_cast<std::uint32_t>(row));
+    for (const Impl::Use &use : {Impl::Use(frame), Impl::Use(depth)}) s.pendingWrites.add(use.serial, use.region);
+  } else if (s.deferDraws) {
     // IN-420: recorded with the next render pass.
     for (const Impl::Use &use : {Impl::Use(texels), textureUse, Impl::Use(frame), Impl::Use(depth)}) {
       s.drawReads.add(use.serial, use.region);
@@ -4035,7 +4587,7 @@ bool Gpu::DecodeTexture(ImageId id, std::uint32_t bp, std::uint32_t bw, std::uin
       writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
     }
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 5, writes, 0, nullptr);
+  s.update_sets(5, writes);
   std::uint32_t push[22] = {};
   push[0] = bp;
   push[1] = bw;
@@ -4165,7 +4717,7 @@ bool Gpu::DecodeTextureGpuClut(ImageId id, std::uint32_t bp, std::uint32_t bw, s
       writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
     }
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 5, writes, 0, nullptr);
+  s.update_sets(5, writes);
   std::uint32_t push[22] = {};  // IN-422: the decode window words last (0: no window)
   push[0] = bp;
   push[1] = bw;
@@ -4224,7 +4776,7 @@ bool Gpu::PaletteRowFromGpuClut(ImageId palettes, std::uint32_t row, std::uint32
       writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
     }
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 5, writes, 0, nullptr);
+  s.update_sets(5, writes);
   std::uint32_t push[22] = {};  // IN-422: the decode window words last (0: no window)
   push[2] = psm;
   push[3] = 256;
@@ -4281,7 +4833,7 @@ bool Gpu::ClutFromTarget(ImageId target, const ClutTargetLoad &load, std::string
       writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
     }
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 5, writes, 0, nullptr);
+  s.update_sets(5, writes);
   std::uint32_t push[18] = {load.cbp,
                             load.cpsm,
                             load.csm,
@@ -4343,7 +4895,7 @@ bool Gpu::MaterializeTarget(ImageId id, std::uint32_t psm, std::uint32_t tbp, st
       writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
     }
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 5, writes, 0, nullptr);
+  s.update_sets(5, writes);
   const std::uint32_t width = static_cast<std::uint32_t>(x1 - x0 + 1);
   const std::uint32_t height = static_cast<std::uint32_t>(y1 - y0 + 1);
   const std::uint32_t push[9] = {tbp,   tbw, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0), width,
@@ -4384,6 +4936,7 @@ bool Gpu::ReadClut(std::uint16_t halfwords[512], std::string &error) {
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read or a rare pass: ordered at once
+  s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
   VkBufferCopy copy{0, 0, 512 * 4};
   gt4_hwd_vkCmdCopyBuffer(s.cmd, s.clut, s.readback.buffer, 1, &copy);
   s.full_barrier();
@@ -4426,7 +4979,7 @@ bool Gpu::PatchFromGlm(ImageId id, std::uint32_t bp, std::uint32_t bw, std::uint
       writes[i].pBufferInfo = &buffers[i < 2 ? i : 2];
     }
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 5, writes, 0, nullptr);
+  s.update_sets(5, writes);
   const std::uint32_t width = static_cast<std::uint32_t>(x1 - x0 + 1);
   const std::uint32_t height = static_cast<std::uint32_t>(y1 - y0 + 1);
   const std::uint32_t push[9] = {bp, bw, psm, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0),
@@ -4492,6 +5045,7 @@ bool Gpu::Reduce(ImageId id, std::int32_t x0, std::int32_t y0, std::int32_t x1, 
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read or a rare pass: ordered at once
+  s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.compute_set(s.readback.buffer, 0, bytes, image->view, image->view, image->view, set, error)) return false;
   const std::uint32_t push[6] = {0u, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0), width, height,
@@ -4527,6 +5081,7 @@ bool Gpu::ReduceMany(const std::vector<ReduceRequest> &requests, std::vector<std
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read: ordered at once
+  s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const ReduceRequest &r = requests[i];
     const Image *image = s.image_of(r.id);
@@ -4584,6 +5139,7 @@ bool Gpu::ReduceLater(ImageId id, std::int32_t x0, std::int32_t y0, std::int32_t
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read: ordered at once
+  s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
   const VkDeviceSize offset = static_cast<VkDeviceSize>(index) * Impl::kLaterWords * 4u;
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.compute_set(s.later.buffer, offset, static_cast<VkDeviceSize>(width) * height * 4u, image->view, image->view,
@@ -4649,23 +5205,35 @@ bool Gpu::Tone(ImageId id, std::uint32_t nativeWidth, std::uint32_t nativeHeight
 }
 
 bool Gpu::Compose(const std::uint32_t words[28], ImageId sourceA, ImageId sourceB, std::uint32_t outWidth,
-                  std::uint32_t outHeight, std::string &error) {
+                  std::uint32_t outHeight, bool intoField, std::string &error) {
   Impl &s = *impl_;
   if (outWidth == 0 || outHeight == 0) {
     error = "CORE2 compose of an empty display";
     return false;
   }
   if (!s.begin_recording(error)) return false;
+  // The display image always exists at the display size: it is the presentation target and, when the deinterlace writes
+  // the field's own history image, the image the deinterlaced result is written over.
   if (s.display.width != outWidth || s.display.height != outHeight) {
     s.doom(s.display);
     if (!s.make_image(s.display, outWidth, outHeight, 1, error)) return false;
   }
+  s.post = &s.display;
+  Image *out = &s.display;
+  if (intoField) {
+    out = s.fieldTarget;
+    if (!out || !out->alive || out->width != outWidth || out->height != outHeight) {
+      error = "CORE2 compose into a deinterlace field that was not prepared";
+      return false;
+    }
+    s.stats.fieldComposes++;
+  }
   const Image *a = s.image_of(sourceA);
   const Image *b = s.image_of(sourceB);
   s.outside_pass();
-  s.touch("compose", {a, b}, {&s.display}, 0, 0);
+  s.touch("compose", {a, b}, {out}, 0, 0);
   VkDescriptorSet set = VK_NULL_HANDLE;
-  if (!s.compute_set(s.staging.buffer, 0, 16, a ? a->view : s.atlas.view, b ? b->view : s.atlas.view, s.display.view,
+  if (!s.compute_set(s.staging.buffer, 0, 16, a ? a->view : s.atlas.view, b ? b->view : s.atlas.view, out->view,
                      set, error)) {
     return false;
   }
@@ -4675,13 +5243,14 @@ bool Gpu::Compose(const std::uint32_t words[28], ImageId sourceA, ImageId source
 }
 
 std::uint64_t Gpu::DisplayImage() const {
-  return reinterpret_cast<std::uint64_t>(impl_->display.image);
+  return reinterpret_cast<std::uint64_t>(impl_->post->image);
 }
 
-bool Gpu::Deinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, std::string &error) {
+bool Gpu::PrepareDeinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, std::string &error) {
   Impl &s = *impl_;
-  if (step.width == 0 || step.height == 0 || step.width > s.display.width || step.height > s.display.height ||
-      step.current >= gpu::kGpuDeinterlaceHistory || step.mode < 2 || step.mode > 6) {
+  s.fieldTarget = nullptr;
+  if (step.width == 0 || step.height == 0 || step.current >= gpu::kGpuDeinterlaceHistory || step.mode < 2 ||
+      step.mode > 6) {
     error = "CORE2 deinterlace outside the display image";
     return false;
   }
@@ -4692,20 +5261,76 @@ bool Gpu::Deinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, std::string &
   for (Image &image : s.deinterlaceHistory) {
     if (!s.post_image(image, step.width, step.height, fresh, error)) return false;
   }
-  if (!s.post_image(s.deinterlaceWoven, step.width, step.height, fresh, error) ||
-      !s.post_image(s.deinterlaceOutput, step.width, step.height, fresh, error)) {
+  if (!s.post_image(s.deinterlaceWoven, step.width, step.height, fresh, error)) return false;
+  if (s.display.width != step.width || s.display.height != step.height) {
+    s.doom(s.display);
+    if (!s.make_image(s.display, step.width, step.height, 1, error)) return false;
+  }
+  s.fieldTarget = &s.deinterlaceHistory[step.current];
+  return true;
+}
+
+bool Gpu::SnapshotLastOutput(std::string &error) {
+  Impl &s = *impl_;
+  if (!s.display.alive || s.display.width == 0 || s.display.height == 0) {
+    error = "CORE2 last output snapshot without a display image";
     return false;
   }
+  if (!s.begin_recording(error)) return false;
+  bool fresh = false;
+  if (!s.post_image(s.deinterlaceOutput, s.display.width, s.display.height, fresh, error)) return false;
+  s.flush_draws();
+  s.end_render_pass();
+  s.full_barrier();
+  s.cat_mark(Impl::kCatDeinterlace);  // TASK-182 diagnostics
+  VkImageCopy region{};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {s.display.width, s.display.height, 1};
+  gt4_hwd_vkCmdCopyImage(s.cmd, s.display.image, VK_IMAGE_LAYOUT_GENERAL, s.deinterlaceOutput.image,
+                         VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+  s.full_barrier();
+  s.stats.postCopies++;
+  return true;
+}
+
+bool Gpu::Deinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, bool fieldComposed, std::string &error) {
+  Impl &s = *impl_;
+  if (step.width == 0 || step.height == 0 || step.width > s.display.width || step.height > s.display.height ||
+      step.current >= gpu::kGpuDeinterlaceHistory || step.mode < 2 || step.mode > 6) {
+    error = "CORE2 deinterlace outside the display image";
+    return false;
+  }
+  if (fieldComposed && (!s.fieldTarget || !s.fieldTarget->alive)) {
+    error = "CORE2 deinterlace of a field that was not composed";
+    return false;
+  }
+  if (!s.begin_recording(error)) return false;
+  // The history follows the display size. A new size starts a new history: the caller's step then says there is no
+  // earlier field and no earlier output (its history is cleared on the same size change).
+  bool fresh = false;
+  for (Image &image : s.deinterlaceHistory) {
+    if (!s.post_image(image, step.width, step.height, fresh, error)) return false;
+  }
+  if (!s.post_image(s.deinterlaceWoven, step.width, step.height, fresh, error)) return false;
+  if (!fieldComposed && !s.post_image(s.deinterlaceOutput, step.width, step.height, fresh, error)) return false;
+  const Image &field = s.deinterlaceHistory[step.current];
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read or a rare pass: ordered at once
+  s.cat_mark(Impl::kCatDeinterlace);  // TASK-182 diagnostics
   VkImageCopy region{};
   region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   region.extent = {step.width, step.height, 1};
-  gt4_hwd_vkCmdCopyImage(s.cmd, s.display.image, VK_IMAGE_LAYOUT_GENERAL, s.deinterlaceHistory[step.current].image,
-                         VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-  s.full_barrier();
+  if (!fieldComposed) {
+    // The display merge wrote the display image: keep this field's words in its history entry, then deinterlace over
+    // the display image.
+    gt4_hwd_vkCmdCopyImage(s.cmd, s.display.image, VK_IMAGE_LAYOUT_GENERAL, field.image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                           &region);
+    s.full_barrier();
+    s.stats.postCopies++;
+  }
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.allocate_set(s.deinterlaceSetLayout, set, error)) return false;
   VkDescriptorImageInfo history[gpu::kGpuDeinterlaceHistory];
@@ -4713,7 +5338,11 @@ bool Gpu::Deinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, std::string &
     history[i] = {VK_NULL_HANDLE, s.deinterlaceHistory[i].view, VK_IMAGE_LAYOUT_GENERAL};
   }
   const VkDescriptorImageInfo woven{VK_NULL_HANDLE, s.deinterlaceWoven.view, VK_IMAGE_LAYOUT_GENERAL};
-  const VkDescriptorImageInfo previous{VK_NULL_HANDLE, s.deinterlaceOutput.view, VK_IMAGE_LAYOUT_GENERAL};
+  // With the field composed into its history entry the last output is in the display image and the shader reads it
+  // through `previous_in_output` (the display image is a valid binding either way and is never read here when set).
+  const VkDescriptorImageInfo previous{VK_NULL_HANDLE,
+                                      fieldComposed ? s.display.view : s.deinterlaceOutput.view,
+                                      VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorImageInfo output{VK_NULL_HANDLE, s.display.view, VK_IMAGE_LAYOUT_GENERAL};
   VkWriteDescriptorSet writes[4]{};
   const std::uint32_t bindings[4] = {0, 4, 5, 6};
@@ -4726,25 +5355,27 @@ bool Gpu::Deinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, std::string &
     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[i].pImageInfo = infos[i];
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 4, writes, 0, nullptr);
+  s.update_sets(4, writes);
   gt4_hwd_vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.deinterlacePipeline);
   gt4_hwd_vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.deinterlaceLayout, 0, 1, &set, 0, nullptr);
   auto dispatch = [&](std::uint32_t mode) {
-    const std::uint32_t push[14] = {mode, step.width, step.height, s.scale, step.rowParity, step.field, step.current,
+    const std::uint32_t push[16] = {mode, step.width, step.height, s.scale, step.rowParity, step.field, step.current,
                                     step.previousSame, step.previousOther, step.haveOutput ? 1u : 0u,
                                     step.thresholdPermille, step.initWoven ? 1u : 0u, step.rowStep,
-                                    step.olderOther};
+                                    step.olderOther, fieldComposed ? 1u : 0u, step.skipDeadDecision};
     gt4_hwd_vkCmdPushConstants(s.cmd, s.deinterlaceLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     gt4_hwd_vkCmdDispatch(s.cmd, (step.width + 7) / 8, (step.height + 7) / 8, 1);
     s.full_barrier();
   };
   if (step.mode == 2 || step.mode == 3) dispatch(1);  // the weave update first
   dispatch(step.mode);
-  if (step.mode >= 5) {
+  if (!fieldComposed && step.mode >= 5) {
     gt4_hwd_vkCmdCopyImage(s.cmd, s.display.image, VK_IMAGE_LAYOUT_GENERAL, s.deinterlaceOutput.image,
                            VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     s.full_barrier();
+    s.stats.postCopies++;
   }
+  s.post = &s.display;  // the deinterlaced display is written over the display image
   s.stats.deinterlaces++;
   return true;
 }
@@ -4761,9 +5392,10 @@ bool Gpu::Fxaa(std::uint32_t width, std::uint32_t height, std::string &error) {
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read or a rare pass: ordered at once
+  s.cat_mark(Impl::kCatFxaa);  // TASK-182 diagnostics
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.allocate_set(s.fxaaSetLayout, set, error)) return false;
-  const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, s.display.view, VK_IMAGE_LAYOUT_GENERAL},
+  const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, s.post->view, VK_IMAGE_LAYOUT_GENERAL},
                                            {VK_NULL_HANDLE, s.fxaa.view, VK_IMAGE_LAYOUT_GENERAL}};
   VkWriteDescriptorSet writes[2]{};
   for (std::uint32_t i = 0; i < 2; ++i) {
@@ -4774,7 +5406,7 @@ bool Gpu::Fxaa(std::uint32_t width, std::uint32_t height, std::string &error) {
     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[i].pImageInfo = &images[i];
   }
-  gt4_hwd_vkUpdateDescriptorSets(s.device, 2, writes, 0, nullptr);
+  s.update_sets(2, writes);
   gt4_hwd_vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.fxaaPipeline);
   gt4_hwd_vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.fxaaLayout, 0, 1, &set, 0, nullptr);
   const std::uint32_t push[2] = {width, height};
@@ -4790,7 +5422,7 @@ std::uint64_t Gpu::FxaaImage() const { return reinterpret_cast<std::uint64_t>(im
 bool Gpu::PresentScale(bool fromFxaa, std::uint32_t width, std::uint32_t height, std::uint32_t outWidth,
                        std::uint32_t outHeight, float sharpness, std::string &error) {
   Impl &s = *impl_;
-  Image &source = fromFxaa ? s.fxaa : s.display;
+  Image &source = fromFxaa ? s.fxaa : *s.post;
   if (width == 0 || height == 0 || width > source.width || height > source.height || outWidth == 0 ||
       outHeight == 0 || outWidth > s.limits.maxImageDimension2D || outHeight > s.limits.maxImageDimension2D) {
     error = "CORE2 presentation resampling outside the display image";
@@ -4800,6 +5432,7 @@ bool Gpu::PresentScale(bool fromFxaa, std::uint32_t width, std::uint32_t height,
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a rare pass: ordered at once
+  s.cat_mark(Impl::kCatPresent);  // TASK-182 diagnostics
   // One pass: `from` (fromWidth x fromHeight) into `to` (toWidth x toHeight, made to that size).
   auto pass = [&](std::uint32_t mode, Image &from, std::uint32_t fromWidth, std::uint32_t fromHeight, Image &to,
                   std::uint32_t toWidth, std::uint32_t toHeight) -> bool {
@@ -4818,7 +5451,7 @@ bool Gpu::PresentScale(bool fromFxaa, std::uint32_t width, std::uint32_t height,
       writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
       writes[i].pImageInfo = &images[i];
     }
-    gt4_hwd_vkUpdateDescriptorSets(s.device, 2, writes, 0, nullptr);
+    s.update_sets(2, writes);
     gt4_hwd_vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.presentPipeline);
     gt4_hwd_vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.presentLayout, 0, 1, &set, 0, nullptr);
     const std::uint32_t push[6] = {fromWidth, fromHeight, toWidth, toHeight, mode, FloatBits(sharpness)};
@@ -4869,7 +5502,7 @@ std::uint64_t Gpu::PresentImage() const { return reinterpret_cast<std::uint64_t>
 bool Gpu::ReadDisplay(std::uint32_t width, std::uint32_t height, std::vector<std::uint32_t> &pixels,
                       std::string &error, bool presentScaled, bool fxaa) {
   Impl &s = *impl_;
-  const Image &source = presentScaled ? s.presentOut : fxaa ? s.fxaa : s.display;
+  const Image &source = presentScaled ? s.presentOut : fxaa ? s.fxaa : *s.post;
   width = std::min(width, source.width);
   height = std::min(height, source.height);
   const VkDeviceSize rowBytes = static_cast<VkDeviceSize>(width) * 4u;
@@ -4886,6 +5519,7 @@ bool Gpu::ReadDisplay(std::uint32_t width, std::uint32_t height, std::vector<std
     s.flush_draws();
     s.end_render_pass();
     s.full_barrier();  // a host read or a rare pass: ordered at once
+  s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageOffset = {0, static_cast<std::int32_t>(top), 0};
@@ -4918,6 +5552,7 @@ bool Gpu::ReadImage(ImageId id, std::uint32_t width, std::uint32_t height, std::
   s.flush_draws();
   s.end_render_pass();
   s.full_barrier();  // a host read or a rare pass: ordered at once
+  s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
   VkBufferImageCopy region{};
   region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   region.imageExtent = {width, height, 1};
@@ -4929,7 +5564,7 @@ bool Gpu::ReadImage(ImageId id, std::uint32_t width, std::uint32_t height, std::
   return true;
 }
 
-bool Gpu::Submit(bool wait, std::string &error) { return impl_->submit(wait, error); }
+bool Gpu::Submit(bool wait, std::string &error) { return impl_->submit(wait, error, "Submit (renderer)"); }
 std::uint32_t Gpu::SubmitEvery() const { return impl_->submitEvery; }
 std::uint32_t Gpu::SubmitAfterWait() const { return impl_->submitAfterWait; }
 

@@ -139,6 +139,8 @@ public:
   void set_forces(const gt4::usb::DfpForces &forces);
   // Focus: forces play only while active. Inactive stops the effects once.
   void set_active(bool active);
+  // TASK-218: the strength of the game's forces (FfbConfig::strength, 0..2), from the menu. Any thread.
+  void set_strength(double strength);
   // Returns when every request made so far has been applied (fixtures, shutdown).
   void wait_idle();
   Stats stats() const;
@@ -150,7 +152,7 @@ private:
   void open_device(void *device);
   void close_device();
 
-  const FfbConfig config_;
+  FfbConfig config_;  // strength under mutex_; the rest never changes
   const HapticSinkFactory factory_;
   const bool threaded_;
 

@@ -3516,6 +3516,10 @@ games). Next: the owner's G27 test on that build (`docs/WHEEL-NATIVE-DFP.md`).
 
 ### TASK-182 — CoreGS 2.0: scope GPU barriers and render passes (2026-11-05; desktop first, also for Android)
 
+**State (2026-12-23): steps 1 to 2c are in 1.3.0-rc18.** The two exact menu savings, `GT4_CORE2_DEINT_FIELD_COMPOSE` and
+`GT4_CORE2_DEINT_SKIP_DECISION`, are on by default (`=0` switches each off); `GT4_CORE2_SELF_COPY_DRAW` stays off. The narrower barriers
+and the render passes of the races remain open. Measurements: journal 2026-12-23.
+
 **Why.** CoreGS issues about 660-680 FULL barriers (all commands to all commands) per VBlank on the desktop (George V, Hong
 Kong). On the S23's Adreno 740 (tile-based), the Nordschleife race costs about 11.5 ms of GPU time per VBlank at both 1x and
 2x: about 750 fragment barriers, 75 full barriers and 20 render passes per VBlank. On a tile-based GPU every pass end stores
@@ -4816,6 +4820,8 @@ launcher round-trips.
 
 ### TASK-216: rc17, the corrections (owner, 2026-12-22)
 
+**State: done. Published as v1.3.0-rc17 and merged into `main` (PR #311, 2026-12-23).**
+
 **Why.** The owner wants every known correction in rc17; new things (the in-game menu) go to rc18.
 
 **What is in it** (branch `release/1.3.0-rc17`, from `v1.3.0-rc16`):
@@ -4844,13 +4850,15 @@ launcher round-trips.
 
 ### TASK-217: a switch for the right stick's 360 camera (PR #300 by Pablo-Ortiz-Lopez, issue #269; rc17)
 
-🧪 Waiting for owner test. A "Right stick: 360 camera" toggle on the launcher's Controls page, next to the right stick
+✅ Published in v1.3.0-rc17 and merged into `main` (PR #311, 2026-12-23). A "Right stick: 360 camera" toggle on the launcher's Controls page, next to the right stick
 deadzone, for TASK-159's camera: `camera_360`, sent as `GT4_CAMERA_360` and written to `game.ini` for direct starts. Off
 gives the right stick back to the game (throttle and brake on the stick, as on the PS2). On by default, as the game is
 without the variable. Checks: `launch_contract` (the variable is always stated, the `game.ini` key matches Play), the
 settings table test (the toggle sits with the right stick), `native_standalone` (eight keys in the sample `game.ini`).
 
 ### TASK-218: our own menu over the game (owner, 2026-12-22; rc18)
+
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.**
 
 **Why.** The owner prefers a menu of our own, drawn over the game and opened with a shortcut, to changing GT4's own menus:
 one design, the same in GT4 and Spec II, and settings that change while the game runs. It replaces the native-menu route of
@@ -4862,21 +4870,51 @@ TASK-213; the studies on `task/213-native-settings` stay as the map of what can 
 - Changes settings on the fly. The first example is the 360 camera on the right stick: on by default, and off gives the
   stick back to the throttle and brake. Each option carries a short explanation.
 
-**Plan (proposal, for the owner's word before the code).**
-1. **The layer.** One panel drawn over the finished picture, from the CoreGS 2.0 HUD layer of TASK-135
-   (`native/hw_gs/hud/`: our own, MIT, 26.6 us per presentation). While it is open the game reads a neutral pad and the
-   wheel's forces stop; closed, it costs nothing. GSdx draws in another process, so its menu is a second step.
-2. **The model.** One table of options (name, help, values, live or next start) with fixtures for navigation and both
-   languages, apart from the drawing and the input.
-3. **First options, all live:** 360 camera, field of view, full trigger range, performance display, fullscreen, wheel force
-   strength; then Quit Game with a confirmation (the goal of TASK-212). Options that need a restart say so.
-4. **Saving.** The game writes its changes to a small file and the launcher merges them, so the launcher and the menu never
-   disagree (the `game-changes.toml` idea of TASK-213).
+**Decided (owner, 2026-12-22):** Select + Start held for a second, or F1; the race pauses while the menu is open; it should look
+good and move, in Portuguese and English.
 
-**Open questions for the owner:** the shortcut on the controller (proposal: hold Select + Start for one second; F1 on the
-keyboard), and whether a single-player race pauses while the menu is open (proposal: yes, by opening the game's own pause).
+**State: in progress** on `task/218-overlay-menu`; design, files and acceptance in `docs/tasks/RC18-OVERLAY-MENU.md`.
+- Done: the menu, its animated look drawn by the graphics card, the pause, controller, wheel, keyboard and mouse, the rows (360
+  camera, zoom, full trigger range, wheel force, performance display, fullscreen, language, quit), and saving through the launcher
+  or a direct start.
+- 🧪 Waiting for the owner's test: GitHub draft `v1.3.0-rc18` (slice429, both games). With GSdx the menu does not open yet.
 
-**Acceptance:** with the menu closed every identity gate is unchanged; with it open the race clock is identical; the owner's
-test with a controller, a keyboard and a wheel in both games.
+### TASK-219: two-player split screen (PR #303 by Pablo-Ortiz-Lopez, issues #213 and #251; rc18)
 
-**State:** planned for rc18.
+🧪 Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test with two controllers is still open. docs/fork/SPLIT-SCREEN.md. GT4's own two-player mode (Arcade "2P Battle") with a second
+controller in PS2 port 2: `set_connected()` in the memory card capsule (`prepare_memcard_flush.py --second-pad`; without
+the flag the capsule is the slice200 one), and the game window reads a second controller that is neither player 1's
+nor the wheel's (`GT4_SECOND_PAD=0` leaves port 2 empty). Player 1 always comes first; the keyboard stays player 1's.
+Checks: `test_memcard_flush.py` (the overlay adds only `set_connected()` and reverses exactly); in game (2026-12-06), two
+virtual pads each drive their own car in a 2-player race at 60 FPS.
+
+Merged into `release/1.3.0-rc18` (2026-12-22) with two additions: player 2's rumble and buttons stop when the window loses the focus and
+while the game's own menu is open. Capsule `private/slice430-memcard-two-pads-runtime`.
+
+### TASK-220: the steering response, in the launcher and in the game's menu (issue #220, PR #232 by Zensura6427; rc18)
+
+**Why.** Players with a controller find the steering too sharp near the centre. The game already reads a response curve for each stick
+axis from `controls.toml`; nothing let the player choose it for the left stick.
+
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.** The row "Steering response" (`lstick_curve`) on the Controls
+page, from the curve part of PR #232 (its CSS changes broke every slider and were left out), and in the game's menu, where it acts at
+once on both players' controllers. The menu hands it to the launcher, which writes it to `controls.toml`; a direct start takes it as
+`GT4_ANALOG`. Linear stays the default. Checks: `controls_fixture`, `native_overlay_menu_host`, `native_standalone`, and the
+launcher's tests.
+
+### TASK-221: the camera zoom is kept (issue #271; rc18)
+
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.** The zoom of TASK-160 starts at `GT4_CAMERA_ZOOM` (50 to 200
+percent; `camera_zoom` in `game.ini` and the launcher's settings, 100 by default). What the player sets in the menu or with R3 + D-pad
+goes back to the launcher through `game-changes.toml` when the game closes, with either renderer. 100 is 0 steps: the game's own camera,
+bit for bit. Checks: `native_fov_adjust`, `native_overlay_menu_host`, `native_standalone`, the launcher's tests.
+
+### TASK-222: every setting that can change while the game runs (owner, 2026-12-23; rc18)
+
+**Why.** The owner: "check EVERYTHING that can be switched on and off on the fly, without opening the game again: the resolution, the
+graphics and so on".
+
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.** The menu has three pages (Game, Picture, Controls; L1 and R1).
+New rows: resolution, 60 or 30 FPS, VSync, anti-aliasing, sharpening, small effects, lights glare, road sheen, custom textures, and the
+dead zones and curves of the sticks and triggers. All go back to the launcher. What changes how, what still needs a new start and why:
+`docs/tasks/RC18-LIVE-SETTINGS.md`.

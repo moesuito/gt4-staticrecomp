@@ -619,6 +619,35 @@ void check_environment_selection() {
   std::fprintf(stderr, "PASS: GT4_CONTROLS_FILE selection and refusal\n");
 }
 
+// TASK-220, TASK-222: what the menu and GT4_ANALOG change while the game runs.
+void check_analog_changes() {
+  for (const Curve curve : curves)
+    require(curve_from_name(curve_name(curve)) == curve, "a curve's name is read back");
+  require(curve_from_name("root") == Curve::sublinear && !curve_from_name("steep") && !curve_from_name(""), "short names; others are no curve");
+
+  ControlMap map = parse_text("schema = 1\n[bindings]\nlstick_x = [\"xinput:LX | deadzone=0.2\", \"xinput:RX\"]\n");
+  const ControlMap before = map;
+  require(analog_tuning(map, "lstick").curve == Curve::linear && analog_tuning(map, "lstick").deadzone == 0.2, "what the file says");
+  require(set_analog(map, "lstick_curve", "cubic") && analog_tuning(map, "lstick").curve == Curve::cubic, "the curve that was set");
+  for (const Binding &binding : map.bindings[input_index_of("lstick_x")])
+    require(binding.curve == Curve::cubic, "every axis bound to the left stick");
+  require(map.bindings[input_index_of("lstick_x")][0].deadzone == 0.2, "the dead zone stays");
+  require(map.bindings[input_index_of("rstick_x")][0].curve == Curve::linear, "the right stick stays");
+  Binding half = map.bindings[input_index_of("lstick_x")][1];
+  half.deadzone = 0.0;
+  half.skip_game_deadzone = false;
+  require(read_axis(half, 16384) == 128 + 15 && read_axis(half, 32767) == 255 && read_axis(half, 0) == 128, "half the stick is an eighth of the lock");
+  require(set_analog(map, "lstick_curve", "linear") && same_map(map, before), "and back to what it was");
+  require(set_analogs(map, "l2_deadzone=20;r2_curve=quadratic") && analog_tuning(map, "l2").deadzone == 0.2 &&
+              analog_tuning(map, "r2").curve == Curve::quadratic && analog_tuning(map, "l2").curve == Curve::linear,
+          "the triggers, each its own");
+  const ControlMap changed = map;
+  for (const char *wrong : {"lstick_curve=steep", "lstick_deadzone=96", "lstick_deadzone=", "lstick_deadzone=1.5", "cross_deadzone=5", "lstick=5", "l2_range=5", "l2_deadzone"})
+    require(!set_analogs(map, wrong) && same_map(map, changed), "a wrong change is refused");
+  require(set_analogs(map, "") && same_map(map, changed), "no changes");
+  std::fprintf(stderr, "PASS: analog changes in the game\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -641,6 +670,7 @@ int main(int argc, char **argv) {
     check_remaps();
     check_invalid_files();
     check_environment_selection();
+    check_analog_changes();
     return 0;
   } catch (const std::exception &error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

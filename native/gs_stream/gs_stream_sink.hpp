@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <string>
 
+#include "live_graphics.hpp"
+
 namespace gt4::mtvu {
 class SpscByteRing;
 class Doorbell;
@@ -46,6 +48,12 @@ struct InProcessSink {
   void (*read_fifo)(std::uint8_t *data, std::uint32_t qwords) = nullptr;
   // Start of the vertical blank; odd_field is the CSR FIELD bit the EE now reads (GS-STREAM-PROTOCOL 6.1).
   void (*vsync)(bool odd_field) = nullptr;
+  // TASK-218: shows the last picture again, with the overlays as they are now; no guest frame passes. Null: not supported.
+  void (*repaint)() = nullptr;
+  // TASK-222: changes the graphics settings of the running game, held between two frames; returns what holds now. Null: not supported.
+  gt4::live::Graphics (*apply_graphics)(const gt4::live::Graphics &wanted) = nullptr;
+  // TASK-222: compiles what the shader cache lacks for a scale, on the caller's thread, with the game held.
+  void (*prepare_scale)(int scale, gt4::live::ShaderWork &work) = nullptr;
   void (*gs_reset)() = nullptr;
   void (*gif_reset)() = nullptr;
   // Win32 HWND of the game window (as an integer) and its client size. False: no window output.

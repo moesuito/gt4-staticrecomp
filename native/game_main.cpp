@@ -247,6 +247,14 @@ int run_standalone(int argc, char **argv) {
   } else {
     config_notes.push_back(std::string("no ") + sa::kConfigFileName + " in " + layout->config_dir.string() + ": built-in defaults");
   }
+  const std::filesystem::path menu_file = layout->config_dir / gt4::menu_changes::kFileName;
+  if (_wgetenv(L"GT4_SETTINGS_FEEDBACK") == nullptr) _wputenv_s(L"GT4_SETTINGS_FEEDBACK", menu_file.c_str());
+  if (const std::optional<std::string> text = access.read_text(menu_file)) {
+    const gt4::menu_changes::Changes changes = gt4::menu_changes::from_text(*text);
+    if (!inputs.config) inputs.config.emplace();
+    sa::apply_menu_changes(*inputs.config, changes);
+    config_notes.push_back(std::to_string(changes.size()) + " choices of the game's own menu read from " + menu_file.string());
+  }
   sa::Check check = sa::check_game_files(*layout, access, inputs.disc, inputs.elf);
   sa::Renderer renderer;
   if (check.problem == sa::Problem::None && sa::renderer_needed(inputs, access)) {

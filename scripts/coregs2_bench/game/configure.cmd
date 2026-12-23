@@ -33,7 +33,7 @@ cmake -S "%WT%" -B "%WT%\build\%DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
  -DGT4_HW_GS=ON -DGT4_HW_VULKAN_SDK=C:/VulkanSDK/1.4.341.1 -DGT4_HW_GLSLANG=C:/VulkanSDK/1.4.341.1/Bin/glslangValidator.exe ^
  -DGT4_IPU_RUNTIME_SOURCE=%A%/private/slice365-ipu-fast-runtime ^
  -DGT4_LICENSE_GUARD_SOURCE=%A%/private/slice376-frame-render-license-guard-runtime ^
- -DGT4_MEMCARD_RUNTIME_SOURCE=%A%/private/slice200-memcard-runtime ^
+ -DGT4_MEMCARD_RUNTIME_SOURCE=%A%/private/slice430-memcard-two-pads-runtime ^
  -DGT4_PERF_RUNTIME_SOURCE=%RUNTIME% ^
  -DGT4_SPU2_RUNTIME_SOURCE=%A%/private/slice396-spu2-runtime ^
  -DGT4_USB_RUNTIME_SOURCE=%USBRT% ^

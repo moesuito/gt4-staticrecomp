@@ -214,6 +214,7 @@ endforeach()
 # rename) and flushes a pending save on exit. The manifest pins the derived file's SHA-256.
 set(GT4_MEMCARD_RUNTIME_SOURCE "" CACHE PATH "Verified memory card capsule: derived sio2.cpp and runtime.json")
 set(GT4_MEMCARD_FLUSH_ENABLED OFF)
+set(GT4_SECOND_PAD_ENABLED OFF)
 if(GT4_MEMCARD_RUNTIME_SOURCE)
     get_filename_component(memcard_capsule "${GT4_MEMCARD_RUNTIME_SOURCE}" ABSOLUTE)
     if(NOT EXISTS "${memcard_capsule}/sio2.cpp" OR NOT EXISTS "${memcard_capsule}/runtime.json")
@@ -231,6 +232,13 @@ if(GT4_MEMCARD_RUNTIME_SOURCE)
     set_source_files_properties("${memcard_capsule}/sio2.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${memcard_capsule}/sio2.cpp")
     set(GT4_MEMCARD_FLUSH_ENABLED ON)
+    # Fork (split screen): a capsule made with --second-pad also plugs in the second controller port.
+    string(JSON memcard_second_pad ERROR_VARIABLE memcard_no_second_pad GET "${memcard_manifest}" second_pad)
+    if(memcard_no_second_pad)
+        set(GT4_SECOND_PAD_ENABLED OFF)
+    else()
+        set(GT4_SECOND_PAD_ENABLED ON)
+    endif()
 endif()
 # TASK-027 IN-490: faster IPU video decoder, exactly the donor's results. A capsule (scripts/prepare_ipu_fast.py) replaces the
 # donor ipu/ipu.cpp with the derived source; the manifest pins the derived file's SHA-256.
@@ -415,6 +423,18 @@ add_library(gt4_install_paths STATIC install_paths.cpp)
 target_compile_options(gt4_install_paths PRIVATE /W4)
 target_compile_definitions(gt4_install_paths PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_include_directories(gt4_install_paths PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# TASK-218: the in-game menu's rows, keys and shortcut (overlay_menu.cpp), how it looks and moves (overlay_menu_scene.cpp and
+# overlay_menu_pictures.cpp) and its letters (overlay_text.cpp, drawn by GDI from the faces in overlay_menu_fonts.rc).
+add_library(gt4_overlay_menu STATIC overlay_menu.cpp overlay_menu_scene.cpp overlay_menu_pictures.cpp overlay_text.cpp)
+target_compile_options(gt4_overlay_menu PRIVATE /W4)
+target_include_directories(gt4_overlay_menu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(gt4_overlay_menu PUBLIC gdi32)
+enable_language(RC)
+set(GT4_MENU_FONTS "${CMAKE_CURRENT_SOURCE_DIR}/overlay_menu_fonts.rc")
+add_executable(overlay_menu_fixture overlay_menu_fixture.cpp ${GT4_MENU_FONTS})
+target_link_libraries(overlay_menu_fixture PRIVATE gt4_overlay_menu)
+target_compile_options(overlay_menu_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu COMMAND $<TARGET_FILE:overlay_menu_fixture>)
 # TASK-025 Part A / TASK-058: atomic memory card writer, used by the memcard capsule's sio2.cpp.
 add_library(gt4_memcard STATIC memcard_store.cpp)
 target_compile_options(gt4_memcard PRIVATE /W4)
@@ -439,7 +459,7 @@ target_compile_options(license_guard_fixture PRIVATE /W4)
 add_test(NAME native_license_guard COMMAND $<TARGET_FILE:license_guard_fixture>)
 # TASK-100 S3: the per-target guest-hook table (v2.00 values and the disabled Spec II default).
 # TASK-097: the standalone start rules (paths from the executable folder, receipt check, defaults, precedence, command line).
-add_executable(standalone_fixture standalone_fixture.cpp standalone.cpp)
+add_executable(standalone_fixture standalone_fixture.cpp standalone.cpp controls.cpp)
 target_compile_options(standalone_fixture PRIVATE /W4)
 target_link_libraries(standalone_fixture PRIVATE gt4_pad_mapping)  # TASK-148: parse_pad_choice for game.ini `pad`
 target_compile_definitions(standalone_fixture PRIVATE GT4_STANDALONE_SAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/standalone_samples")
@@ -978,6 +998,18 @@ else()
     set(GT4_ACHIEVEMENTS_FIXTURE_LIB gt4_achievements)
     set(GT4_ACHIEVEMENTS_SPEC2_LIB gt4_achievements_spec2_fixture)
 endif()
+# TASK-218: the menu over the running game (docs/tasks/RC18-OVERLAY-MENU.md): the rows of this game and the loop that holds it still.
+add_library(gt4_overlay_menu_host STATIC overlay_menu_host.cpp overlay_menu_rows.cpp)
+target_link_libraries(gt4_overlay_menu_host PUBLIC gt4_overlay_menu gt4_quickfix native_host_io)
+target_compile_options(gt4_overlay_menu_host PRIVATE /W4)
+add_executable(overlay_menu_host_fixture overlay_menu_host_fixture.cpp ${GT4_MENU_FONTS})
+target_link_libraries(overlay_menu_host_fixture PRIVATE gt4_overlay_menu_host)
+target_compile_options(overlay_menu_host_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu_host COMMAND overlay_menu_host_fixture)
+add_executable(overlay_menu_scene_fixture overlay_menu_scene_fixture.cpp ${GT4_MENU_FONTS})
+target_link_libraries(overlay_menu_scene_fixture PRIVATE gt4_overlay_menu_host)
+target_compile_options(overlay_menu_scene_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu_scene COMMAND overlay_menu_scene_fixture)
 # Windows icon and version resource of the game executable (display name "Gran Turismo 4").
 set(GT4_BRANDING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../launcher/assets/brand" CACHE PATH "Brand assets folder (official or neutral)")
 set(GT4_VERSION "1.0.0")
@@ -993,7 +1025,7 @@ endif()
 # unchanged with `main` renamed, and game_main.cpp calls it: with an ELF argument exactly as before, without one (a double click)
 # after the standalone rules of standalone.cpp built the command line and environment the launcher would have passed.
 set_source_files_properties("${PORT}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "main=gt4_donor_main")
-add_executable(gt4vulkan "${PORT}/main.cpp" game_main.cpp standalone.cpp window.cpp ${GT4VULKAN_RESOURCES})
+add_executable(gt4vulkan "${PORT}/main.cpp" game_main.cpp standalone.cpp window.cpp ${GT4VULKAN_RESOURCES} ${GT4_MENU_FONTS})
 # TASK-159: the host side of the call that scripts/camera360_units.py adds to the translated chase camera. An EE library built
 # from those units needs it; one built from the plain units leaves it unused.
 target_sources(gt4vulkan PRIVATE camera_360_hook.cpp fov_adjust_hook.cpp)
@@ -1013,10 +1045,13 @@ target_include_directories(gt4vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(GT4_MEMCARD_FLUSH_ENABLED)
     # window.cpp calls the capsule's flush_cards_now() on exit (TASK-025 Part A / TASK-058).
     target_compile_definitions(gt4vulkan PRIVATE GT4_MEMCARD_FLUSH_OVERLAY)
+    if(GT4_SECOND_PAD_ENABLED)
+        target_compile_definitions(gt4vulkan PRIVATE GT4_SECOND_PAD)
+    endif()
 endif()
 target_link_libraries(gt4vulkan PRIVATE
     "${GAME_LIBRARY}"
-    ps2runtime_vulkan native_host_io gt4_achievements user32 bcrypt)
+    ps2runtime_vulkan native_host_io gt4_achievements gt4_overlay_menu_host user32 bcrypt)
 # TASK-075: SDL3.dll and its licence next to the executables that load it (the build tree; make_distribution ships them).
 add_custom_command(TARGET gt4vulkan POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GT4_SDL3_ROOT}/${GT4_SDL3_RUNTIME_DLL}" "$<TARGET_FILE_DIR:gt4vulkan>/SDL3.dll")

@@ -198,6 +198,19 @@ public:
         overlay_.tick(game_window);
     }
 
+    bool may_hold() {
+        if (!active_.load(std::memory_order_relaxed) || !client_ || !game_loaded_) return true;
+        uint32_t frames_remaining = 0;
+        return rc_client_can_pause(client_, &frames_remaining) != 0;
+    }
+
+    void while_held(HWND game_window) {
+        if (!active_.load(std::memory_order_relaxed) || !client_) return;
+        drain_completed_jobs();
+        rc_client_idle(client_);
+        overlay_.tick(game_window);
+    }
+
     void on_pos_changed(HWND game_window) {
         if (!active_.load(std::memory_order_relaxed)) return;
         overlay_.on_owner_pos_changed(game_window);
@@ -968,6 +981,14 @@ void shutdown() {
 
 bool is_active() {
     return RuntimeManager::instance().is_active();
+}
+
+bool may_hold() {
+    return RuntimeManager::instance().may_hold();
+}
+
+void while_held(HWND game_window) {
+    RuntimeManager::instance().while_held(game_window);
 }
 
 } // namespace gt4::achievements

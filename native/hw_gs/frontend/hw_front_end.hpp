@@ -152,10 +152,22 @@ public:
     void StripVertices(const StripVertex* vertices, size_t count) override;
 
 private:
+    // TASK-215: the candidate names the queue's own vertices instead of copying up to three of them (96 bytes per drawing primitive,
+    // about 41,000 per VBlank on the license). The queue is not advanced until the candidate has been culled and appended, so the
+    // pointers stay valid for the whole call.
     struct Candidate {
-        Vertex vertices[3];
+        const Vertex* vertices[3] = {nullptr, nullptr, nullptr};
         uint32_t count = 0;
     };
+
+    // TASK-171: the SCISSOR register decoded once per change: the rectangle and its 12.4 cull bounds.
+    struct ScissorView {
+        uint64_t raw = ~uint64_t{0};
+        PixelRect rect;
+        int32_t cullX0 = 0, cullX1 = 0, cullY0 = 0, cullY1 = 0;
+        bool usable = false;
+    };
+    mutable std::array<ScissorView, 2> scissorView_{};  // one per context
 
     struct TexelRect {
         PixelRect rect;

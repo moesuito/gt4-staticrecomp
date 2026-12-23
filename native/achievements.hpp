@@ -87,4 +87,9 @@ void reset_session();
 void shutdown();
 bool is_active();
 
+// TASK-218: the menu holds the game. may_hold: false while the hardcore rules refuse another pause so soon. while_held: keeps the
+// session alive, once per menu frame, without counting a game frame.
+bool may_hold();
+void while_held(HWND game_window);
+
 } // namespace gt4::achievements

@@ -934,20 +934,18 @@ void privileged(std::uint32_t address, std::uint64_t value) {
 // answers it with zeros (IN-441). Waiting for the GS worker to reach that read only served to take the zeros: the EE was
 // blocked for most of the GS work of every frame (10-16 ms per VBlank on the i5-7200U). The same rule as the GSdx path's
 // (`local_readback`, gs_stream_client.cpp). GT4_HW_FLARE_NO_WAIT=0 waits as before (A/B).
+// TASK-186: the flares are one effect toggle (GT4_CORE2_PERF_FLARES=1 hides them; live_graphics.hpp reads the older names too).
+// TASK-222: the menu changes it.
+gt4::live::Graphics &graphics() {  // EE only
+  static gt4::live::Graphics now = gt4::live::from_environment();
+  return now;
+}
 bool flare_table_answered_at_once() {
-  static const bool on = [] {
-    // TASK-186: the flares are one effect toggle (GT4_CORE2_PERF_FLARES=1 hides them); the older names still work
-    // (GT4_GS_HIDE_FLARES is the A/B and the GSdx switch; GT4_CORE2_PERFORMANCE turns every item off).
-    const char *hide = std::getenv("GT4_GS_HIDE_FLARES");
-    const char *effect = std::getenv("GT4_CORE2_PERF_FLARES");
-    const char *performance = std::getenv("GT4_CORE2_PERFORMANCE");
-    const bool hidden = hide != nullptr        ? std::strcmp(hide, "0") != 0
-                        : effect != nullptr    ? std::strcmp(effect, "0") != 0
-                        : performance != nullptr && std::strcmp(performance, "0") != 0;
+  static const bool allowed = [] {
     const char *noWait = std::getenv("GT4_HW_FLARE_NO_WAIT");
-    return hidden && (noWait == nullptr || std::strcmp(noWait, "0") != 0);
+    return noWait == nullptr || std::strcmp(noWait, "0") != 0;
   }();
-  return on;
+  return allowed && !graphics().flares;
 }
 
 // IN-514 (normal mode, with a window): the EE waits for the flare table only until this long after the VBlank, the time
@@ -993,6 +991,8 @@ void read_fifo(std::uint8_t *data, std::uint32_t qwords) {
   }
   if (qwords == FlareTableReads::kQwords && flare_table_answered_at_once()) {
     std::memset(data, 0, static_cast<std::size_t>(qwords) * 16u);
+    // TASK-222: switched off in a running game, the table of an earlier read must not replace these zeros.
+    if (gt4::gs_stream::g_deferred_table.note != nullptr) gt4::gs_stream::g_deferred_table.note(nullptr, 0, 0);
     g_worker->post_skipped_read(qwords);
     add(g_transport.read_fifos, 1);
     return;
@@ -1078,6 +1078,23 @@ bool attach_window(std::uint64_t window, std::uint32_t width, std::uint32_t heig
   std::fprintf(stderr, "[hw] window output through the HWR swapchain\n");
   return true;
 }
+
+// TASK-218: the last picture again, for the menu while the game is held still. The EE thread waits for the GS worker to finish what
+// was queued and presents under its lock, as a window resize does.
+void repaint() {
+  std::unique_lock<std::mutex> lock;
+  if (g_worker) lock = g_worker->drain();
+  backend().repaint();
+}
+
+// TASK-222: the settings of the menu, with the game held: the GS worker has finished what was queued and waits. Preparing shaders
+// takes no lock: it draws nothing, and the menu goes on moving meanwhile.
+gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted) {
+  std::unique_lock<std::mutex> lock;
+  if (g_worker) lock = g_worker->drain();
+  return graphics() = backend().apply_graphics(wanted);
+}
+void prepare_scale(int scale, gt4::live::ShaderWork &work) { backend().prepare_scale(scale, work); }
 
 // TASK-080: the race view's display-aspect fill (protocol 1.3 CONTROL display_aspect in pcsx2 mode). Called on the EE
 // thread only when the request changes; the backend reads it atomically at its next present, so no drain is needed.
@@ -1205,6 +1222,9 @@ const InProcessSink &hw_in_process_sink() {
     s.read_fifo = &gt4::hw::read_fifo;
     g_deferred_table.wait_copy = &gt4::hw::wait_copy_flare_table;
     s.vsync = &gt4::hw::vsync;
+    s.repaint = &gt4::hw::repaint;
+    s.apply_graphics = &gt4::hw::apply_graphics;
+    s.prepare_scale = &gt4::hw::prepare_scale;
     s.gs_reset = &gt4::hw::gs_reset;
     s.gif_reset = &gt4::hw::gif_reset;
     s.attach_window = &gt4::hw::attach_window;

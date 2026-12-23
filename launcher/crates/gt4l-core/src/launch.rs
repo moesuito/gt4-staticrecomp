@@ -235,6 +235,19 @@ pub fn uses_coregs20(settings: &Settings) -> bool {
 /// Performance Mode's items is its own switch. Custom textures: the same Textures folder and the same row as GSdx. The card
 /// is passed by name; the game takes the best card when no card has that name, and `GT4_HW_ADAPTER` is left out when no
 /// card is known.
+/// TASK-222: "50:2,75:3,100:4": every step of the Render scale slider and its internal multiplier on this display.
+fn menu_render_scales(display: Option<&DisplayTarget>) -> String {
+    let output = display.map(|target| target.output).unwrap_or(display::FALLBACK_OUTPUT);
+    let steps: Vec<String> = display::render_scale_steps()
+        .into_iter()
+        .filter_map(|percent| {
+            let plan = display::display_plan(output.width, output.height, percent, display::CORE_GS_CAPS).ok()?;
+            Some(format!("{percent}:{}", display::multiplier_text(plan.multiplier)))
+        })
+        .collect();
+    steps.join(",")
+}
+
 pub fn coregs20_environment(
     settings: &Settings,
     display: Option<&DisplayTarget>,
@@ -278,6 +291,12 @@ pub fn coregs20_environment(
     // still writes it for a bench (scripts/coregs2_bench/frametime_plot.py).
     if settings.gs_value("texture_load") == "true" {
         variables.insert("GT4_HW_TEXTURES", textures.folder.display().to_string());
+    }
+    // TASK-222: what the game's own menu offers while it runs: the Render scale steps with what each is on this display, and the
+    // texture packs, also while they are off.
+    variables.insert("GT4_MENU_RENDER_SCALES", menu_render_scales(display));
+    if std::fs::read_dir(&textures.folder).is_ok_and(|mut entries| entries.next().is_some()) {
+        variables.insert("GT4_MENU_TEXTURES", textures.folder.display().to_string());
     }
     if settings.gs_value("fxaa") == "true" {
         variables.insert("GT4_HW_POSTFX", "fxaa".to_string());
@@ -330,6 +349,8 @@ fn add_common(variables: &mut BTreeMap<&'static str, String>, settings: &Setting
     variables.insert("GT4_TRIGGER_FULL_RANGE", flag(settings.is_on("trigger_full_range")));
     // TASK-159: the 360-degree chase camera on the right stick; off gives the stick back to throttle and brake.
     variables.insert("GT4_CAMERA_360", flag(settings.is_on("camera_360")));
+    // TASK-221: the saved zoom of the race cameras, in percent.
+    variables.insert("GT4_CAMERA_ZOOM", settings.get("camera_zoom").to_string());
     match settings.get("check_vu_code") {
         "100" => {
             variables.insert("GT4_VU1_VERIFY", "100".to_string());
@@ -440,7 +461,7 @@ pub const STANDALONE_GS_INI_FILE: &str = "gt4-gs.ini";
 /// The `game.ini` text (TASK-097): the player's choices that the launcher turns into variables at Play, so a direct start of
 /// the game (no launcher) honours them. `key=value` lines read by `native/standalone.cpp`:
 /// `fullscreen`, `present_mode`, `monitor`, `output_size` (only when a monitor is known), `performance_report`,
-/// `check_vu_code`, `trigger_full_range` (TASK-161) and `camera_360` (TASK-159). Each key stands for the variable [`add_common`] and [`display_environment`] set (the mapping is
+/// `check_vu_code`, `trigger_full_range` (TASK-161), `camera_360` (TASK-159) and `camera_zoom` (TASK-221). Each key stands for the variable [`add_common`] and [`display_environment`] set (the mapping is
 /// tested against them). Anything the game defaults itself (GSdx, 480p, 16:9, automatic ultrawide) is not written.
 /// With CoreGS 2.0 chosen, [`coregs20_section`] adds its keys.
 pub fn standalone_config_text(settings: &Settings, display: Option<&DisplayTarget>) -> String {
@@ -469,9 +490,14 @@ pub fn standalone_config_text(settings: &Settings, display: Option<&DisplayTarge
     text.push_str(&format!("check_vu_code={check_vu_code}\n"));
     text.push_str(&format!("trigger_full_range={}\n", flag(settings.is_on("trigger_full_range"))));
     text.push_str(&format!("camera_360={}\n", flag(settings.is_on("camera_360"))));
+    text.push_str(&format!("camera_zoom={}\n", settings.get("camera_zoom")));
     // TASK-148: the chosen controller, as GT4_PAD.
     if let Some(choice) = controller_environment(settings) {
         text.push_str(&format!("pad={choice}\n"));
+    }
+    // Fork (split screen): player 2's controller, as GT4_PAD2.
+    if let Some(choice) = second_controller_environment(settings) {
+        text.push_str(&format!("pad2={choice}\n"));
     }
     text
 }
@@ -482,12 +508,24 @@ pub fn wheel_file_line(path: &std::path::Path) -> String {
     format!("{STANDALONE_WHEEL_KEY}={}\n", path.display())
 }
 
+/// TASK-218: the `game.ini` line of the launcher's language, for the game's own menu (the game sets `GT4_MENU_LANGUAGE`
+/// from it on a direct start; at Play the launcher passes the variable itself).
+pub fn menu_language_line(language: crate::language::Language) -> String {
+    format!("menu_language={}\n", language.tag())
+}
+
 /// The `game.ini` key of [`wheel_file_line`].
 pub const STANDALONE_WHEEL_KEY: &str = "wheel_file";
 
 /// TASK-148: the `GT4_PAD` value of the chosen controller (`controller::PadChoice` text), `None` while none is stored.
 pub fn controller_environment(settings: &Settings) -> Option<String> {
     let value = settings.get("controller");
+    crate::controller::PadChoice::parse(value).map(|_| value.to_string())
+}
+
+/// Fork (split screen): the `GT4_PAD2` value of player 2's controller, `None` while it is automatic.
+pub fn second_controller_environment(settings: &Settings) -> Option<String> {
+    let value = settings.get("controller_2");
     crate::controller::PadChoice::parse(value).map(|_| value.to_string())
 }
 
@@ -519,6 +557,8 @@ pub fn coregs20_section(settings: &Settings, display: Option<&DisplayTarget>, te
             "GT4_HW_POSTFX" => "hw_postfx",
             "GT4_CORE2_FSR_SHARPNESS" => "hw_sharpening",
             "GT4_HW_ADAPTER" => "hw_adapter",
+            "GT4_MENU_RENDER_SCALES" => "menu_render_scales",
+            "GT4_MENU_TEXTURES" => "menu_textures",
             _ => continue,
         };
         text.push_str(&format!("{key}={value}\n"));

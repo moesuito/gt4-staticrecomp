@@ -346,26 +346,6 @@ PedalAxisMode parse_pedal_axis_mode(std::string_view text, const std::string &so
            "' (expected inverted, normal, positive, combined_negative, or combined_positive)");
 }
 
-const char *curve_name(Curve curve) {
-  switch (curve) {
-  case Curve::linear:
-    return "linear";
-  case Curve::quadratic:
-    return "quadratic";
-  case Curve::cubic:
-    return "cubic";
-  case Curve::s_curve:
-    return "s_curve";
-  case Curve::smooth_power:
-    return "smooth_power";
-  case Curve::sublinear:
-    return "sublinear";
-  case Curve::logarithmic:
-    return "logarithmic";
-  }
-  return "linear";
-}
-
 SourceRef parse_source_ref(std::string_view text, const std::string &source_name, std::size_t line_no) {
   text = trim(text);
   if (text.empty() || text == "none")
@@ -1328,7 +1308,20 @@ std::uint32_t WheelInput::primary_instance_id() const {
   return primary_joystick_ ? SDL_GetJoystickID(primary_joystick_) : 0;
 }
 
-void WheelInput::prepare(bool focused) {
+void WheelInput::set_force_strength(double strength) {
+  config_.ffb.strength = std::clamp(strength, 0.0, 2.0);
+  haptics_.set_strength(config_.ffb.strength);
+}
+
+void WheelInput::hide_buttons(std::uint16_t buttons) {
+  if (!config_.enabled || (last_input_.buttons & buttons) == 0)
+    return;
+  gt4::usb::DfpInput seen = last_input_;
+  seen.buttons &= static_cast<std::uint16_t>(~buttons);
+  gt4::usb::DfpBridge::shared().set_input(seen);
+}
+
+void WheelInput::prepare(bool focused, bool for_menu) {
   owned_device_ids_.clear();
   if (!config_.enabled || !sdl_initialized_)
     return;
@@ -1382,9 +1375,9 @@ void WheelInput::prepare(bool focused) {
       owned_device_ids_.push_back(device.instance_id);
 
   gt4::usb::DfpBridge &bridge = gt4::usb::DfpBridge::shared();
-  bridge.set_input(focused ? map_dfp_input(config_, readings, selected, bridge.forces().range_degrees)
-                           : gt4::usb::DfpInput{});
-  haptics_.set_active(focused);
+  last_input_ = focused ? map_dfp_input(config_, readings, selected, bridge.forces().range_degrees) : gt4::usb::DfpInput{};
+  bridge.set_input(for_menu ? gt4::usb::DfpInput{} : last_input_);
+  haptics_.set_active(focused && !for_menu);
 }
 
 void WheelInput::stop() {

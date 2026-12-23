@@ -12,7 +12,8 @@
  *   assign_binding({control, source, swap}) -> the get_controls view plus {swapped_with, unchanged}
  *   reset_binding({control})                -> one button back to its default
  *   reset_all_bindings()                    -> the get_controls view, everything back to defaults
- *   set_setting({id, value})                -> analog rows: l2_deadzone, l2_curve, r2_*, lstick_deadzone, rstick_deadzone
+ *   set_setting({id, value})                -> analog rows: l2_deadzone, l2_curve, r2_*, lstick_deadzone, lstick_curve, rstick_deadzone,
+ *                                               camera_360, camera_zoom
  * Events (Rust pad service): pad-status (on change), pad-live (about 60 Hz while a pad is connected).
  * Keyboard view: the fixed modern layout (GT4.controlsModel.KEYBOARD_LAYOUT), read only; rebinding is off for keys.
  *
@@ -314,7 +315,7 @@
         refresh: function (id) { return load(id); }
       };
       [["triggers", ["trigger_full_range"]], ["l2", ["l2_deadzone", "l2_curve"]], ["r2", ["r2_deadzone", "r2_curve"]],
-        ["lstick", ["lstick_deadzone"]], ["rstick", ["rstick_deadzone", "camera_360"]]].forEach(function (pair) {
+        ["lstick", ["lstick_deadzone", "lstick_curve"]], ["rstick", ["rstick_deadzone", "camera_360", "camera_zoom"]]].forEach(function (pair) {
         var box = analogRows[pair[0]];
         GT4.ui.clear(box);
         pair[1].forEach(function (rowId) {
@@ -322,8 +323,8 @@
           if (!row) {
             return;
           }
-          var label = rowId === "trigger_full_range" ? GT4.t("setting.trigger_full_range.label")
-            : rowId === "camera_360" ? GT4.t("setting.camera_360.label")
+          var named = ["trigger_full_range", "camera_360", "camera_zoom", "lstick_curve"].indexOf(rowId) >= 0;
+          var label = named ? GT4.t("setting." + rowId + ".label")
             : rowId.indexOf("curve") > 0 ? GT4.t("controls.curve") : GT4.t("controls.deadzone");
           var node = GT4.settingsRows.rowNode(context, Object.assign({}, row, {
             label: label,
@@ -384,7 +385,8 @@
     function paintStatus(summary) {
       var unavailable = summary.available === false;
       var connected = !!summary.connected && !unavailable;
-      var key = [unavailable, connected, summary.name, summary.kind, summary.count, summary.error].join("|");
+      var shownPad = (summary.pads || []).filter(function (one) { return one.active; })[0] || {};
+      var key = [unavailable, connected, summary.name, summary.kind, summary.count, summary.error, shownPad.id, shownPad.player].join("|");
       if (key === lastStatus) {
         return;
       }
@@ -392,16 +394,53 @@
       status.classList.toggle("is-on", connected);
       statusName.textContent = connected ? summary.name : (unavailable ? GT4.t("controls.input_unavailable") : GT4.t("controls.no_controller"));
       if (connected) {
-        statusSub.textContent = summary.count > 1 ? GT4.t("controls.connected_many", { count: summary.count }) : GT4.t("controls.connected");
+        var shown = (summary.pads || []).filter(function (one) { return one.active; })[0];
+        var player = shown && shown.player ? GT4.t("controls.player_n", { n: shown.player }) : GT4.t("controls.player_none_short");
+        statusSub.textContent = summary.count > 1 ? GT4.t("controls.connected_many", { count: summary.count, player: player }) : GT4.t("controls.connected");
       } else {
         statusSub.textContent = unavailable ? (summary.error || GT4.t("controls.sdl_not_started")) : GT4.t("controls.connect_hint");
       }
     }
-    // TASK-148: the controller dropdown: the connected pads by name (their `controller` value is the pad's `key`), the one
-    // the game reads selected, then the joysticks SDL3 has no mapping for, greyed out with the reason below the row. There
-    // is no "Automatic" entry (owner, 2026-11-04): the pad service stores the pad it reads when the stored one is not
-    // connected, so at every start a connected controller is selected. With no pad the row says so and is disabled.
+    // TASK-148: the controller dropdown: the connected pads by name, each with the player it is, then the joysticks SDL3 has
+    // no mapping for, greyed out with the reason below the row. There is no "Automatic" entry (owner, 2026-11-04): the pad
+    // service stores the pad it reads when the stored one is not connected, so at every start a connected controller is
+    // selected. With no pad the row says so and is disabled.
+    // Fork (split screen; owner, 2026-12-07): the dropdown only chooses the pad shown (`pad_view`: the picture, the live
+    // readings and rebinding follow it). Below it, two radio buttons Player 1 / Player 2 make that pad one player or the
+    // other (`pad_assign`, which moves the other player's pad); a pad that plays for nobody has neither checked.
     var lastPick = "";
+    function playerLabel(one) {
+      return one.player ? GT4.t("controls.controller_player", { name: one.name, n: one.player }) : one.name;
+    }
+    function assignPlayer(one, player) {
+      if (state.locked || one.player === player) {
+        return;
+      }
+      call("pad_assign", { id: one.id, player: player }).catch(function (err) {
+        GT4.ui.toast(GT4.errorText(err), true);
+      });
+    }
+    function playerChoice(one, count) {
+      var buttons = [1, 2].map(function (player) {
+        var checked = one.player === player;
+        // Player 1 always needs a controller: with a single one connected it cannot be player 2.
+        var blocked = state.locked || (player === 2 && count < 2);
+        return h("button", {
+          type: "button",
+          class: "cx-seat" + (checked ? " is-on" : ""),
+          role: "radio",
+          "aria-checked": String(checked),
+          disabled: blocked,
+          data: { seat: player },
+          on: { click: function () { assignPlayer(one, player); } }
+        }, [h("span", { class: "radio", "aria-hidden": "true" }), h("span", { text: GT4.t("controls.player_n", { n: player }) })]);
+      });
+      var hint = !one.player ? GT4.t("controls.player_none") : (count < 2 ? GT4.t("controls.player_2_needs_two") : "");
+      return h("div", { class: "row cx-seats" + (state.locked ? " is-disabled" : "") }, [
+        h("div", { class: "k" }, [h("span", { text: GT4.t("controls.player_label") }), hint ? h("span", { class: "hint-text", text: hint }) : null]),
+        h("div", { class: "ctl buttons", role: "radiogroup", "aria-label": GT4.t("controls.player_label") }, buttons)
+      ]);
+    }
     function paintPick(summary) {
       var pads = summary.pads || [];
       var unknown = summary.unrecognized || [];
@@ -412,7 +451,7 @@
       }
       lastPick = key;
       var values = pads.map(function (one) {
-        return { value: one.key, label: one.name };
+        return { value: String(one.id), label: playerLabel(one) };
       });
       if (!values.length) {
         values.push({ value: "none", label: GT4.t("controls.no_controller"), disabled: true });
@@ -425,19 +464,30 @@
         control: "dropdown",
         label: GT4.t("setting.controller.label"),
         values: values,
-        current: active ? active.key : "none",
-        default: active ? active.key : "none",
-        disabled: state.locked || !pads.length
+        current: active ? String(active.id) : "none",
+        default: active ? String(active.id) : "none",
+        disabled: !pads.length,
+        onChange: function (value) {
+          call("pad_view", { id: Number(value) }).catch(function (err) {
+            GT4.ui.toast(GT4.errorText(err), true);
+          });
+        }
       };
       var context = { table: { rows: [row] }, content: content, selfDrawn: {}, refresh: function () { return Promise.resolve(); } };
-      var hadFocus = pickBox.contains(document.activeElement);
+      var focused = document.activeElement;
+      var hadFocus = pickBox.contains(focused);
+      var focusedSeat = hadFocus && focused.dataset ? focused.dataset.seat : null;
       GT4.ui.clear(pickBox);
       var node = GT4.settingsRows.rowNode(context, row);
       if (node) {
         pickBox.appendChild(node);
       }
+      if (active) {
+        pickBox.appendChild(playerChoice(active, pads.length));
+      }
       if (hadFocus) {
-        var target = pickBox.querySelector("[data-setting=\"controller\"]");
+        var target = (focusedSeat && pickBox.querySelector("[data-seat=\"" + focusedSeat + "\"]:not(:disabled)")) ||
+          pickBox.querySelector("[data-setting=\"controller\"]");
         if (target) {
           target.focus({ preventScroll: true });
         }
@@ -699,7 +749,7 @@
         buttons: [{ label: GT4.t("common.cancel"), closes: false, run: function () { stop("cancel"); } }]
       });
       capture.dialog.el.classList.add("is-capture");
-      GT4.ui.setHints([{ key: "B", label: "Cancel", run: function () { stop("cancel"); } }]);
+      GT4.ui.setHints([{ key: "B", label: GT4.t("common.cancel"), run: function () { stop("cancel"); } }]);
 
       capture.timer = root.setInterval(function () {
         if (dev.capture === "hold" || dev.capture === "conflict") {
@@ -758,7 +808,7 @@
       var row = function (target, incoming) {
         return h("div", { class: "cx-swap-row" }, [
           h("span", { class: "cx-swap-glyph" }, [GT4.controllerSvg.glyph(target)]),
-          h("span", { class: "cx-swap-name", text: M.find(target).name }),
+          h("span", { class: "cx-swap-name", text: nameOf(target) }),
           h("span", { class: "cx-swap-arrow", "aria-hidden": "true", text: "←" }),
           chip(incoming)
         ]);

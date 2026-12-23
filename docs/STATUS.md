@@ -1,5 +1,17 @@
 # Current Status
 
+## 1.3.0-rc18: our own menu over the game (owner, 2026-12-22 and 23)
+
+On `release/1.3.0-rc18` (from rc17): the animated menu drawn by CoreGS 2.0 over the held game, in both games and both languages
+(TASK-218, `docs/tasks/RC18-OVERLAY-MENU.md`); the resolution, the graphics and the controls changing while the game runs (TASK-222,
+`docs/tasks/RC18-LIVE-SETTINGS.md`); two-player split screen (TASK-219); the steering response (TASK-220); the saved camera zoom
+(TASK-221); the launcher's texts; two processor savings of TASK-215. A race whose settings change in the menu shows the same pixels as
+one that started with them; with the menu never opened, frames and cycles are those of rc17. Evidence: journal 2026-12-23.
+The exact menu savings of TASK-182 are on by default. Release build slice431 (PGO + ThinLTO, `docs/inputs/slice431-*.json`,
+`private/slice431-dist-130-rc18`). Published as the pre-release
+`v1.3.0-rc18` and merged into `main` (owner, 2026-12-23). Open: the race speed against rc17 was not measured (no quiet PC); split screen with two real
+controllers is the owner's test.
+
 ## TASK-216: 1.3.0-rc17, the corrections (owner, 2026-12-22)
 
 On `release/1.3.0-rc17` (from `v1.3.0-rc16`): the slowdown with a wheel, the crash when the sound device goes away, wheel fixes
@@ -12,8 +24,8 @@ Python 811 OK with each game's build. `cargo test --workspace`: 810 passed, 1 fa
 `flow_audit` copy-stays test already noted for rc16, 8 of 8 when repeated, its cause Unknown.
 v2.00 without a wheel: 11 of 11 night-race frames identical to the build before the fixes.
 **Published as the pre-release `v1.3.0-rc17`** (owner, 2026-12-22) with the PGO + ThinLTO builds of slice428
-(`docs/inputs/slice428-*.json`, distribution `private/slice428-dist-130-rc17`); evidence in the journal. Not in `main` yet: PR #311
-waits for the owner. Next: rc18 with our own menu over the game (TASK-218).
+(`docs/inputs/slice428-*.json`, distribution `private/slice428-dist-130-rc17`); evidence in the journal. In `main` since 2026-12-23
+(PR #311). Next: rc18 with our own menu over the game (TASK-218).
 
 ## TASK-211: launch straight into a game from Steam (`--skip-launcher`) (owner, 2026-11-09; rc17)
 

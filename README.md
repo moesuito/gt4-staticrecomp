@@ -9,7 +9,7 @@ No JIT, no emulator window, full speed.
 ![Windows](https://img.shields.io/badge/Windows%20x64-Vulkan-2ea44f?style=for-the-badge)
 ![MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=for-the-badge)
 ![Release](https://img.shields.io/badge/release-1.2.5-2ea44f?style=for-the-badge)
-![Beta](https://img.shields.io/badge/beta-1.3.0--rc17-d29922?style=for-the-badge)
+![Beta](https://img.shields.io/badge/beta-1.3.0--rc18-d29922?style=for-the-badge)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/moesuito)
 [![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/7P8b996BDV)
 
@@ -46,6 +46,8 @@ reproduced in software, and graphics run on **Vulkan**. Nothing generates code w
   remapping, update channels (Stable and Beta), English and Brazilian Portuguese.
 - **Any controller through SDL3** (Xbox, DualShock 4, DualSense, Switch Pro...), configurable racing wheels, the full
   trigger range for throttle and brake, a 360-degree chase camera and camera zoom in races.
+- **Our own menu over the game** (Select + Start held, or F1; CoreGS 2.0): settings change in the middle of a race.
+- **Two-player split screen** with a second controller.
 - **Crash-safe memory card:** saves survive a crash or a forced close.
 
 ## Where we are
@@ -53,7 +55,7 @@ reproduced in software, and graphics run on **Vulkan**. Nothing generates code w
 | Channel | Version | Renderer | |
 |---|---|---|---|
 | **Stable** | 1.2.5 | GSdx | The latest final release |
-| **Beta** | 1.3.0-rc17 | **CoreGS 2.0** (default) · GSdx | Release candidate: Spec II, CoreGS 2.0, new launcher |
+| **Beta** | 1.3.0-rc18 | **CoreGS 2.0** (default) · GSdx | Release candidate: Spec II, CoreGS 2.0, new launcher |
 
 Choose the channel in the launcher (Settings > General > Channel). Every piece of work is a numbered task in
 [TASKS.md](TASKS.md), tested in game before it is released.
@@ -150,7 +152,10 @@ can be remapped in the launcher (Settings > Controls). The keyboard has a fixed 
 game's function names and a check on GS settings; Julio Vitor Rufino ([JulioHeroZ](https://github.com/JulioHeroZ)), for
 racing wheel support, RetroAchievements and the renderer choice kept on updates; Luan Antony
 ([luanantony](https://github.com/luanantony)), for the racing wheel integration, DualSense trigger curves and many fixes
-and studies; the launcher's Wheel page is built on their 1.2.5 wheel page. Thank you!
+and studies; the launcher's Wheel page is built on their 1.2.5 wheel page; Pablo Ortiz López
+([Pablo-Ortiz-Lopez](https://github.com/Pablo-Ortiz-Lopez)), for two-player split screen and the 360 camera switch;
+[mrbean56](https://github.com/mrbean56), for the save, control and text fixes of the launcher;
+[Zensura6427](https://github.com/Zensura6427), for the steering response. Thank you!
 
 | Project | Author | What it gives this project |
 |---|---|---|

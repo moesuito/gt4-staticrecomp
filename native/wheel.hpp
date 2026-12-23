@@ -148,7 +148,6 @@ std::string format_source_ref(const SourceRef &ref);
 
 const char *pedal_axis_mode_name(PedalAxisMode mode);
 PedalAxisMode parse_pedal_axis_mode(std::string_view text, const std::string &source_name, std::size_t line_no);
-const char *curve_name(Curve curve);
 
 // Strict parser for wheel.toml (the launcher validates with the same rules before it saves). Keys of the removed pad
 // bridge (pedal_map_mode, effective_degrees, steering deadzone/linearity/sensitivity, centering_spring, curb_rumble) are
@@ -211,7 +210,14 @@ public:
 
   // Every VBlank: reads the devices, chooses the primary wheel, updates the DFP's input (neutral without focus) and starts
   // or stops the forces with the focus.
-  void prepare(bool focused);
+  // TASK-218: `for_menu`: the menu reads the wheel (last_input()) and the game sees it at rest, without forces.
+  void prepare(bool focused, bool for_menu = false);
+  // After prepare(): DFP button bits kept from the game for this VBlank.
+  void hide_buttons(std::uint16_t buttons);
+  // What the wheel said at the last prepare(), before anything was hidden; neutral without focus.
+  const gt4::usb::DfpInput &last_input() const { return last_input_; }
+  double force_strength() const { return config_.ffb.strength; }
+  void set_force_strength(double strength);
   // Focus loss: neutral input and the forces stopped (once, however often it is called).
   void stop();
   const std::vector<std::uint32_t> &owned_device_ids() const { return owned_device_ids_; }
@@ -244,6 +250,7 @@ private:
 
   WheelConfig config_;
   std::vector<std::uint32_t> owned_device_ids_;
+  gt4::usb::DfpInput last_input_{};
   bool sdl_initialized_ = false;
   bool haptic_initialized_ = false;
   bool haptic_attached_ = false;

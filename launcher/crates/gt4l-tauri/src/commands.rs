@@ -325,31 +325,8 @@ pub fn set_setting_of(id: String, value: Value, shared: &Shared) -> Result<(), S
                 }
             }
         }
-    } else if let Some((trigger, field)) = id.split_once('_').filter(|(name, _)| ["l2", "r2"].contains(name)) {
-        let current = state.controls.trigger_tuning(trigger);
-        let (deadzone, curve) = match field {
-            "deadzone" => (
-                value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))? as f32,
-                current.curve.as_str().to_string(),
-            ),
-            "curve" => (
-                current.deadzone * 100.0,
-                value.as_str().ok_or_else(|| format!("'{id}' needs a curve name"))?.to_string(),
-            ),
-            _ => return Err(format!("unknown setting '{id}'")),
-        };
-        let tuning = model::trigger_tuning(deadzone, &curve)?;
-        return change_controls(&mut state, |controls| {
-            controls.set_trigger_tuning(trigger, tuning).map_err(|error| error.to_string())
-        });
-    } else if let Some(stick) = model::stick_setting(&id) {
-        let percent = value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))?;
-        if !(0.0..=100.0).contains(&percent) {
-            return Err("the deadzone must be between 0 and 100 percent".into());
-        }
-        return change_controls(&mut state, |controls| {
-            controls.set_stick_deadzone(stick, percent as f32 / 100.0).map_err(|error| error.to_string())
-        });
+    } else if model::is_analog(&id) {
+        return change_controls(&mut state, |controls| model::set_analog(controls, &id, &value));
     } else if let Some(row) = model::pcsx2_table_rows().into_iter().find(|row| row.id == id) {
         let text = model::gs_value_text(row, &value).ok_or_else(|| format!("'{id}' needs a plain value"))?;
         state.config.settings.set_gs(&id, &text).map_err(|error| error.to_string())?;
@@ -433,6 +410,12 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path, wheel: &Value) -> Resul
         return Err(messages::render("game.program_missing", language, &[("game", game.display_name)]));
     }
     let mut extra: Vec<(String, String)> = Vec::new();
+    // TASK-218: the game's own menu: its language, and the file where it leaves what the player changed there.
+    extra.push(("GT4_MENU_LANGUAGE".into(), language.tag().into()));
+    extra.push((
+        gt4l_core::game_changes::VARIABLE.into(),
+        gt4l_core::game_changes::path(state.user_dirs.config_dir()).display().to_string(),
+    ));
     let controls_path = state.user_dirs.controls_file();
     if controls_path.exists() {
         extra.push(("GT4_CONTROLS_FILE".into(), controls_path.display().to_string()));
@@ -448,6 +431,9 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path, wheel: &Value) -> Resul
     // TASK-148: the controller chosen on the Controls page, and the player's SDL gamepad mappings when there are any.
     if let Some(choice) = launch::controller_environment(&state.config.settings) {
         extra.push(("GT4_PAD".into(), choice));
+    }
+    if let Some(choice) = launch::second_controller_environment(&state.config.settings) {
+        extra.push(("GT4_PAD2".into(), choice));
     }
     let mappings = state.user_dirs.config_dir().join(launch::GAMEPAD_MAPPINGS_FILE);
     if mappings.exists() {
@@ -652,6 +638,8 @@ pub fn start_play(app: &AppHandle, shared: &Shared, program_dir: &Path, mode: Pl
             Ok(report) => state::log(&dirs, &format!("card harvested: {report:?}")),
             Err(error) => state::log_error(&dirs, &format!("card not harvested: {error}")),
         }
+        // TASK-218: what the player changed in the game's own menu.
+        lock(&shared).take_game_changes();
         let log_path = running.log_path.clone();
         drop(running);
         lock(&shared).discord.on_game_end();
@@ -1018,6 +1006,37 @@ pub fn cancel_capture(shared: State<'_, Shared>, pads: State<'_, pad_service::Ha
 #[tauri::command]
 pub fn pad_status(pads: State<'_, pad_service::Handle>) -> Result<Value, String> {
     Ok(pads.inner().status())
+}
+
+/// Fork (split screen): `pad_view({id})`: the Controls page shows the pad with this SDL id (`null`: player 1's). The live
+/// view, navigation and rebinding follow it; who plays with which pad does not change.
+#[tauri::command]
+pub fn pad_view(id: Option<u32>, pads: State<'_, pad_service::Handle>) -> Result<(), String> {
+    pads.inner().set_view(id);
+    Ok(())
+}
+
+/// Fork (split screen): `pad_assign({id, player})`: makes the connected pad `id` player `player` (1 or 2), moving the
+/// other player's pad as `gt4l_core::controller::assign` says, and stores both `controller` settings.
+#[tauri::command]
+pub fn pad_assign(id: u32, player: u8, shared: State<'_, Shared>, pads: State<'_, pad_service::Handle>) -> Result<(), String> {
+    let status = pads.inner().status();
+    let list = status["pads"].as_array().cloned().unwrap_or_default();
+    let seats: Vec<gt4l_core::controller::Seat> = list
+        .iter()
+        .map(|pad| gt4l_core::controller::Seat {
+            key: pad["key"].as_str().unwrap_or_default().to_string(),
+            player: pad["player"].as_u64().and_then(|n| u8::try_from(n).ok()),
+        })
+        .collect();
+    let target = list.iter().position(|pad| pad["id"].as_u64() == Some(u64::from(id))).ok_or("that controller is not connected")?;
+    let (first, second) = gt4l_core::controller::assign(&seats, target, player)?;
+    let mut state = lock(shared.inner());
+    state.config.settings.set_by_user("controller", &first).map_err(|error| error.to_string())?;
+    state.config.settings.set_by_user("controller_2", &second).map_err(|error| error.to_string())?;
+    state.save_config();
+    state::log(&state.dirs, &format!("controller input: player 1 {first}, player 2 {second}"));
+    Ok(())
 }
 
 /// `assign_binding({control, source, swap})`: binds `source` (`xinput:RB`, `key:Q`) to the button `control`, in place
@@ -1910,6 +1929,48 @@ mod settings_table_probe_tests {
         let state = AppState::load_with(dirs, Pins::embedded().expect("embedded pins"), user, None, root.to_path_buf())
             .expect("state loads");
         Arc::new(Mutex::new(state))
+    }
+
+    /// TASK-220: the steering response goes to controls.toml, from the page and from the game's own menu; a wrong name
+    /// changes nothing. TASK-221: the zoom of the game's menu goes to settings.toml.
+    #[test]
+    fn the_steering_response_and_the_zoom_are_stored() {
+        use controls_file::{Curve, Stick};
+        let root = std::env::temp_dir().join(format!("gt4l-steering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let shared = shared_in(&root);
+        let on_disk = |shared: &Shared| {
+            let path = lock(shared).controls_path();
+            controls_file::load(&path).unwrap().unwrap().stick_curve(Stick::Left)
+        };
+        set_setting_of("lstick_curve".into(), json!("quadratic"), &shared).unwrap();
+        assert_eq!(on_disk(&shared), Curve::Quadratic);
+        assert!(set_setting_of("lstick_curve".into(), json!("steep"), &shared).is_err());
+        assert_eq!(on_disk(&shared), Curve::Quadratic);
+
+        let changes = |text: &str| {
+            let mut state = lock(&shared);
+            let path = gt4l_core::game_changes::path(state.user_dirs.config_dir());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("version = 1\n\n[changes]\n{text}")).unwrap();
+            state.take_game_changes();
+            assert!(!path.exists());
+        };
+        changes("camera_zoom = \"125\"\nlstick_curve = \"cubic\"\nr2_deadzone = \"7\"\n");
+        assert!((lock(&shared).controls.trigger_tuning("r2").deadzone - 0.07).abs() < 1e-4);
+        assert_eq!(on_disk(&shared), Curve::Cubic);
+        assert_eq!(lock(&shared).controls.stick_curve(Stick::Left), Curve::Cubic);
+        assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
+        changes("camera_zoom = \"500\"\nlstick_curve = \"steep\"\nr2_deadzone = \"wide\"\n");
+        assert!((lock(&shared).controls.trigger_tuning("r2").deadzone - 0.07).abs() < 1e-4);
+        assert_eq!(on_disk(&shared), Curve::Cubic);
+        assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
+        lock(&shared).controls_locked = true;
+        changes("lstick_curve = \"linear\"\n");
+        assert_eq!(on_disk(&shared), Curve::Cubic, "a file this launcher cannot write stays as it is");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// TASK-114 rc5: with the cards cached, opening the Settings table probes nothing (the old path probed twice).

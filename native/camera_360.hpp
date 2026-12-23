@@ -105,6 +105,8 @@ Addresses active_addresses();
 // with status 1. Called at start (headless and windowed, launcher and direct starts); the hooks read the result.
 void configure_from_environment();
 bool enabled();
+// TASK-218: the menu's switch, between two guest frames. False when this game has no camera hook (then it stays off).
+bool set_enabled(bool on);
 
 // The guest yaw argument after the offset: guest_add(yaw, offset) when the stick is off rest, else yaw unchanged.
 // `guest_add` is the guest FPU add (ps2::fp::add in the hook), so the sum is the one the guest's own add.s would give.

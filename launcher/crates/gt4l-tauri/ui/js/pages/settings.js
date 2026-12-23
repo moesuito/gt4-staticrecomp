@@ -609,6 +609,11 @@
       current: row.current,
       disabled: !!row.disabled,
       onChange: function (value) {
+        if (row.onChange) {
+          // A row drawn for another page (the Controls page's controller picker) that does not write a setting.
+          row.onChange(value);
+          return;
+        }
         if (row.id === "renderer" && value === "pcsx2") {
           chooseGsdx(ctx);
           return;
@@ -1055,6 +1060,7 @@
   GT4.tabPages.general = function (content, host) {
     return settingsTab(content, host, {
       title: GT4.t("settings.general_title"),
+      note: GT4.t("settings.note_general"),
       // TASK-118 (owner, 2026-10-26): the launcher GPU acceleration sits at the very bottom, under Version.
       filter: function (row) {
         return row.group === "general" && row.id !== "launcher_gpu";
@@ -1284,7 +1290,8 @@
       // everyone with a merged or open pull request on GitHub, by GitHub name. Add a key to both locales for a new one.
       var contributorLines = [h("p", { text: GT4.t("about.contributors") })];
       ["about.contributor_kaezzey", "about.contributor_gustavocanepa", "about.contributor_julioheroz",
-        "about.contributor_luanantony"].forEach(function (key) {
+        "about.contributor_luanantony", "about.contributor_pabloortiz", "about.contributor_mrbean56",
+        "about.contributor_zensura6427"].forEach(function (key) {
         contributorLines.push(h("p", { class: "note", text: GT4.t(key) }));
       });
       content.appendChild(h("div", { class: "about-notice about-credits" }, contributorLines));
