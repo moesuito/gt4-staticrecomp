@@ -46,6 +46,6 @@ wait
 for side in off on; do echo "$side: $(tail -1 "$(folder $side)/exit.txt")"; done
 wrong=0
 python "$(cygpath -w "$here/course_identity.py")" "$(cygpath -w "$(folder off)")" "$(cygpath -w "$(folder on)")" || wrong=1
-grep -h "^\[course\]" "$(folder on)/log.txt" | tail -24
+grep -h "^\[course\]" "$(folder on)/log.txt" | tail -40
 [ $wrong = 0 ] && echo "COURSE-IDENTITY-OK $scene ${scale}x" || echo "COURSE-IDENTITY-WRONG $scene ${scale}x"
 exit $wrong

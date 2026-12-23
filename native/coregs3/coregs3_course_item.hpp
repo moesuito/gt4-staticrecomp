@@ -33,7 +33,7 @@ inline constexpr std::size_t kMaxCourseRecordBytes = sizeof(CourseRecord) + kMax
 // Why an item keeps the microcode. `none` is the graphics card.
 enum class CourseRefusal : std::uint8_t {
   none = 0,
-  other_program,  // a dispatching stub whose ITOP is not the track's; not a track item
+  other_program,  // an item of the switch that is off
   not_ready,      // the renderer does not take course items (yet)
   tag,            // not the PACKED STQ, RGBAQ, XYZF2 Gouraud strip of the track
   strips,         // the strip table does not cover the vertices
@@ -70,8 +70,12 @@ bool run_course_record(const CourseRecord &record, const GpuCourseInput *vertice
 void scan_course_depths(const CourseConstants &constants, const GpuCourseItem &item, const GpuCourseInput *vertices,
                         const CourseWindow &window, CourseDepths &depths);
 
-// GT4_COREGS3_COURSE=1. False, with a line on stderr, when a capture or measurement switch needs the PATH1 packets.
-bool course_requested();
+// GT4_COREGS3_COURSE=1: the track program and the items without a program. GT4_COREGS3_CARS=1: every other item, which are the
+// cars, their environment map, the sky and what stands on the track with a light of its own. Each can be measured alone. False,
+// with a line on stderr, when a capture or measurement switch needs the PATH1 packets.
+bool track_requested();
+bool cars_requested();
+bool course_requested();  // either
 // Set by the renderer once it can draw course items, cleared when it can no longer.
 void set_course_consumer(bool ready) noexcept;
 bool course_consumer() noexcept;
@@ -79,6 +83,7 @@ bool course_consumer() noexcept;
 // Counts of the VU1 worker, read after it stopped.
 struct CourseWorkerCounters {
   std::array<std::uint64_t, kCourseRefusalCount> items{}, vertices{};  // [none] = drawn by the graphics card
+  std::array<std::uint64_t, kCourseRefusalCount> car_items{}, car_vertices{};  // of the items of GT4_COREGS3_CARS
   std::uint64_t draws_nothing = 0, state_packets = 0;
   std::uint64_t verified = 0, verify_differences = 0, poisoned_lanes = 0;
 };

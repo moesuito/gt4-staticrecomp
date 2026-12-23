@@ -14,6 +14,7 @@
 #include "perf_clock.hpp"
 #include "perf_probe.hpp"
 #include "coregs3/coregs3_course_item.hpp"
+#include "coregs3/coregs3_vu1_census.hpp"
 #include "coregs3/coregs3_gsstream.hpp"
 #include "coregs3/coregs3_routing.hpp"
 #include "coregs3/coregs3_tap.hpp"
@@ -945,6 +946,7 @@ void vblank_sync() {
   gt4::flare_limits::at_guest_vblank(ps2::g_ram, 32u << 20);
   // TASK-160: the field of view zoom follows the pad buttons the game keeps (native/fov_adjust.hpp; GT4_FOV_ADJUST).
   gt4::fov_adjust::at_guest_vblank(ps2::g_ram, 32u << 20);
+  if (gt4::coregs3::course::census_requested()) gt4::coregs3::course::census_vblank();
   Runtime &r = rt();
   if (!r.started) return;
   // TASK-084 step 3: in pcsx2 mode the VSYNC is a journal entry after the frame's VU1 output, so the EE does not
@@ -1059,6 +1061,7 @@ void report(std::FILE *output) {
   std::fprintf(output, "[mtvu] path1_signal %llu\n", static_cast<unsigned long long>(r.path1_signals.load()));
   gt4::coregs3::routing::print_report(output);
   gt4::coregs3::course::print_course_worker_report(output);
+  gt4::coregs3::course::print_census(output);
   if (r.path1_dropped_qwc.load() != 0) std::fprintf(output, "[mtvu] path1_dropped_qwc %llu\n", static_cast<unsigned long long>(r.path1_dropped_qwc.load()));
   for (const auto &[reason, count] : r.syncs)
     std::fprintf(output, "[mtvu] sync %s %llu\n", reason.c_str(), static_cast<unsigned long long>(count));

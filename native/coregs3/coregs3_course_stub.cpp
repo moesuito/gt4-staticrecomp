@@ -10,13 +10,19 @@
 //   * qword 0x366 of the clip loops: the address of the output packet in lane x (one-sided loops), and in lane y the clipper's
 //     count, which every item starts at zero;
 //   * TPC, though only a VIF MSCNT reads it and GT4 sends none (docs/MTVU-PLAN.md section 2).
+// An item of another program (GT4_COREGS3_CARS=1) runs that program as microcode, the lighting included; the graphics card then takes
+// the place of the output loop alone, with the same rules.
 // Nothing else a course loop writes is read by a program that starts after it: scripts/coregs3_bench/vu1_liveness.py on the
 // microcode, and runs with garbage in everything else (GT4_COREGS3_COURSE_POISON=1).
 #include "coregs3_course_item.hpp"
+#include "coregs3_vu1_census.hpp"
+#include "coregs3_vu1_lighting.hpp"
 #include "mtvu_runtime.hpp"
 #include "vu_recomp_contract.hpp"
 
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -112,10 +118,24 @@ void report_difference(std::uint32_t entry, const char *what, std::uint32_t at, 
     std::fprintf(stderr, "[course] verify: entry 0x%04X %s %u: %08X, the microcode has %08X\n", entry, what, at, native, microcode);
 }
 
+// Whether a program starts one of the six output loops.
+bool is_output_loop(std::uint32_t pc) { return pc == 0x1EC8u || pc == 0x2058u || pc == 0x2070u || pc == 0x2300u || pc == 0x27A8u || pc == 0x2AD8u; }
+
+// Runs the programs queued by a jump until none is left or, with `stop_at_loop`, an output loop is next, which stays queued.
+void run_chain(bool stop_at_loop) {
+  while (ps2::vu::g_chained >= 0) {
+    const std::uint32_t pc = static_cast<std::uint32_t>(ps2::vu::g_chained);
+    if (stop_at_loop && is_output_loop(pc)) return;
+    ps2::vu::g_chained = -1;
+    ps2::vu::run_entry(1, pc);
+  }
+}
+
 // Runs the microcode on a copy of the state the item started from and compares everything it leaves and emits. `r` and
 // `memory` hold the native result on entry and on return; with `poison`, whatever the microcode changed and the native path does
 // not reproduce is then filled with garbage, so that a later program that reads it shows.
-void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &before, const CourseItemRead &item, const CourseStub &stub,
+// `original` is null when the item starts at the output loop `entry`.
+void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &before, const CourseItemRead &item, bool kicks_state,
             Vu0Regs &r, std::uint8_t *memory, bool poison) {
   CourseWorkerCounters &counters = course_worker_counters();
   ++counters.verified;
@@ -130,12 +150,9 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
   RunContext context{gt4::vugen::kInterpreterInstructionBudget, 0};
   const std::int64_t chained = ps2::vu::g_chained;
   ps2::vu::g_chained = -1;
-  if (original(r, memory, context) == RunStatus::BudgetExhausted) ps2::vu::g_chained = context.resume_pc;
-  while (ps2::vu::g_chained >= 0) {
-    const std::uint32_t pc = static_cast<std::uint32_t>(ps2::vu::g_chained);
-    ps2::vu::g_chained = -1;
-    ps2::vu::run_entry(1, pc);
-  }
+  if (original == nullptr) ps2::vu::g_chained = entry;
+  else if (original(r, memory, context) == RunStatus::BudgetExhausted) ps2::vu::g_chained = context.resume_pc;
+  run_chain(false);
   ps2::vu::g_chained = chained;
   gt4::mtvu::set_path1_capture(nullptr);
 
@@ -160,7 +177,7 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
   std::size_t polygons = 0;
   std::string error;
   std::vector<Qword> expected = packet_of(item, polygons, error);
-  const std::size_t lead = stub.kicks_state ? 1u : 0u;
+  const std::size_t lead = kicks_state ? 1u : 0u;
   if (kicks.size() != lead + 1 || polygons != 0 || expected.size() * 16 != kicks.back().size()) {
     report_difference(entry, "packets", 0, static_cast<std::uint32_t>(lead + 1), static_cast<std::uint32_t>(kicks.size()));
   } else {
@@ -213,40 +230,152 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
     }
 }
 
-RunStatus run_stub(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, std::uint8_t *memory, RunContext &context) {
+// ---- GT4_VU1_CENSUS (coregs3_vu1_census.hpp) --------------------------------------------------------------------------
+
+// Every lane of `count` qwords equal: the channel was not uploaded again since it was remembered.
+bool unchanged(const std::uint8_t *memory, const std::vector<std::uint8_t> &old, std::uint32_t at, std::uint32_t count) {
+  for (std::uint32_t v = 0; v < count; ++v) {
+    const std::size_t place = ((at + v) & (kVu1Qwords - 1)) * 16u;
+    if (std::memcmp(memory + place, old.data() + place, 8) != 0) return false;  // lanes x and y; w may hold the strip table
+  }
+  return true;
+}
+
+// Runs the item as the runtime would, one program of its chain at a time, with the time of each half.
+RunStatus run_for_census(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, std::uint8_t *memory, RunContext &context) {
+  static std::array<std::vector<std::uint8_t>, 2> left;  // VU1 memory after the last item of each half of the double buffer
+  static std::array<std::uint32_t, 2> left_top{~0u, ~0u};
+  static std::array<bool, 2> lit_colours{}, lit_uv{};  // the channel was last written by a lighting routine
+  CourseStub stub;
+  if (!decode_course_stub(entry, stub) || ps2::vu::g_chained >= 0) return original(r, memory, context);
+  const std::uint32_t top = ps2::vu::top();
+  const std::size_t half = top == left_top[0] || left_top[0] == ~0u ? 0u : 1u;
+  std::uint32_t tag[2];
+  std::memcpy(tag, memory + ((top + 0xC0u) & (kVu1Qwords - 1)) * 16u, 8);
+  CensusItem item;
+  item.program = stub.dispatches_itop ? (ps2::vu::itop() * 8u) & 0x3FFFu : 0u;
+  item.output = stub.output;
+  item.vertices = tag[0] & 0x7FFFu;
+  item.prim = (tag[1] >> 15) & 0x7FFu;
+  const std::uint32_t looked_at = item.vertices < kMaxItemVertices ? item.vertices : kMaxItemVertices;
+  if (left_top[half] == top) {
+    item.old_positions = unchanged(memory, left[half], top, looked_at);
+    item.old_uv = unchanged(memory, left[half], top + 0x40u, looked_at);
+    item.old_colours = unchanged(memory, left[half], top + 0x80u, looked_at);
+  }
+  ItemProgram program;
+  const bool known = stub.dispatches_itop && decode_item_program(item.program, program);
+  const bool textured = (item.prim & 0x10u) != 0, reads_uv = textured || (known && normals_over_uv(program.lighting));
+  lit_colours[half] = lit_colours[half] && item.old_colours;
+  lit_uv[half] = lit_uv[half] && item.old_uv;
+  item.reads_lit = lit_colours[half] || (lit_uv[half] && reads_uv);
+  if (known && reads_normals(program.lighting)) {
+    lit_colours[half] = true;
+    if (normals_over_uv(program.lighting)) lit_uv[half] = true;
+  }
+
+  using Clock = std::chrono::steady_clock;
+  const auto since = [](Clock::time_point start) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+  };
+  Clock::time_point start = Clock::now();
+  RunStatus status = original(r, memory, context);
+  if (status != RunStatus::Completed) return status;
+  bool in_loop = false;
+  while (ps2::vu::g_chained >= 0) {
+    const std::uint32_t pc = static_cast<std::uint32_t>(ps2::vu::g_chained);
+    ps2::vu::g_chained = -1;
+    if (is_output_loop(pc) && !in_loop) {
+      item.program_ns = since(start);
+      in_loop = true;
+      CourseStub converted = stub;
+      converted.dispatches_itop = false;  // the program has left float input
+      CourseItemRead read;
+      item.refusal = read_course_item(memory, top, converted, held_constants(r), read);
+      start = Clock::now();
+    }
+    ps2::vu::run_entry(1, pc);
+  }
+  item.loop_ns = since(start);
+  if (census_counting()) census_note(item);
+  left_top[half] = top;
+  left[half].assign(memory, memory + kVu1Qwords * 16u);
+  return RunStatus::Completed;
+}
+
+// Takes one item to the graphics card, or says why not. `entry` and `original` are what the microcode would run.
+CourseRefusal take_item(std::uint32_t entry, ProgramFunction original, const CourseStub &stub, bool kicks_state, Vu0Regs &r, std::uint8_t *memory) {
   static const std::uint64_t verify_every = switch_number("GT4_COREGS3_COURSE_VERIFY");
   static const bool poison = switch_number("GT4_COREGS3_COURSE_POISON") != 0;
-  if (!gt4::mtvu::course_intake()) return original(r, memory, context);  // off, or off the VU1 worker
-  CourseStub stub;
-  if (!decode_course_stub(entry, stub)) return original(r, memory, context);
-  CourseWorkerCounters &counters = course_worker_counters();
+  static std::uint64_t taken = 0;
+  if (!course_consumer()) return CourseRefusal::not_ready;
   const std::uint32_t top = ps2::vu::top();
   CourseItemRead item;
-  CourseRefusal refusal = CourseRefusal::none;
-  if (stub.dispatches_itop && ((ps2::vu::itop() * 8u) & 0x3FFFu) != kTrackProgram) refusal = CourseRefusal::other_program;
-  else if (!course_consumer()) refusal = CourseRefusal::not_ready;
-  else refusal = read_course_item(memory, top, stub, held_constants(r), item);
-  std::uint16_t tag = 0;
-  std::memcpy(&tag, memory + ((top + 0xC0u) & (kVu1Qwords - 1)) * 16u, 2);
-  counters.items[static_cast<std::size_t>(refusal)] += 1;
-  counters.vertices[static_cast<std::size_t>(refusal)] += tag & 0x7FFFu;
+  const CourseRefusal refusal = read_course_item(memory, top, stub, held_constants(r), item);
   if (refusal == CourseRefusal::fog) note_refused_fog(item.record.constants);
-  if (refusal != CourseRefusal::none) return original(r, memory, context);
+  if (refusal != CourseRefusal::none) return refusal;
 
-  const bool checked = poison || (verify_every != 0 && counters.items[0] % verify_every == 0);
+  const bool checked = poison || (verify_every != 0 && ++taken % verify_every == 0);
   Snapshot before;
   if (checked) {
     before.registers = r;
     before.memory.assign(memory, memory + kVu1Qwords * 16u);
   }
   leave_state(r, memory, top, stub, item);
-  if (checked) verify(entry, original, before, item, stub, r, memory, poison);
-  if (stub.kicks_state) {
+  if (checked) verify(entry, original, before, item, kicks_state, r, memory, poison);
+  CourseWorkerCounters &counters = course_worker_counters();
+  if (kicks_state) {
     ps2::vu::kick(1, top + 0xD9u);
     ++counters.state_packets;
   }
   counters.draws_nothing += item.record.draws_nothing;
   gt4::mtvu::worker_course_item(&item, item.bytes());
+  return CourseRefusal::none;
+}
+
+RunStatus run_stub(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, std::uint8_t *memory, RunContext &context) {
+  static const bool census = census_requested();
+  if (census) return run_for_census(entry, original, r, memory, context);
+  CourseStub stub;
+  if (!gt4::mtvu::course_intake() || !decode_course_stub(entry, stub)) return original(r, memory, context);  // off, or off the VU1 worker
+  CourseWorkerCounters &counters = course_worker_counters();
+  const bool track = !stub.dispatches_itop || ((ps2::vu::itop() * 8u) & 0x3FFFu) == kTrackProgram;
+  std::uint16_t tag = 0;
+  std::memcpy(&tag, memory + ((ps2::vu::top() + 0xC0u) & (kVu1Qwords - 1)) * 16u, 2);
+  const auto count = [&](CourseRefusal refusal) {
+    const std::size_t why = static_cast<std::size_t>(refusal);
+    (track ? counters.items : counters.car_items)[why] += 1;
+    (track ? counters.vertices : counters.car_vertices)[why] += tag & 0x7FFFu;
+  };
+  if (!(track ? track_requested() : cars_requested())) {
+    count(CourseRefusal::other_program);
+    return original(r, memory, context);
+  }
+  if (track) {
+    const CourseRefusal refusal = take_item(entry, original, stub, stub.kicks_state, r, memory);
+    count(refusal);
+    return refusal == CourseRefusal::none ? RunStatus::Completed : original(r, memory, context);
+  }
+
+  // The stub loads the constants, and the program converts and lights the item in place.
+  const RunStatus status = original(r, memory, context);
+  if (status != RunStatus::Completed) {
+    count(CourseRefusal::not_ready);
+    return status;
+  }
+  run_chain(true);
+  if (ps2::vu::g_chained < 0) {  // 0x16F8 ends without an output loop when its light is off
+    count(CourseRefusal::none);
+    return RunStatus::Completed;
+  }
+  const std::uint32_t loop = static_cast<std::uint32_t>(ps2::vu::g_chained);
+  CourseStub converted = stub;
+  converted.dispatches_itop = false;
+  converted.loads_constants = false;
+  ps2::vu::g_chained = -1;
+  const CourseRefusal refusal = take_item(loop, nullptr, converted, stub.kicks_state, r, memory);
+  count(refusal);
+  if (refusal != CourseRefusal::none) ps2::vu::g_chained = loop;  // the runtime goes on with the microcode
   return RunStatus::Completed;
 }
 

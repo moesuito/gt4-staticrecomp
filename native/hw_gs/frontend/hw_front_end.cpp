@@ -1324,7 +1324,6 @@ const char* CourseExpansionName(CourseExpansion why) {
         case CourseExpansion::None: return "graphics card";
         case CourseExpansion::FlatShading: return "flat shading";
         case CourseExpansion::Coordinates: return "UV addressing";
-        case CourseExpansion::Texture: return "direct-colour texture";
         case CourseExpansion::Autoflush: return "autoflush";
         case CourseExpansion::PaletteSegments: return "palette segments";
         case CourseExpansion::ConstantDepth: return "constant depth";
@@ -1333,11 +1332,10 @@ const char* CourseExpansionName(CourseExpansion why) {
 }
 
 // The registers of the batch decide what the CPU must know about its vertices.
-CourseExpansion FrontEnd::CourseExpansionNeeded(uint64_t prim, const ContextRegs& ctx) const {
+CourseExpansion FrontEnd::CourseExpansionNeeded(uint64_t prim) const {
     if (!Bit(prim, primbit::kIip)) return CourseExpansion::FlatShading;
     if (Tme(prim)) {
         if (Fst(prim)) return CourseExpansion::Coordinates;
-        if (!IsIndexedPsm(tex0::Psm(ctx.tex0))) return CourseExpansion::Texture;
         if (options_.autoflush == AutoflushMode::All) return CourseExpansion::Autoflush;
     }
     if (!batch_.paletteSegments.empty()) return CourseExpansion::PaletteSegments;
@@ -1358,7 +1356,7 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
     const uint64_t prim = registers_.EffectivePrim();
     const uint32_t contextIndex = static_cast<uint32_t>((prim >> primbit::kCtxt) & 1u);
     const ContextRegs& ctx = registers_.Context(contextIndex);
-    const CourseExpansion why = CourseExpansionNeeded(prim, ctx);
+    const CourseExpansion why = CourseExpansionNeeded(prim);
     if (why != CourseExpansion::None) {
         ++courseCounters_.expandedItems[static_cast<size_t>(why)];
         courseCounters_.expandedVertices[static_cast<size_t>(why)] += record.vertex_count;
@@ -1512,6 +1510,64 @@ void FrontEnd::SettleCourseDepths(Batch& batch) {
     if (depths.any) ExpandCourseBatch(batch);
 }
 
+// The triangles the graphics card draws for one item of the batch, by the CPU reference and the front end's cull.
+void FrontEnd::AppendCourseTriangles(const Batch& batch, size_t index, std::vector<Vertex>& vertices, std::vector<PrimRecord>* prims,
+                                     PixelRect* drawRect) {
+    namespace course = gt4::coregs3::course;
+    const course::GpuCourseBatch& data = batch.course.data;
+    const course::GpuCourseItem& item = data.items[index];
+    course::CourseRecord record;
+    record.constants = data.constants[item.constants];
+    record.vertex_count = item.vertex_count;
+    record.output = item.program & 7u;
+    record.strip_start = item.strip_start;
+    std::string error;
+    if (!courseReference_.run(record, &data.vertices[item.first_vertex], courseResult_, error)) return;
+    const course::CourseWindow window = WindowOf(item);
+    for (size_t v = 2; v < courseResult_.strip.size(); ++v) {
+        const course::CourseVertex* corner = &courseResult_.strip[v - 2];
+        if (corner[2].adc()) continue;
+        const uint32_t x[3] = {corner[0].x(), corner[1].x(), corner[2].x()};
+        const uint32_t y[3] = {corner[0].y(), corner[1].y(), corner[2].y()};
+        course::CourseRect rect;
+        if (!course::front_end_draws(window, x, y, rect)) continue;
+        if (prims != nullptr) {
+            PrimRecord triangle;
+            triangle.type = static_cast<PrimType>(batch.state.effectivePrim & 7u);
+            triangle.first = static_cast<uint32_t>(vertices.size());
+            triangle.count = 3;
+            triangle.rect = PixelRect{rect.x0, rect.y0, rect.x1, rect.y1};
+            prims->push_back(triangle);
+            *drawRect = UnionRects(*drawRect, triangle.rect);
+        }
+        for (uint32_t k = 0; k < 3; ++k) {
+            Vertex vertex;
+            vertex.x4 = static_cast<int32_t>(x[k]) - window.offset_x;
+            vertex.y4 = static_cast<int32_t>(y[k]) - window.offset_y;
+            vertex.z = corner[k].z();
+            vertex.r = static_cast<uint8_t>(corner[k].rgba[0]);
+            vertex.g = static_cast<uint8_t>(corner[k].rgba[1]);
+            vertex.b = static_cast<uint8_t>(corner[k].rgba[2]);
+            vertex.a = static_cast<uint8_t>(corner[k].rgba[3]);
+            vertex.fog = static_cast<uint8_t>(corner[k].fog());
+            vertex.s = BitsToFloat(corner[k].stq[0]);
+            vertex.t = BitsToFloat(corner[k].stq[1]);
+            vertex.q = BitsToFloat(corner[k].stq[2] == 0u ? 0x00800000u : corner[k].stq[2]);
+            vertex.u = static_cast<uint32_t>(BitRange(uv_, 0, 13));
+            vertex.v = static_cast<uint32_t>(BitRange(uv_, 16, 29));
+            vertices.push_back(vertex);
+        }
+    }
+}
+
+void FrontEnd::FindCourseVertices(Batch& batch) {
+    if (batch.course.verticesKnown) return;
+    ++courseCounters_.textureVertices;
+    batch.course.vertices.clear();
+    for (size_t i = 0; i < batch.course.data.items.size(); ++i) AppendCourseTriangles(batch, i, batch.course.vertices, nullptr, nullptr);
+    batch.course.verticesKnown = true;
+}
+
 // The batch with its course items as ordinary primitives, in their places.
 void FrontEnd::ExpandCourseBatch(Batch& batch) {
     namespace course = gt4::coregs3::course;
@@ -1530,52 +1586,11 @@ void FrontEnd::ExpandCourseBatch(Batch& batch) {
             drawRect = UnionRects(drawRect, record.rect);
         }
     };
-    const PrimType type = static_cast<PrimType>(batch.state.effectivePrim & 7u);
     for (size_t i = 0; i < data.items.size(); ++i) {
         copyPrims(batch.course.primsBefore[i]);
-        const course::GpuCourseItem& item = data.items[i];
-        course::CourseRecord record;
-        record.constants = data.constants[item.constants];
-        record.vertex_count = item.vertex_count;
-        record.output = item.program & 7u;
-        record.strip_start = item.strip_start;
-        std::string error;
-        if (!courseReference_.run(record, &data.vertices[item.first_vertex], courseResult_, error)) continue;
         ++courseCounters_.expandedItems[static_cast<size_t>(CourseExpansion::ConstantDepth)];
-        courseCounters_.expandedVertices[static_cast<size_t>(CourseExpansion::ConstantDepth)] += item.vertex_count;
-        const course::CourseWindow window = WindowOf(item);
-        for (size_t v = 2; v < courseResult_.strip.size(); ++v) {
-            const course::CourseVertex* corner = &courseResult_.strip[v - 2];
-            if (corner[2].adc()) continue;
-            const uint32_t x[3] = {corner[0].x(), corner[1].x(), corner[2].x()};
-            const uint32_t y[3] = {corner[0].y(), corner[1].y(), corner[2].y()};
-            course::CourseRect rect;
-            if (!course::front_end_draws(window, x, y, rect)) continue;
-            PrimRecord triangle;
-            triangle.type = type;
-            triangle.first = static_cast<uint32_t>(vertices.size());
-            triangle.count = 3;
-            triangle.rect = PixelRect{rect.x0, rect.y0, rect.x1, rect.y1};
-            for (uint32_t k = 0; k < 3; ++k) {
-                Vertex vertex;
-                vertex.x4 = static_cast<int32_t>(x[k]) - window.offset_x;
-                vertex.y4 = static_cast<int32_t>(y[k]) - window.offset_y;
-                vertex.z = corner[k].z();
-                vertex.r = static_cast<uint8_t>(corner[k].rgba[0]);
-                vertex.g = static_cast<uint8_t>(corner[k].rgba[1]);
-                vertex.b = static_cast<uint8_t>(corner[k].rgba[2]);
-                vertex.a = static_cast<uint8_t>(corner[k].rgba[3]);
-                vertex.fog = static_cast<uint8_t>(corner[k].fog());
-                vertex.s = BitsToFloat(corner[k].stq[0]);
-                vertex.t = BitsToFloat(corner[k].stq[1]);
-                vertex.q = BitsToFloat(corner[k].stq[2] == 0u ? 0x00800000u : corner[k].stq[2]);
-                vertex.u = static_cast<uint32_t>(BitRange(uv_, 0, 13));
-                vertex.v = static_cast<uint32_t>(BitRange(uv_, 16, 29));
-                vertices.push_back(vertex);
-            }
-            prims.push_back(triangle);
-            drawRect = UnionRects(drawRect, triangle.rect);
-        }
+        courseCounters_.expandedVertices[static_cast<size_t>(CourseExpansion::ConstantDepth)] += data.items[i].vertex_count;
+        AppendCourseTriangles(batch, i, vertices, &prims, &drawRect);
     }
     copyPrims(batch.prims.size());
     batch.vertices.swap(vertices);

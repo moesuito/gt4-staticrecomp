@@ -378,31 +378,44 @@ bool run_course_record(const CourseRecord &record, const GpuCourseInput *vertice
   return run_course_program(record.constants, stub, {input.data(), record.vertex_count}, {strips.data(), strip_count}, result, error);
 }
 
-bool course_requested() {
-  static const bool requested = [] {
-    const char *value = std::getenv("GT4_COREGS3_COURSE");
-    if (value == nullptr || std::strcmp(value, "0") == 0) return false;
-    if (std::strcmp(value, "1") != 0) {
-      std::fprintf(stderr, "[course] GT4_COREGS3_COURSE must be unset, 0 or 1: off\n");
+namespace {
+struct Switches {
+  bool track = false, cars = false;
+};
+const Switches &switches() {
+  static const Switches parsed = [] {
+    const auto on = [](const char *name) {
+      const char *value = std::getenv(name);
+      if (value == nullptr || std::strcmp(value, "0") == 0) return false;
+      if (std::strcmp(value, "1") == 0) return true;
+      std::fprintf(stderr, "[course] %s must be unset, 0 or 1: off\n", name);
       return false;
-    }
+    };
+    const Switches wanted{on("GT4_COREGS3_COURSE"), on("GT4_COREGS3_CARS")};
+    if (!wanted.track && !wanted.cars) return wanted;
     for (const char *name : {"GT4_COREGS3_TAP", "GT4_COREGS3_VRAM", "GT4_COREGS3_GSSTREAM", "GT4_COREGS3_PASS_COST", "GT4_COREGS3_DROP_PASSES",
                              "GT4_CEILING_DROP_PATH1", "GT4_VU1_VERIFY"}) {
       const char *other = std::getenv(name);
       if (other == nullptr || *other == '\0' || std::strcmp(other, "0") == 0) continue;
       std::fprintf(stderr, "[course] off: %s needs every PATH1 packet\n", name);
-      return false;
+      return Switches{};
     }
     const char *mode = std::getenv("GT4_COREGS3");
     if (mode != nullptr && std::strcmp(mode, "present") == 0) {
       std::fprintf(stderr, "[course] off: GT4_COREGS3=present reads the PATH1 packets\n");
-      return false;
+      return Switches{};
     }
-    std::fprintf(stderr, "[course] GT4_COREGS3_COURSE=1: the graphics card runs VU1's track program\n");
-    return true;
+    if (wanted.track) std::fprintf(stderr, "[course] GT4_COREGS3_COURSE=1: the graphics card runs VU1's track program\n");
+    if (wanted.cars) std::fprintf(stderr, "[course] GT4_COREGS3_CARS=1: the graphics card draws the items of VU1's other programs\n");
+    return wanted;
   }();
-  return requested;
+  return parsed;
 }
+}  // namespace
+
+bool track_requested() { return switches().track; }
+bool cars_requested() { return switches().cars; }
+bool course_requested() { return switches().track || switches().cars; }
 
 namespace {
 std::atomic<bool> g_consumer{false};
@@ -426,22 +439,21 @@ void note_refused_fog(const CourseConstants &constants) {
 void print_course_worker_report(std::FILE *out) {
   if (!course_requested()) return;
   const CourseWorkerCounters &c = g_worker_counters;
-  std::uint64_t items = 0, vertices = 0;
-  for (std::size_t i = 0; i < kCourseRefusalCount; ++i) {
-    if (static_cast<CourseRefusal>(i) == CourseRefusal::other_program) continue;
-    items += c.items[i];
-    vertices += c.vertices[i];
-  }
   const auto number = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
-  std::fprintf(out, "[course] track items %llu, vertices %llu; items that draw nothing %llu; state packets %llu\n", number(items), number(vertices),
-               number(c.draws_nothing), number(c.state_packets));
-  for (std::size_t i = 0; i < kCourseRefusalCount; ++i) {
-    if (c.items[i] == 0) continue;
-    const bool track = static_cast<CourseRefusal>(i) != CourseRefusal::other_program;
-    std::fprintf(out, "[course] %-22s items %llu (%.2f%%) vertices %llu (%.2f%%)\n", course_refusal_name(static_cast<CourseRefusal>(i)), number(c.items[i]),
-                 track && items != 0 ? 100.0 * static_cast<double>(c.items[i]) / static_cast<double>(items) : 0.0, number(c.vertices[i]),
-                 track && vertices != 0 ? 100.0 * static_cast<double>(c.vertices[i]) / static_cast<double>(vertices) : 0.0);
-  }
+  const auto group = [&](const char *name, const auto &items_by, const auto &vertices_by) {
+    std::uint64_t items = 0, vertices = 0;
+    for (std::size_t i = 0; i < kCourseRefusalCount; ++i) items += items_by[i], vertices += vertices_by[i];
+    std::fprintf(out, "[course] %s items %llu, vertices %llu\n", name, number(items), number(vertices));
+    const auto share = [](std::uint64_t part, std::uint64_t whole) { return 100.0 * static_cast<double>(part) / static_cast<double>(whole); };
+    for (std::size_t i = 0; i < kCourseRefusalCount; ++i) {
+      if (items_by[i] == 0) continue;
+      std::fprintf(out, "[course] %-5s %-22s items %llu (%.2f%%) vertices %llu (%.2f%%)\n", name, course_refusal_name(static_cast<CourseRefusal>(i)),
+                   number(items_by[i]), share(items_by[i], items), number(vertices_by[i]), vertices != 0 ? share(vertices_by[i], vertices) : 0.0);
+    }
+  };
+  group("track", c.items, c.vertices);
+  group("car", c.car_items, c.car_vertices);
+  std::fprintf(out, "[course] items that draw nothing %llu; state packets %llu\n", number(c.draws_nothing), number(c.state_packets));
   if (c.verified != 0)
     std::fprintf(out, "[course] verified %llu items against the microcode: %llu differ; register lanes filled with garbage %llu\n", number(c.verified),
                  number(c.verify_differences), number(c.poisoned_lanes));

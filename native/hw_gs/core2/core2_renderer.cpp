@@ -4305,7 +4305,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     static void ReadExtentOf(const Batch &batch, std::uint64_t tex0, bool fst, std::uint32_t &width, std::uint32_t &height) {
         double maxU = 0.0, maxV = 0.0;
         const double sizeU = static_cast<double>(1u << tex0::Tw(tex0)), sizeV = static_cast<double>(1u << tex0::Th(tex0));
-        for (const Vertex &v : batch.vertices) {
+        for (std::size_t i = 0; i < batch.vertices.size() + batch.course.vertices.size(); ++i) {
+            const Vertex &v = i < batch.vertices.size() ? batch.vertices[i] : batch.course.vertices[i - batch.vertices.size()];
             if (fst) {
                 maxU = std::max(maxU, v.u / 16.0);
                 maxV = std::max(maxV, v.v / 16.0);
@@ -4716,6 +4717,28 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         ProcessBatch(batch, toneHook);
     }
 
+    // TASK-090: a batch with course items has no vertices for the CPU to look at, and what it samples of its texture is taken to be
+    // all of it. That is as good as the exact part unless a drawn target covers the texture only partly (then the part decides
+    // between the target and memory), the batch draws into its own texture (then the part is copied first), or a texture pack looks
+    // a clamped texture up by the part that is read. Those batches get their vertices from the CPU reference.
+    void SettleCourseTexture(Batch &batch) {
+        if (batch.course.Empty() || !((batch.state.effectivePrim >> primbit::kTme) & 1u)) return;
+        const std::uint64_t tex0 = batch.state.ctx.tex0, clamp = batch.state.ctx.clamp;
+        const bool clamped = clampreg::Wms(clamp) == 1u && clampreg::Wmt(clamp) == 1u;
+        if (clamped && replacementLoader_ != nullptr) return frontEnd_.FindCourseVertices(batch);
+        const auto psm = memory::decodePsm(tex0::Psm(tex0));
+        if (!psm || ClassOf(*psm) == FormatClass::None) return;
+        const BufferView view{tex0::Tbp0(tex0), tex0::Tbw(tex0), *psm};
+        const PixelRect whole{0, 0, (1 << tex0::Tw(tex0)) - 1, (1 << tex0::Th(tex0)) - 1};
+        const Target *target = TextureTarget(view, whole);
+        if (target == nullptr) return;
+        const PixelRect known = Union(target->valid, target->drawn);
+        const bool covered = !target->dirty.empty() || (known.x0 <= 0 && known.y0 <= 0 && known.x1 >= whole.x1 && known.y1 >= whole.y1);
+        const std::uint32_t page = memory::kBlocksPerPage;
+        const bool own = view.basePointer == frame::Fbp(batch.state.ctx.frame) * page || view.basePointer == zbuf::Zbp(batch.state.ctx.zbuf) * page;
+        if (!covered || own || clampreg::Wms(clamp) >= 2u || clampreg::Wmt(clamp) >= 2u) frontEnd_.FindCourseVertices(batch);
+    }
+
     // One batch to the GPU. toneHook false: ToneHook was already decided for it (RoutePaletteSegments).
     void ProcessBatch(Batch &&batch, bool toneHook) { ProcessBatch(batch, toneHook); }
     void ProcessBatch(Batch &batch, bool toneHook) {
@@ -4741,6 +4764,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         textureHit_ = kNoImage;
         textureTarget_ = -1;
         pendingStore_ = false;
+        SettleCourseTexture(batch);
         const writeback::TextureFromTargetHook fromTarget = [this](const BufferView &view, std::uint32_t,
                                                                    std::uint32_t, const PixelRect &footprint) {
             Target *target = TextureTarget(view, footprint);
@@ -6439,6 +6463,7 @@ void PrintCourseStats(const CourseFrontEndCounters &c, const Core2GpuStats &g) {
         std::fprintf(stderr, "[course] expanded on the CPU, %s: items %llu vertices %llu\n",
                      CourseExpansionName(static_cast<CourseExpansion>(why)), n(c.expandedItems[why]), n(c.expandedVertices[why]));
     }
+    std::fprintf(stderr, "[course] batches whose sampled part of the texture was found on the CPU %llu\n", n(c.textureVertices));
     std::fprintf(stderr, "[course] graphics card: items %llu in %llu draws, dispatches %llu, dispatch time %.3f ms in all\n", n(g.courseItems),
                  n(g.courseDraws), n(g.courseDispatches), static_cast<double>(g.courseNs) / 1.0e6);
 }

@@ -509,7 +509,7 @@ target_compile_options(mtvu_journal_fixture PRIVATE /W4)
 # TASK-090 course cutover: VU1's track program on the CPU, the shader's buffers and the item reader. A library of its own,
 # because the VU1 worker, the CORE2 renderer and the CoreGS 3.0 tools all use it. Pure C++.
 add_library(gt4_coregs3_course_core STATIC coregs3/coregs3_course_program.cpp coregs3/coregs3_course_batch.cpp
-    coregs3/coregs3_course_item.cpp)
+    coregs3/coregs3_course_item.cpp coregs3/coregs3_vu1_census.cpp coregs3/coregs3_vu1_lighting.cpp)
 target_include_directories(gt4_coregs3_course_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
 target_compile_options(gt4_coregs3_course_core PRIVATE /W4)
 add_library(gt4_mtvu_runtime STATIC mtvu_runtime.cpp coregs3/coregs3_tap.cpp coregs3/coregs3_gsstream.cpp

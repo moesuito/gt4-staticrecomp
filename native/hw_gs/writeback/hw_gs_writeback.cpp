@@ -236,11 +236,13 @@ using Translation = BatchTranslation;
 // texture (GT4's full-screen passes sample a 640 x 448 frame through a 1024 x 512 texture).
 PixelRect TextureFootprint(const Batch& batch, const TextureUnit& t, uint32_t width, uint32_t height) {
     const PixelRect whole{0, 0, static_cast<int32_t>(width) - 1, static_cast<int32_t>(height) - 1};
-    if (batch.vertices.empty()) return whole;
+    if (batch.vertices.empty() && batch.course.vertices.empty()) return whole;
+    if (!batch.course.Empty() && !batch.course.verticesKnown) return whole;  // TASK-090: nothing depends on the part
     double uMin = 0, uMax = 0, vMin = 0, vMax = 0;
     bool first = true;
     bool positiveQ = false, negativeQ = false;
-    for (const Vertex& vertex : batch.vertices) {
+    for (size_t i = 0; i < batch.vertices.size() + batch.course.vertices.size(); ++i) {
+        const Vertex& vertex = i < batch.vertices.size() ? batch.vertices[i] : batch.course.vertices[i - batch.vertices.size()];
         double u = 0, v = 0;
         if (t.fst) {
             u = vertex.u / 16.0;

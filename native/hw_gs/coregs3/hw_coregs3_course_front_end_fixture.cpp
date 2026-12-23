@@ -225,7 +225,7 @@ int main() {
     TestStreams("at scale", false, 0x14, 0, true);
     TestStreams("1x", true, 0x14, 0, true);
     TestStreams("batches of one depth", false, 0x13, 40, true);
-    TestStreams("direct-colour texture", false, 0x00, 0, false);
+    TestStreams("direct-colour texture", false, 0x00, 0, true);
     std::printf(g_failures == 0 ? "hw_coregs3_course_front_end: all checks passed\n" : "hw_coregs3_course_front_end: %d failures\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -73,7 +73,6 @@ enum class CourseExpansion : uint8_t {
     None,           // drawn by the graphics card
     FlatShading,    // PRMODE took the Gouraud bit away
     Coordinates,    // PRMODE asks for UV addressing
-    Texture,        // a direct-colour texture may be a drawn target, whose sampled part the CPU must know
     Autoflush,      // GT4_HW_AUTOFLUSH=all compares every triangle with the texture
     PaletteSegments,// the pending batch has several palettes
     ConstantDepth,  // every drawn Z of the batch is equal, so S, T and Q are rounded (chapter 02.4)
@@ -94,6 +93,7 @@ struct CourseFrontEndCounters {
     uint64_t items = 0, vertices = 0;            // received
     uint64_t offScreen = 0;                      // of those, items that cannot touch the scissor
     std::array<uint64_t, static_cast<size_t>(CourseExpansion::Count)> expandedItems{}, expandedVertices{};
+    uint64_t textureVertices = 0;                // batches whose sampled part of a texture had to be found on the CPU
     uint64_t batches = 0, mixedBatches = 0;      // emitted batches with course items, and those with ordinary primitives too
     uint64_t latchesRebuilt = 0;                 // a later packet read a register or the vertex queue a course item left
 };
@@ -148,6 +148,8 @@ public:
     void SetCourseReference(const CourseReference& reference) { courseReference_ = reference; }
     bool CourseItem(const gt4::coregs3::course::CourseRecord& record, const gt4::coregs3::course::GpuCourseInput* vertices);
     const CourseFrontEndCounters& CourseCounters() const { return courseCounters_; }
+    // Fills batch.course.vertices from the CPU reference: what the batch samples of its texture depends on them.
+    void FindCourseVertices(Batch& batch);
 
     // Feeds whole qwords to a GIF path (1..3).
     void GifTransfer(uint32_t path, const Qword* qwords, size_t count);
@@ -212,12 +214,14 @@ private:
         bool valid = false;
     };
 
-    CourseExpansion CourseExpansionNeeded(uint64_t prim, const ContextRegs& ctx) const;
+    CourseExpansion CourseExpansionNeeded(uint64_t prim) const;
     bool ExpandCourseRecord(const gt4::coregs3::course::CourseRecord& record,
                             const gt4::coregs3::course::GpuCourseInput* vertices);
     void RebuildCourseLatch();
     void SettleCourseDepths(Batch& batch);
     void ExpandCourseBatch(Batch& batch);
+    void AppendCourseTriangles(const Batch& batch, size_t item, std::vector<Vertex>& vertices, std::vector<PrimRecord>* prims,
+                               PixelRect* drawRect);
 
     void TakeSnapshot(uint32_t contextIndex);
     Vertex MakeVertex(const GifKick& kick, const ContextRegs& ctx) const;

@@ -131,6 +131,10 @@ struct CourseItems {
     PixelRect rect;
     gt4::coregs3::course::CourseDepths depths;  // of the first `scanned` items
     uint32_t scanned = 0;
+    // The vertices of the items' drawn triangles, computed on the CPU only for a batch whose texture is chosen or copied by the part
+    // it samples (FrontEnd::FindCourseVertices). Without them that part is taken to be the whole texture.
+    std::vector<Vertex> vertices;
+    bool verticesKnown = false;
 
     bool Empty() const { return data.items.empty(); }
     void Clear() {
@@ -139,6 +143,8 @@ struct CourseItems {
         rect = PixelRect{};
         depths = {};
         scanned = 0;
+        vertices.clear();
+        verticesKnown = false;
     }
 };
 
