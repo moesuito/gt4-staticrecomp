@@ -184,6 +184,7 @@ struct Runtime {
   std::uint64_t vif_writes = 0, ee_transfers = 0, direct_transfers = 0, gs_renders = 0;
   std::map<std::string, std::uint64_t> syncs;
   std::atomic<std::uint64_t> path1_signals{0};
+  std::atomic<std::uint64_t> path1_dropped_qwc{0};  // TASK-090 ceiling measurement
   std::uint64_t verify_frames = 0, verify_mismatches = 0, report_frames = 0;
   std::uint64_t frame_hash = kFnvOffset;
   bool path1_reported = false;
@@ -922,6 +923,18 @@ void vblank_sync() {
   r.pending_vblank = true;
 }
 
+// TASK-090: GT4_CEILING_DROP_PATH1=1 throws away everything VU1 draws, so the 3D is missing on purpose. What the frame still
+// costs is the least a native renderer could leave behind. A measurement, never a player's setting; the game does not see it.
+bool drop_path1() {
+  static const bool drop = [] {
+    const char *value = std::getenv("GT4_CEILING_DROP_PATH1");
+    const bool on = value != nullptr && value[0] == '1' && value[1] == 0;
+    if (on) std::fprintf(stderr, "[mtvu] GT4_CEILING_DROP_PATH1: the 3D drawing is thrown away (measurement only)\n");
+    return on;
+  }();
+  return drop;
+}
+
 void worker_gif(int path, const std::uint8_t *data, std::uint32_t qwc) {
   Runtime &r = rt();
   if (!t_on_worker) throw std::logic_error("mtvu worker_gif called off the worker thread");
@@ -940,6 +953,10 @@ void worker_gif(int path, const std::uint8_t *data, std::uint32_t qwc) {
       }
       if (r.settings.strict) throw std::runtime_error("mtvu strict: PATH1 SIGNAL/FINISH/LABEL");
     }
+  }
+  if (path == 1 && drop_path1()) {
+    r.path1_dropped_qwc.fetch_add(qwc, std::memory_order_relaxed);
+    return;
   }
   gt4::perf::Scope output(gt4::perf::Category::mtvu_output);
   r.worker_end->emit_gif(static_cast<std::uint8_t>(path), r.worker_job, data, static_cast<std::size_t>(qwc) * 16);
@@ -975,6 +992,7 @@ void report(std::FILE *output) {
                  static_cast<unsigned long long>(r.direct_transfers), static_cast<unsigned long long>(r.gs_renders));
   }
   std::fprintf(output, "[mtvu] path1_signal %llu\n", static_cast<unsigned long long>(r.path1_signals.load()));
+  if (drop_path1()) std::fprintf(output, "[mtvu] path1_dropped_qwc %llu\n", static_cast<unsigned long long>(r.path1_dropped_qwc.load()));
   for (const auto &[reason, count] : r.syncs)
     std::fprintf(output, "[mtvu] sync %s %llu\n", reason.c_str(), static_cast<unsigned long long>(count));
   std::fprintf(output, "[mtvu] signals applied on the EE at accept %llu\n",
