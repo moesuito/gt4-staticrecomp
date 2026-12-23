@@ -341,6 +341,17 @@ void check_config() {
             wheel.warnings.size() == 1,
         "TASK-181: wheel_file becomes GT4_WHEEL_FILE; an empty value is refused");
 
+  // TASK-218: the game's own menu: its language, and what was changed in it since the launcher last wrote game.ini.
+  sa::Config menu = sa::parse_config("menu_language=pt-BR\nfullscreen=1\nhw_hud=1\nrenderer=coregs20\n");
+  check(menu.warnings.empty() && has(sa::config_environment(menu), "GT4_MENU_LANGUAGE", "pt-BR"), "the menu's language");
+  check(sa::parse_config("menu_language=de\n").warnings.size() == 1, "a language the menu does not have is refused");
+  sa::apply_menu_changes(menu, {{"camera_360", "off"}, {"fullscreen", "off"}, {"trigger_full_range", "on"}, {"performance_hud", "fps"}, {"wheel_force", "120"}});
+  check(menu.values.at("camera_360") == "0" && menu.values.at("fullscreen") == "0" && menu.values.at("trigger_full_range") == "1" &&
+            menu.values.at("hw_hud") == "fps" && menu.values.size() == 6,
+        "the menu's choices win over game.ini");
+  sa::apply_menu_changes(menu, {{"performance_hud", "off"}, {"fullscreen", "banana"}});
+  check(menu.values.count("hw_hud") == 0 && menu.values.at("fullscreen") == "0", "no performance display; a wrong value changes nothing");
+
   const sa::Config bad = sa::parse_config("fullscreen=yes\nmonitor=DISPLAY1\noutput_size=axb\npresent_mode=slow\nunknown=1\nno equals\n  # comment\n\n");
   check(bad.values.empty() && bad.warnings.size() == 6, "unknown keys, a line without = and refused values are dropped with a warning");
   check(sa::config_environment(bad).empty(), "a damaged config stands for nothing");

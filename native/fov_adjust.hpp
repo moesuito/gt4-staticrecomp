@@ -73,6 +73,7 @@ void configure_from_environment();
 bool enabled();
 // The current steps (0 = k 1.0); for the logs and the hook.
 std::int32_t current_steps();
+void set_steps(std::int32_t steps);  // TASK-218: the menu's slider; clamped to kMinSteps..kMaxSteps
 
 // Guest VBlank (mtvu_runtime.cpp vblank_sync): reads the button halfword and steps k. Does nothing when off.
 void at_guest_vblank(const std::uint8_t *ram, std::uint32_t ram_size);

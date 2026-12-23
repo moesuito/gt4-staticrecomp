@@ -46,6 +46,8 @@ struct InProcessSink {
   void (*read_fifo)(std::uint8_t *data, std::uint32_t qwords) = nullptr;
   // Start of the vertical blank; odd_field is the CSR FIELD bit the EE now reads (GS-STREAM-PROTOCOL 6.1).
   void (*vsync)(bool odd_field) = nullptr;
+  // TASK-218: shows the last picture again, with the overlays as they are now; no guest frame passes. Null: not supported.
+  void (*repaint)() = nullptr;
   void (*gs_reset)() = nullptr;
   void (*gif_reset)() = nullptr;
   // Win32 HWND of the game window (as an integer) and its client size. False: no window output.

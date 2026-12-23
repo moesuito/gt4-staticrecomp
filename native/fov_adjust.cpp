@@ -52,6 +52,8 @@ bool enabled() { return g_enabled; }
 
 std::int32_t current_steps() { return g_steps; }
 
+void set_steps(std::int32_t steps) { g_steps = steps < kMinSteps ? kMinSteps : steps > kMaxSteps ? kMaxSteps : steps; }
+
 void at_guest_vblank(const std::uint8_t *ram, std::uint32_t ram_size) {
   if (!g_enabled) return;
   static const Addresses addresses = active_addresses();

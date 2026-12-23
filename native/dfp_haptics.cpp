@@ -193,6 +193,7 @@ void DfpHapticThread::apply_locked_state(std::unique_lock<std::mutex> &lock) {
   device_request_ = false;
   const gt4::usb::DfpForces forces = forces_;
   const bool active = active_ && !quit_;
+  const FfbConfig config = config_;
   lock.unlock();
   if (device_request) {
     close_device();
@@ -200,7 +201,7 @@ void DfpHapticThread::apply_locked_state(std::unique_lock<std::mutex> &lock) {
       open_device(device);
   }
   if (player_)
-    player_->apply(plan_dfp_effects(forces, config_), active && config_.enabled);
+    player_->apply(plan_dfp_effects(forces, config), active && config.enabled);
   lock.lock();
   applied_ = std::max(applied_, target);
   stats_.device_open = player_ != nullptr;
@@ -252,6 +253,20 @@ void DfpHapticThread::set_forces(const gt4::usb::DfpForces &forces) {
   std::unique_lock lock(mutex_);
   forces_ = forces;
   ++stats_.force_sets;
+  ++request_;
+  if (!threaded_) {
+    apply_locked_state(lock);
+    return;
+  }
+  lock.unlock();
+  wake_.notify_all();
+}
+
+void DfpHapticThread::set_strength(double strength) {
+  std::unique_lock lock(mutex_);
+  if (config_.strength == strength)
+    return;
+  config_.strength = strength;
   ++request_;
   if (!threaded_) {
     apply_locked_state(lock);

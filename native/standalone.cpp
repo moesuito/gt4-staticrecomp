@@ -377,6 +377,8 @@ Config parse_config(std::string_view text) {
       valid = value == "0" || value == "1";  // TASK-160: the field of view adjustment on R3 + D-pad (absent = 1)
     } else if (key == "trigger_full_range") {
       valid = value == "0" || value == "1";  // TASK-161: the full trigger range (absent = 0, the launcher's toggle)
+    } else if (key == "menu_language") {
+      valid = value == "en-US" || value == "pt-BR";  // TASK-218: the launcher's language, for the game's own menu
     } else if (key == "hw_hud") {
       valid = value == "1" || value == "fps";  // TASK-135, TASK-175: the performance HUD, the full panel or the frame rate alone
     } else if (key == "hw_present_shared_queue") {
@@ -402,6 +404,18 @@ Config parse_config(std::string_view text) {
     config.values[key] = value;
   }
   return config;
+}
+
+void apply_menu_changes(Config &config, const gt4::menu_changes::Changes &changes) {
+  for (const auto &[id, value] : changes) {
+    if (id == "fullscreen" || id == "camera_360" || id == "trigger_full_range") {
+      if (value == "on" || value == "off") config.values[id] = value == "on" ? "1" : "0";
+    } else if (id == "performance_hud") {
+      if (value == "off") config.values.erase("hw_hud");
+      if (value == "fps") config.values["hw_hud"] = "fps";
+      if (value == "full") config.values["hw_hud"] = "1";
+    }
+  }
 }
 
 // TASK-117: a direct start with Performance mode on gets the flare limits too. At Play the launcher sets
@@ -445,6 +459,7 @@ Environment config_environment(const Config &config) {  Environment out;
   if (const auto *value = get("camera_360")) out.emplace_back("GT4_CAMERA_360", *value);
   if (const auto *value = get("fov_adjust")) out.emplace_back("GT4_FOV_ADJUST", *value);
   if (const auto *value = get("trigger_full_range")) out.emplace_back("GT4_TRIGGER_FULL_RANGE", *value);
+  if (const auto *value = get("menu_language")) out.emplace_back("GT4_MENU_LANGUAGE", *value);
   if (const auto *value = get("wheel_file")) out.emplace_back("GT4_WHEEL_FILE", *value);
   if (const auto *value = get("async_gs"); value && *value == "0") out.emplace_back("GT4_GS_SYNC", "1");
   if (const auto *value = get("performance_report"); value && *value == "1") out.emplace_back("GT4_PERF", "1");

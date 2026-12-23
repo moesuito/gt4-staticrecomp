@@ -31,7 +31,7 @@ bool parse_switch(const char *value);
 void configure_from_environment();
 bool enabled();
 // For fixtures and the controls: sets the state as if configured.
-void set_enabled_for_tests(bool on);
+void set_enabled(bool on);  // TASK-218: the menu's switch (with controls::set_pressure_scale), and the fixtures
 
 // The translated statements' replacements (scripts/camera360_units.py). Off: the original computation.
 constexpr std::uint32_t pedal_pressure_for(bool full_range, std::uint32_t value) { return full_range ? value : value << 1; }

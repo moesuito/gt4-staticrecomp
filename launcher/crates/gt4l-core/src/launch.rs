@@ -482,6 +482,12 @@ pub fn wheel_file_line(path: &std::path::Path) -> String {
     format!("{STANDALONE_WHEEL_KEY}={}\n", path.display())
 }
 
+/// TASK-218: the `game.ini` line of the launcher's language, for the game's own menu (the game sets `GT4_MENU_LANGUAGE`
+/// from it on a direct start; at Play the launcher passes the variable itself).
+pub fn menu_language_line(language: crate::language::Language) -> String {
+    format!("menu_language={}\n", language.tag())
+}
+
 /// The `game.ini` key of [`wheel_file_line`].
 pub const STANDALONE_WHEEL_KEY: &str = "wheel_file";
 

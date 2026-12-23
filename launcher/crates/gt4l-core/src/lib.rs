@@ -7,6 +7,7 @@ pub mod config;
 pub mod controller;
 pub mod display;
 pub mod exit;
+pub mod game_changes;
 pub mod guard;
 pub mod games;
 pub mod games_layout;

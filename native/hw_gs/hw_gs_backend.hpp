@@ -232,6 +232,9 @@ public:
   // clock faster than the guest calls present_slot() more often; it must run on the thread owning the queue.
   bool end_frame(PresentPhase phase);
   void present_slot();
+  // TASK-218: shows the last picture again, with what the overlays hold now. No guest frame is composed or counted, so nothing the
+  // game or the renderer's caches can see changes. For the menu, which holds the game still.
+  void repaint();
 
   // True while a window (swapchain) is attached; headless runs advance frames themselves.
   bool has_window() const;
@@ -242,6 +245,8 @@ public:
   RenderCounters render_counters() const;
 
 private:
+  bool swapchain_ready();
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

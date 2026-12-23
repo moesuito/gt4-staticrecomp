@@ -13,6 +13,8 @@
 //
 // Order of every value: explicit argument or environment variable > config file > built-in default.
 
+#include "menu_changes.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -135,6 +137,9 @@ struct Config {
 
 // `key=value` lines, `#` comments. Unknown keys and values outside the allowed set are dropped with a warning, never fatal.
 Config parse_config(std::string_view text);
+
+// TASK-218: what the player changed in the game's own menu since the launcher last wrote game.ini (menu_changes.hpp), over it.
+void apply_menu_changes(Config &config, const gt4::menu_changes::Changes &changes);
 
 using Environment = std::vector<std::pair<std::string, std::string>>;
 

@@ -17,7 +17,9 @@
 #include "hw_shared_present.hpp"
 
 #include "hw_gs_vulkan_loader.hpp" // Vulkan names renamed to gt4_hw_*; pointers loaded at run time
+#include "../overlay_surface.hpp"
 #include "hud/hw_hud_layer.hpp"
+#include "hud/hw_panel_quad.hpp"
 #include "writeback/hw_gs_vulkan_device_table.hpp"
 #include "writeback/hw_gs_present_scheduler.hpp"
 #include "writeback/hw_gs_writeback.hpp"
@@ -346,9 +348,70 @@ struct Backend::Impl {
   }
 
   // TASK-135, TASK-175: the performance HUD (GT4_HW_HUD=1 the full panel, GT4_HW_HUD=fps the frame rate alone); null when off.
-  const gt4::hw::hud::Mode hud_mode = gt4::hw::hud::mode_from_setting(std::getenv("GT4_HW_HUD"));
-  const bool hud_wanted = hud_mode != gt4::hw::hud::Mode::off;
+  // TASK-218: the menu can change it while the game runs (overlay_surface.hpp).
+  gt4::hw::hud::Mode hud_mode = gt4::hw::hud::mode_from_setting(std::getenv("GT4_HW_HUD"));
   std::unique_ptr<gt4::hw::hud::Layer> hud_layer;
+  std::mutex hud_present_mutex;  // hud_layer against note_present() of the presentation thread, when the menu replaces the layer
+  // TASK-218: our own menu, over everything.
+  gt4::overlay::Surface::Picture menu_picture;
+  std::unique_ptr<gt4::hw::hud::PanelQuad> menu_quad;
+  bool menu_changed = false, menu_failed = false;
+
+  void make_hud_layer() {
+    const char *scale = std::getenv("GT4_HW_SCALE");
+    auto layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale != nullptr ? scale : "", hud_mode);
+    const std::lock_guard<std::mutex> lock(hud_present_mutex);
+    hud_layer = std::move(layer);
+  }
+
+  // Before a picture is recorded: what the player changed in the menu. Replacing Vulkan objects waits for the device, which only
+  // happens when the performance display changes or the menu opens at another size.
+  void prepare_overlays() {
+    const int asked = gt4::overlay::performance_display_request().load(std::memory_order_relaxed);
+    if (asked != gt4::overlay::kFromStart) {
+      const gt4::hw::hud::Mode wanted = asked == gt4::overlay::kHudFull  ? gt4::hw::hud::Mode::full
+                                        : asked == gt4::overlay::kHudFps ? gt4::hw::hud::Mode::fps_only
+                                                                         : gt4::hw::hud::Mode::off;
+      if (wanted != hud_mode) {
+        pacer_drain();
+        device_wait_idle();
+        hud_mode = wanted;
+        if (wanted == gt4::hw::hud::Mode::off) {
+          const std::lock_guard<std::mutex> lock(hud_present_mutex);
+          hud_layer.reset();
+        } else {
+          make_hud_layer();
+        }
+      }
+    }
+    if (gt4::overlay::menu_surface().update(menu_picture)) menu_changed = true;
+    if (!menu_picture.visible || menu_failed || !swapchain) return;
+    if (!menu_quad) menu_quad = std::make_unique<gt4::hw::hud::PanelQuad>(physical, device, frame_slots);
+    if (menu_quad->width() != menu_picture.width || menu_quad->height() != menu_picture.height) {
+      pacer_drain();
+      device_wait_idle();
+      menu_changed = true;
+    }
+    if (!menu_quad->prepare(swapchain_format, menu_picture.width, menu_picture.height)) fail_menu();
+  }
+
+  void fail_menu() {
+    menu_failed = true;
+    std::fprintf(stderr, "[menu] the menu could not be drawn; it stays hidden\n");
+  }
+
+  void record_overlays(VkCommandBuffer cmd, std::uint32_t index) {
+    if (!present_transform.upright()) return;
+    const std::uint32_t slot = static_cast<std::uint32_t>(submissions % frame_slots);
+    if (hud_layer) hud_layer->record(cmd, slot, draw_images[index], swapchain_format, extent);
+    if (!menu_picture.visible || menu_failed || !menu_quad) return;
+    std::vector<gt4::hw::hud::PanelQuad::Rows> rows;
+    if (menu_changed) rows.push_back({0, menu_picture.height});
+    menu_changed = false;
+    const int left = std::max(0, (static_cast<int>(extent.width) - menu_picture.width) / 2);
+    const int top = std::max(0, (static_cast<int>(extent.height) - menu_picture.height) / 2);
+    if (!menu_quad->record(cmd, slot, draw_images[index], extent, menu_picture.pixels.data(), std::move(rows), left, top)) fail_menu();
+  }
 
   // vkQueuePresentKHR with the log's id and times, counted as shown or failed (TASK-174).
   VkResult queue_present(VkQueue on, VkPresentInfoKHR &present) {
@@ -362,7 +425,10 @@ struct Backend::Impl {
   }
 
   VkResult queue_present_timed(VkQueue on, VkPresentInfoKHR &present) {
-    if (hud_layer) hud_layer->note_present();
+    {
+      const std::lock_guard<std::mutex> lock(hud_present_mutex);
+      if (hud_layer) hud_layer->note_present();
+    }
     if (!frametime_path && !present_wait_enabled) return present_locked(on, present);
     if (frametime_path && !frametime_file) {
       frametime_file = std::fopen(frametime_path, "w");
@@ -462,6 +528,7 @@ struct Backend::Impl {
     device_wait_idle();
     frametime_close();
     hud_layer.reset();
+    menu_quad.reset();
     destroy_upload();
     renderer.reset();  // GPU drawer resources are released before the device
     destroy_swapchain();
@@ -570,6 +637,7 @@ struct Backend::Impl {
     if (!swapchain) return;
     frametime_drain();
     if (hud_layer) hud_layer->targets_gone();
+    if (menu_quad) menu_quad->targets_gone();
     for (std::uint32_t i = 0; i < image_count; ++i) {
       if (render_finished[i]) vkDestroySemaphore(device, render_finished[i], nullptr);
       render_finished[i] = VK_NULL_HANDLE;
@@ -601,7 +669,7 @@ struct Backend::Impl {
       image.samples = VK_SAMPLE_COUNT_1_BIT;
       image.tiling = VK_IMAGE_TILING_OPTIMAL;
       image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (hud_wanted ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VkImageUsageFlags{0});
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
       image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       if (gt4_hwd_vkCreateImage(device, &image, nullptr, &pictures[i]) != VK_SUCCESS) return false;
@@ -1078,10 +1146,7 @@ struct Backend::Impl {
       error = "could not create the presentation pictures";
       return false;
     }
-    if (hud_wanted && !hud_layer) {
-      const char *scale = std::getenv("GT4_HW_SCALE");
-      hud_layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale != nullptr ? scale : "", hud_mode);
-    }
+    if (hud_mode != gt4::hw::hud::Mode::off && !hud_layer) make_hud_layer();
     resize_pending = false;
     return true;
   }
@@ -1216,9 +1281,7 @@ struct Backend::Impl {
       blit.dstOffsets[1] = {destination.x1, destination.y1, 1};
       gt4_hwd_vkCmdBlitImage(cmd, upload.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, draw_images[index],
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-      if (hud_layer && present_transform.upright()) {
-        hud_layer->record(cmd, static_cast<std::uint32_t>(submissions % frame_slots), draw_images[index], swapchain_format, extent);
-      }
+      record_overlays(cmd, index);
     });
   }
 
@@ -1658,6 +1721,7 @@ struct Backend::Impl {
       return;
     }
     ++present_requests;
+    prepare_overlays();
     const auto step_start = std::chrono::steady_clock::now();
     present_on_path(frame, frames_left_out);
     gs_present_step_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - step_start).count();
@@ -2028,10 +2092,10 @@ void Backend::present(PresentPhase phase) {
   if (end_frame(phase)) present_slot();
 }
 
-bool Backend::end_frame(PresentPhase phase) {
+// The swapchain for the window as it is now; false when nothing can be shown.
+bool Backend::swapchain_ready() {
   Impl &s = *impl_;
-  s.stats.presents++;
-  if (!s.window) return false; // headless: counted, nothing displayed
+  if (!s.window) return false;
   // TASK-145: a suboptimal swapchain is rebuilt only when the surface size differs from it.
   if (!s.resize_pending && s.swapchain && s.suboptimal_seen.exchange(false)) {
     VkSurfaceCapabilitiesKHR caps{};
@@ -2060,7 +2124,20 @@ bool Backend::end_frame(PresentPhase phase) {
       return false;
     }
   }
-  if (!s.swapchain || !s.renderer) return false;
+  return s.swapchain != VK_NULL_HANDLE && s.renderer != nullptr;
+}
+
+void Backend::repaint() {
+  Impl &s = *impl_;
+  if (!swapchain_ready()) return;
+  s.present_frame(s.shownFrame.valid ? &s.shownFrame : nullptr);
+}
+
+bool Backend::end_frame(PresentPhase phase) {
+  Impl &s = *impl_;
+  s.stats.presents++;
+  if (!s.window) return false; // headless: counted, nothing displayed
+  if (!swapchain_ready()) return false;
 
   // Frame end (chapter 12.5) with the present decision separated from it (M6 interface, IN-331): compose
   // the presentation image once into the reusable buffer and hand its stamp to the scheduler.

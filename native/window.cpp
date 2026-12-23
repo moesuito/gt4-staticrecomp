@@ -19,6 +19,12 @@
 #include "cursor_autohide.hpp"
 #include "achievements.hpp"
 #include "input_recording.hpp"
+#ifdef GT4_MTVU_RUNTIME
+#include "mtvu_runtime.hpp"
+#endif
+#include "overlay_menu_host.hpp"
+#include "overlay_menu_rows.hpp"
+#include "overlay_surface.hpp"
 #ifdef GT4_GS_STREAM_CLIENT
 #include "gs_stream/gs_stream_client.hpp"
 #endif
@@ -37,6 +43,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -336,6 +345,11 @@ void apply_pad(const PadState &pad) {
   for (int button = 0; button < 16; ++button)
     ps2::set_pad_pressure(button, pad.pressures[button]);
 }
+
+// TASK-218: our own menu over the game (docs/tasks/RC18-OVERLAY-MENU.md). Null when this session has none.
+std::unique_ptr<gt4::overlay_menu::Host> menu_host;
+gt4::overlay_menu::TestScript menu_test;
+bool menu_key_free = true;  // F1 opens the menu unless the player bound it to the game
 
 gt4::pacing::Counters pacing_counters() {
   gt4::pacing::Counters counters;
@@ -675,6 +689,7 @@ void on_vblank() {
   if (capture)
     capture->service();
 #endif
+  if (menu_host && menu_test.active() && input_vblank == menu_test.vblank()) menu_host->request_open();
   std::uint16_t buttons = 0;
   const bool focused = GetForegroundWindow() == game_window;
   if (focused) {
@@ -696,7 +711,13 @@ void on_vblank() {
       wheel_controller->prepare(focused);
       controller->set_excluded_devices(wheel_controller->owned_device_ids());
     }
-    const PadState pad = controller->poll(focused, buttons);
+    PadState pad = controller->poll(focused, buttons);
+    if (menu_host) {
+      const std::uint16_t wheel_buttons = wheel_controller ? wheel_controller->last_input().buttons : std::uint16_t{0};
+      pad = menu_host->filter(pad, wheel_buttons, focused && menu_key_free && (GetAsyncKeyState(VK_F1) & 0x8000) != 0);
+      if (wheel_controller)
+        wheel_controller->hide_buttons(menu_host->hidden_wheel_buttons());
+    }
     apply_pad(pad);
     input_recorder.vblank(input_vblank, pad);
     if (focused)
@@ -717,6 +738,166 @@ void on_vblank() {
   gt4::achievements::on_vblank(game_window, ps2::g_ram, ps2::kRamSize, ps2::g_spr, ps2::kScratchpadSize);
   ps2::gs::present();
 }
+
+#ifdef GT4_GS_STREAM_CLIENT
+// ---- TASK-218: the menu's ports: what overlay_menu_host.hpp asks of the window, the devices and the renderer ----
+
+gt4::overlay_menu::Inputs read_menu_inputs() {
+  using gt4::overlay_menu::Key;
+  gt4::overlay_menu::Inputs inputs;
+  if (menu_test.active()) {
+    // The script is over: F1, which closes the menu (nothing happens when it closed itself).
+    inputs.toggle_key = !menu_test.next(inputs);
+    return inputs;
+  }
+  const bool focused = GetForegroundWindow() == game_window;
+  if (wheel_controller) {
+    wheel_controller->prepare(focused, true);
+    controller->set_excluded_devices(wheel_controller->owned_device_ids());
+    const gt4::usb::DfpInput &wheel = wheel_controller->last_input();
+    gt4::overlay_menu::add_wheel_keys(wheel.buttons, wheel.hat, inputs);
+  }
+  const auto down = [](int virtual_key) { return (GetAsyncKeyState(virtual_key) & 0x8000) != 0; };
+  constexpr struct { int virtual_key; Key key; } fixed_keys[] = {
+      {VK_UP, Key::up},       {VK_DOWN, Key::down},   {VK_LEFT, Key::left},   {VK_RIGHT, Key::right},
+      {VK_RETURN, Key::accept}, {VK_SPACE, Key::accept}, {VK_ESCAPE, Key::back}, {VK_BACK, Key::back}};
+  // The keys the player bound to the pad work too, except the ones that already mean something here.
+  std::uint16_t buttons = 0;
+  if (focused) {
+    const bool alt_held = down(VK_MENU);
+    for (const auto &fixed : fixed_keys)
+      if (down(fixed.virtual_key) && !(alt_held && fixed.virtual_key == VK_RETURN))
+        inputs.keys[static_cast<std::size_t>(fixed.key)] = true;
+    for (const auto &binding : keyboard_keys) {
+      const bool taken = std::any_of(std::begin(fixed_keys), std::end(fixed_keys),
+                                     [&](const auto &fixed) { return fixed.virtual_key == binding.virtual_key; });
+      if (!taken && down(binding.virtual_key)) buttons |= binding.button_mask;
+    }
+    inputs.toggle_key = menu_key_free && down(VK_F1);
+    inputs.mouse_button = down(VK_LBUTTON);
+  }
+  gt4::overlay_menu::add_pad_keys(controller->poll(focused, buttons), inputs);
+  POINT point{};
+  if (GetCursorPos(&point) && ScreenToClient(game_window, &point)) {
+    inputs.mouse_x = point.x;
+    inputs.mouse_y = point.y;
+  }
+  return inputs;
+}
+
+// game-changes.toml (menu_changes.hpp); empty when nothing asked for it: a bench, or an older launcher.
+std::filesystem::path menu_changes_file() {
+  const wchar_t *path = _wgetenv(L"GT4_SETTINGS_FEEDBACK");
+  return path != nullptr ? std::filesystem::path(path) : std::filesystem::path();
+}
+
+// A new file put in place whole.
+bool save_menu_changes(const std::string &text) {
+  const std::filesystem::path target = menu_changes_file();
+  if (target.empty()) return true;
+  const std::filesystem::path fresh(target.native() + L".new");
+  {
+    std::ofstream file(fresh, std::ios::binary | std::ios::trunc);
+    file << text;
+    file.close();
+    if (!file) return false;
+  }
+  return MoveFileExW(fresh.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+void hold_game(bool held) {
+  if (held) {
+    controller->stop();
+    menu_host->menu().set_value(gt4::overlay_menu::kFullscreenRow, fullscreen_state.fullscreen() ? 1 : 0);  // Alt+Enter
+    menu_host->menu().set_value(gt4::overlay_menu::kZoomRow, gt4::overlay_menu::zoom_percent());            // R3 + D-pad
+    std::fprintf(stderr, "[menu] open at VBlank %llu\n", static_cast<unsigned long long>(input_vblank));
+    return;
+  }
+  // The time spent here never happened for the pacing: no lateness to pay back.
+  last_release = 0;
+  if (frame_pacer) frame_pacer->anchor(frame_clock->now());
+  pacing_diagnostics.forget_last_release();
+  std::fprintf(stderr, "[menu] closed at VBlank %llu\n", static_cast<unsigned long long>(input_vblank));
+}
+
+// One 60 Hz step of the held game.
+void wait_menu_frame() {
+  static std::int64_t next = 0;
+  const std::int64_t period = static_cast<std::int64_t>(frame_clock->frequency()) / 60, now = frame_clock->now();
+  next = next + period < now || next > now + period ? now + period : next + period;
+  frame_clock->wait_until(next);
+  update_cursor();
+  if (audio_output) audio_output->pump();  // what the game had already handed over
+  gt4::achievements::while_held(game_window);
+}
+
+int starting_performance_display() {
+  const char *asked = std::getenv("GT4_HW_HUD");
+  if (asked == nullptr) return gt4::overlay::kHudOff;
+  return std::strcmp(asked, "1") == 0 ? gt4::overlay::kHudFull : std::strcmp(asked, "fps") == 0 ? gt4::overlay::kHudFps : gt4::overlay::kHudOff;
+}
+
+void start_menu() {
+  namespace menu = gt4::overlay_menu;
+  const char *test = std::getenv("GT4_MENU_TEST");
+  if (test != nullptr && !menu_test.parse(test)) std::fprintf(stderr, "[menu] GT4_MENU_TEST=%s is not <vblank>:<keys u d l r a b .>, ignored\n", test);
+  if ((input_player || !ps2::g_options.presses.empty()) && !menu_test.active()) return;  // the input comes from a script
+  if (!gt4::gs_stream::can_repaint()) {
+    std::fprintf(stderr, "[menu] not available with this renderer (CoreGS 2.0 only)\n");
+    return;
+  }
+  menu_key_free = std::none_of(keyboard_keys.begin(), keyboard_keys.end(), [](const auto &binding) { return binding.virtual_key == VK_F1; });
+
+  menu::GameControls controls;
+  controls.resume = [] { menu_host->menu().close(); };
+  controls.remember = [](const std::string &id, const std::string &value) { menu_host->remember(id, value); };
+  controls.fullscreen = [] { return fullscreen_state.fullscreen(); };
+  controls.set_fullscreen = [](bool on) { set_fullscreen(on); };
+  if (wheel_controller && wheel_controller->enabled()) {
+    controls.force_strength = [] { return wheel_controller->force_strength(); };
+    controls.set_force_strength = [](double strength) { wheel_controller->set_force_strength(strength); };
+  }
+  controls.quit = [] { PostMessageW(game_window, WM_CLOSE, 0, 0); };
+  controls.performance_display = starting_performance_display();
+
+  menu::Ports ports;
+  ports.pump = pump_messages;
+  ports.read = read_menu_inputs;
+  ports.window_size = [](int &width, int &height) {
+    RECT client{};
+    GetClientRect(game_window, &client);
+    width = client.right;
+    height = client.bottom;
+  };
+  ports.settle = [] {
+#ifdef GT4_MTVU_RUNTIME
+    gt4::mtvu::sync("menu");
+#endif
+  };
+  ports.show = [](const std::vector<std::uint32_t> &pixels, int width, int height) { gt4::overlay::menu_surface().show(pixels, width, height); };
+  ports.hide = [] { gt4::overlay::menu_surface().hide(); };
+  ports.repaint = gt4::gs_stream::repaint;
+  ports.wait = wait_menu_frame;
+  ports.held = hold_game;
+  ports.may_open = gt4::achievements::may_hold;
+  ports.save = save_menu_changes;
+  const bool windows_portuguese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
+  menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), menu::menu_language(std::getenv("GT4_MENU_LANGUAGE"), windows_portuguese),
+                                           std::move(ports));
+  if (std::ifstream earlier(menu_changes_file(), std::ios::binary); earlier)
+    menu_host->keep(gt4::menu_changes::from_text(std::string(std::istreambuf_iterator<char>(earlier), std::istreambuf_iterator<char>())));
+  gt4::gs_stream::set_after_vsync([] { menu_host->after_frame(); });
+  std::fprintf(stderr, "[menu] ready: Select + Start for a second%s\n", menu_key_free ? ", or F1" : " (F1 is bound to the game)");
+}
+
+void stop_menu() {
+  gt4::gs_stream::set_after_vsync(nullptr);
+  menu_host.reset();
+}
+#else
+void start_menu() {}
+void stop_menu() {}
+#endif
 } // namespace
 
 // IN-520: the recording and replay files; false stops the start, since a bench must not run with half its input.
@@ -906,6 +1087,7 @@ int run_window(const std::function<int()> &emulate) {
   controller = &input;
   const auto cleanup = [&]() {
     stop_window_watch();
+    stop_menu();
     input_recorder.finish(input_vblank);
     gt4::achievements::shutdown();
 #ifdef GT4_PERF_PROBE
@@ -1005,6 +1187,7 @@ int run_window(const std::function<int()> &emulate) {
       std::fprintf(stderr, "[pacing] mode=paced: no audio output to pace on\n");
     }
     audio_output = &audio;
+    start_menu();
 #ifdef GT4_PERF_PROBE
     gt4::perf::Probe::shared().set_report_section([](std::FILE *output) {
       // F8 report: counter differences since the last F7 or report, then totals.

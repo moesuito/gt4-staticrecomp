@@ -1079,6 +1079,14 @@ bool attach_window(std::uint64_t window, std::uint32_t width, std::uint32_t heig
   return true;
 }
 
+// TASK-218: the last picture again, for the menu while the game is held still. The EE thread waits for the GS worker to finish what
+// was queued and presents under its lock, as a window resize does.
+void repaint() {
+  std::unique_lock<std::mutex> lock;
+  if (g_worker) lock = g_worker->drain();
+  backend().repaint();
+}
+
 // TASK-080: the race view's display-aspect fill (protocol 1.3 CONTROL display_aspect in pcsx2 mode). Called on the EE
 // thread only when the request changes; the backend reads it atomically at its next present, so no drain is needed.
 std::uint64_t g_display_aspect_changes = 0;
@@ -1205,6 +1213,7 @@ const InProcessSink &hw_in_process_sink() {
     s.read_fifo = &gt4::hw::read_fifo;
     g_deferred_table.wait_copy = &gt4::hw::wait_copy_flare_table;
     s.vsync = &gt4::hw::vsync;
+    s.repaint = &gt4::hw::repaint;
     s.gs_reset = &gt4::hw::gs_reset;
     s.gif_reset = &gt4::hw::gif_reset;
     s.attach_window = &gt4::hw::attach_window;

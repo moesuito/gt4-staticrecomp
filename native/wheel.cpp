@@ -1328,7 +1328,20 @@ std::uint32_t WheelInput::primary_instance_id() const {
   return primary_joystick_ ? SDL_GetJoystickID(primary_joystick_) : 0;
 }
 
-void WheelInput::prepare(bool focused) {
+void WheelInput::set_force_strength(double strength) {
+  config_.ffb.strength = std::clamp(strength, 0.0, 2.0);
+  haptics_.set_strength(config_.ffb.strength);
+}
+
+void WheelInput::hide_buttons(std::uint16_t buttons) {
+  if (!config_.enabled || (last_input_.buttons & buttons) == 0)
+    return;
+  gt4::usb::DfpInput seen = last_input_;
+  seen.buttons &= static_cast<std::uint16_t>(~buttons);
+  gt4::usb::DfpBridge::shared().set_input(seen);
+}
+
+void WheelInput::prepare(bool focused, bool for_menu) {
   owned_device_ids_.clear();
   if (!config_.enabled || !sdl_initialized_)
     return;
@@ -1382,9 +1395,9 @@ void WheelInput::prepare(bool focused) {
       owned_device_ids_.push_back(device.instance_id);
 
   gt4::usb::DfpBridge &bridge = gt4::usb::DfpBridge::shared();
-  bridge.set_input(focused ? map_dfp_input(config_, readings, selected, bridge.forces().range_degrees)
-                           : gt4::usb::DfpInput{});
-  haptics_.set_active(focused);
+  last_input_ = focused ? map_dfp_input(config_, readings, selected, bridge.forces().range_degrees) : gt4::usb::DfpInput{};
+  bridge.set_input(for_menu ? gt4::usb::DfpInput{} : last_input_);
+  haptics_.set_active(focused && !for_menu);
 }
 
 void WheelInput::stop() {

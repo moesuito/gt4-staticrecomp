@@ -433,6 +433,12 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path, wheel: &Value) -> Resul
         return Err(messages::render("game.program_missing", language, &[("game", game.display_name)]));
     }
     let mut extra: Vec<(String, String)> = Vec::new();
+    // TASK-218: the game's own menu: its language, and the file where it leaves what the player changed there.
+    extra.push(("GT4_MENU_LANGUAGE".into(), language.tag().into()));
+    extra.push((
+        gt4l_core::game_changes::VARIABLE.into(),
+        gt4l_core::game_changes::path(state.user_dirs.config_dir()).display().to_string(),
+    ));
     let controls_path = state.user_dirs.controls_file();
     if controls_path.exists() {
         extra.push(("GT4_CONTROLS_FILE".into(), controls_path.display().to_string()));
@@ -652,6 +658,8 @@ pub fn start_play(app: &AppHandle, shared: &Shared, program_dir: &Path, mode: Pl
             Ok(report) => state::log(&dirs, &format!("card harvested: {report:?}")),
             Err(error) => state::log_error(&dirs, &format!("card not harvested: {error}")),
         }
+        // TASK-218: what the player changed in the game's own menu.
+        lock(&shared).take_game_changes();
         let log_path = running.log_path.clone();
         drop(running);
         lock(&shared).discord.on_game_end();

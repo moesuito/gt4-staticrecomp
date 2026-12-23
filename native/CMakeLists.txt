@@ -978,6 +978,14 @@ else()
     set(GT4_ACHIEVEMENTS_FIXTURE_LIB gt4_achievements)
     set(GT4_ACHIEVEMENTS_SPEC2_LIB gt4_achievements_spec2_fixture)
 endif()
+# TASK-218: the menu over the running game (docs/tasks/RC18-OVERLAY-MENU.md): the rows of this game and the loop that holds it still.
+add_library(gt4_overlay_menu_host STATIC overlay_menu_host.cpp overlay_menu_rows.cpp)
+target_link_libraries(gt4_overlay_menu_host PUBLIC gt4_overlay_menu gt4_quickfix native_host_io)
+target_compile_options(gt4_overlay_menu_host PRIVATE /W4)
+add_executable(overlay_menu_host_fixture overlay_menu_host_fixture.cpp)
+target_link_libraries(overlay_menu_host_fixture PRIVATE gt4_overlay_menu_host)
+target_compile_options(overlay_menu_host_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu_host COMMAND overlay_menu_host_fixture)
 # Windows icon and version resource of the game executable (display name "Gran Turismo 4").
 set(GT4_BRANDING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../launcher/assets/brand" CACHE PATH "Brand assets folder (official or neutral)")
 set(GT4_VERSION "1.0.0")
@@ -1016,7 +1024,7 @@ if(GT4_MEMCARD_FLUSH_ENABLED)
 endif()
 target_link_libraries(gt4vulkan PRIVATE
     "${GAME_LIBRARY}"
-    ps2runtime_vulkan native_host_io gt4_achievements user32 bcrypt)
+    ps2runtime_vulkan native_host_io gt4_achievements gt4_overlay_menu_host user32 bcrypt)
 # TASK-075: SDL3.dll and its licence next to the executables that load it (the build tree; make_distribution ships them).
 add_custom_command(TARGET gt4vulkan POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GT4_SDL3_ROOT}/${GT4_SDL3_RUNTIME_DLL}" "$<TARGET_FILE_DIR:gt4vulkan>/SDL3.dll")
