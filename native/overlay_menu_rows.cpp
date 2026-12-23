@@ -66,14 +66,21 @@ void set_zoom_percent(int percent) {
 std::vector<Row> game_rows(const GameControls &controls) {
   std::vector<Row> rows;
   const auto remember = controls.remember;
+  // The heading goes to the first row of its group that this session has.
+  Text heading;
+  const auto add = [&](Row row) {
+    row.section = std::exchange(heading, Text{});
+    rows.push_back(std::move(row));
+  };
 
-  rows.push_back(action("resume", {"Resume", "Continuar"}, {"Back to the game.", "Volta ao jogo."}, controls.resume));
+  add(action("resume", {"Resume", "Continuar"}, {"Back to the game.", "Volta ao jogo."}, controls.resume));
 
+  heading = {"CAMERA", "CÂMERA"};
   if (camera360::active_addresses().complete()) {
-    rows.push_back(toggle("camera_360", {"360 camera", "Câmera 360"},
-                          {"On: the right stick turns the camera around the car. Off: the right stick is free for throttle and brake.",
-                           "Ligada: o analógico direito gira a câmera em volta do carro. Desligada: o analógico direito fica livre "
-                           "para acelerar e frear."},
+    add(toggle("camera_360", {"360 camera", "Câmera 360"},
+                          {"On: the right stick turns the camera around the car. Off: the right stick is throttle and brake, as in the original game.",
+                           "Ligada: o analógico direito gira a câmera em volta do carro. Desligada: o analógico direito vira acelerador e freio, "
+                           "como no jogo original."},
                           camera360::enabled(), [remember](int value) {
                             if (camera360::set_enabled(value != 0)) remember("camera_360", on_off(value));
                           }));
@@ -88,11 +95,12 @@ std::vector<Row> game_rows(const GameControls &controls) {
       std::snprintf(text, sizeof text, "%d.%02dx", value / 100, value % 100);
       return std::string(text);
     };
-    rows.push_back(std::move(row));
+    add(std::move(row));
   }
-  rows.push_back(toggle("trigger_full_range", {"Full trigger range", "Curso completo dos gatilhos"},
-                        {"On: full throttle and full brake come at the end of the trigger. Off: as on the PlayStation 2, well before it.",
-                         "Ligado: o máximo do acelerador e do freio vem no fim do gatilho. Desligado: como no PlayStation 2, bem antes."},
+  heading = {"CONTROLS", "CONTROLES"};
+  add(toggle("trigger_full_range", {"Full trigger range", "Gatilhos com curso completo"},
+                        {"On: throttle and brake follow the trigger in about 255 fine steps. Off: the 46 and 85 steps of the original game.",
+                         "Ligado: acelerador e freio seguem o gatilho em cerca de 255 passos finos. Desligado: os 46 e 85 passos do jogo original."},
                         trigger_range::enabled(), [remember](int value) {
                           trigger_range::set_enabled(value != 0);
                           gt4::controls::set_pressure_scale(value != 0 ? gt4::controls::PressureScale::full : gt4::controls::PressureScale::stock);
@@ -108,8 +116,9 @@ std::vector<Row> game_rows(const GameControls &controls) {
                        remember("wheel_force", std::to_string(value));
                      });
     row.value_text = [](int value) { return std::to_string(value) + "%"; };
-    rows.push_back(std::move(row));
+    add(std::move(row));
   }
+  heading = {"SCREEN", "TELA"};
   {
     Row row;
     row.id = "performance_hud";
@@ -124,18 +133,34 @@ std::vector<Row> game_rows(const GameControls &controls) {
       overlay::performance_display_request().store(value, std::memory_order_relaxed);
       remember("performance_hud", kStored[value]);
     };
-    rows.push_back(std::move(row));
+    add(std::move(row));
   }
-  rows.push_back(toggle(kFullscreenRow, {"Fullscreen", "Tela cheia"}, {"The same as Alt+Enter.", "O mesmo que Alt+Enter."}, controls.fullscreen(),
+  add(toggle(kFullscreenRow, {"Fullscreen", "Tela cheia"}, {"The same as Alt+Enter.", "O mesmo que Alt+Enter."}, controls.fullscreen(),
                         [remember, set = controls.set_fullscreen](int value) {
                           set(value != 0);
                           remember("fullscreen", on_off(value));
                         }));
+  heading = {"GAME", "JOGO"};
+  {
+    Row row;
+    row.id = "language";
+    row.kind = RowKind::choice;
+    row.label = {"Menu language", "Idioma do menu"};
+    row.help = {"The language of this menu and of the launcher. The game's own texts do not change.",
+                "O idioma deste menu e do launcher. Os textos do próprio jogo não mudam."};
+    row.values = {{"English", "English"}, {"Português", "Português"}};
+    row.value = controls.language() == Language::pt_br ? 1 : 0;
+    row.apply = [remember, set = controls.set_language](int value) {
+      set(value == 1 ? Language::pt_br : Language::en_us);
+      remember("language", value == 1 ? "pt-BR" : "en-US");
+    };
+    add(std::move(row));
+  }
   {
     Row row = action("quit", {"Quit game", "Sair do jogo"}, {"Closes the game. Save first in the game's own menu.", "Fecha o jogo. Salve antes no menu do próprio jogo."},
                      controls.quit);
     row.question = Text{"Quit the game? What was not saved is lost.", "Sair do jogo? O que não foi salvo se perde."};
-    rows.push_back(std::move(row));
+    add(std::move(row));
   }
   return rows;
 }

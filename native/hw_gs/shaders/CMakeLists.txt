@@ -121,6 +121,9 @@ hw_add_shader(core2_present_scale "${HW_SHADER_DIR}/core2_present_scale.comp" co
 # TASK-135: the performance HUD's panel.
 hw_add_shader(hw_hud_vertex "${HW_SHADER_DIR}/hw_hud.vert" vert)
 hw_add_shader(hw_hud_fragment "${HW_SHADER_DIR}/hw_hud.frag" frag)
+# TASK-218: the shapes of the menu over the game.
+hw_add_shader(menu_shapes_vertex "${HW_SHADER_DIR}/menu_shapes.vert" vert)
+hw_add_shader(menu_shapes_fragment "${HW_SHADER_DIR}/menu_shapes.frag" frag)
 hw_add_shader(core2_fill "${HW_SHADER_DIR}/core2_fill.comp" comp)
 hw_add_shader(core2_clut_target "${HW_SHADER_DIR}/core2_clut_target.comp" comp)
 hw_add_shader(core2_materialize "${HW_SHADER_DIR}/core2_materialize.comp" comp)

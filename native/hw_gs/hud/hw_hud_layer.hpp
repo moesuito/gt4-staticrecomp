@@ -15,7 +15,6 @@
 #include "../hw_gs_vulkan_loader.hpp"
 #include "hw_hud.hpp"
 #include "hw_hud_system.hpp"
-#include "hw_panel_quad.hpp"
 
 namespace gt4::hw::hud {
 
@@ -35,14 +34,33 @@ public:
   void record(VkCommandBuffer cmd, std::uint32_t slot, VkImage target, VkFormat format, VkExtent2D extent);
 
   // The swapchain and the pictures are going; the device is idle.
-  void targets_gone() { quad_.targets_gone(); }
+  void targets_gone();
 
 private:
+  struct Target {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+  };
+  struct Staging {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::uint32_t *mapped = nullptr;
+  };
+
   bool ensure_resources(VkFormat format, VkExtent2D extent);
-  void fail();
+  bool create_pipeline(VkFormat format);
+  bool create_panel_resources();
+  void destroy_pipeline();
+  void destroy_panel_resources();
+  void destroy_targets();
+  Target *target_for(VkImage image, VkExtent2D extent);
+  bool memory_type(std::uint32_t bits, VkMemoryPropertyFlags wanted, std::uint32_t &chosen) const;
   double now_ms() const;
 
-  PanelQuad quad_;
+  VkPhysicalDevice physical_;
+  VkDevice device_;
+  std::uint32_t slots_;
   void *window_;
   SessionFacts facts_;
   Mode mode_;
@@ -59,9 +77,24 @@ private:
   int font_pixels_ = 0;
   double next_text_ms_ = 0.0;
   std::vector<float> intervals_;
+  bool image_ready_ = false;
   // What the panel costs the thread that presents, for the log every 1200 presentations (the game may end without destructors).
   double record_us_ = 0.0;
   std::uint64_t records_ = 0;
+
+  VkFormat format_ = VK_FORMAT_UNDEFINED;
+  VkRenderPass render_pass_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline pipeline_ = VK_NULL_HANDLE;
+  VkSampler sampler_object_ = VK_NULL_HANDLE;
+  VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet descriptor_set_ = VK_NULL_HANDLE;
+  VkImage image_ = VK_NULL_HANDLE;
+  VkDeviceMemory image_memory_ = VK_NULL_HANDLE;
+  VkImageView image_view_ = VK_NULL_HANDLE;
+  std::vector<Staging> staging_;
+  std::vector<Target> targets_;
 };
 
 }  // namespace gt4::hw::hud

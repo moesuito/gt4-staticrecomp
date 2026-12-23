@@ -2,9 +2,9 @@
 //
 // TASK-218: our own menu, drawn over the game (docs/tasks/RC18-OVERLAY-MENU.md). This header is the menu itself: its rows, how
 // it answers a key, and what it shows. It knows nothing of the window, the renderer, the pad or the game:
-//   native/overlay_menu_panel.*  draws a View into pixels;
+//   native/overlay_menu_scene.*  turns a View into moving shapes;
 //   native/overlay_menu_host.*   opens the menu, reads the input, holds the game still and applies the rows;
-//   native/hw_gs/hud/*           puts the pixels on screen.
+//   native/hw_gs/hud/hw_shape_layer.*  puts the shapes on screen.
 // Everything here runs on one thread (the emulation thread, while the game is held).
 #pragma once
 
@@ -36,6 +36,7 @@ enum class RowKind {
 struct Row {
   std::string id;  // the launcher's settings id, or the action's own name
   RowKind kind = RowKind::toggle;
+  Text section;              // the group's heading, on its first row; empty on the others
   Text label;
   Text help;                 // one or two sentences, shown while the row is selected
   std::vector<Text> values;  // choice: the names. toggle: empty means Off/On ("Desligado"/"Ligado")
@@ -50,13 +51,15 @@ struct Row {
 // What the panel draws. Texts are already in the menu's language.
 struct View {
   struct Item {
+    std::string id;
+    std::string section;     // drawn above the item when not empty
     std::string label;
     std::string value;       // empty for an action
     RowKind kind = RowKind::toggle;
     bool selected = false;
     bool can_go_left = false, can_go_right = false;  // the arrows beside the value
     double fraction = 0.0;   // slider: 0..1
-    bool on = false;         // toggle: value 1
+    int number = 0;          // the value itself
   };
   struct Question {
     std::string text, yes, no;
@@ -66,7 +69,9 @@ struct View {
   std::vector<Item> items;
   std::string help;                  // of the selected row
   std::optional<Question> question;  // drawn over the rows
-  std::string hints;                 // the footer: what the buttons do
+  std::string subtitle;              // what is going on: the game is paused
+  std::string choose, change, leave; // what the buttons do, for the footer
+  Language language = Language::en_us;
 };
 
 class Menu {
@@ -76,6 +81,7 @@ public:
   Menu(std::vector<Row> rows, Language language);
 
   bool is_open() const { return open_; }
+  bool asking() const { return asking_; }
   void open();   // selects the first row; no question
   void close();
   void press(Key key);  // ignored while closed. Back closes the question, then the menu
@@ -83,6 +89,14 @@ public:
   // The mouse. `row` is an index of the view's items; both are ignored while closed, out of range or while a question is asked.
   void point_at(int row);
   void click(int row, bool on_left_arrow, bool on_right_arrow);  // selects it, then left, right or accept
+
+  // The mouse on a question's answer: chooses it, or gives it. Ignored while nothing is asked.
+  void point_at_answer(bool yes);
+  void answer(bool yes);
+
+  // The menu's own language, at once.
+  void set_language(Language language);
+  Language language() const { return language_; }
 
   // A value changed outside the menu (Alt+Enter changed fullscreen): shown, not applied. Unknown ids are ignored.
   void set_value(const std::string &id, int value);

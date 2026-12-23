@@ -410,6 +410,8 @@ void apply_menu_changes(Config &config, const gt4::menu_changes::Changes &change
   for (const auto &[id, value] : changes) {
     if (id == "fullscreen" || id == "camera_360" || id == "trigger_full_range") {
       if (value == "on" || value == "off") config.values[id] = value == "on" ? "1" : "0";
+    } else if (id == "language") {
+      if (value == "en-US" || value == "pt-BR") config.values["menu_language"] = value;
     } else if (id == "performance_hud") {
       if (value == "off") config.values.erase("hw_hud");
       if (value == "fps") config.values["hw_hud"] = "fps";

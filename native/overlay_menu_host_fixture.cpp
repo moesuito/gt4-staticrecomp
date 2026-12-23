@@ -1,5 +1,5 @@
 // MIT License. Copyright (c) 2026 João Alano and GT4Recomp contributors.
-// TASK-218: the menu held over a game that is not there: every port is a fake, the menu, the panel and the rows are the real ones.
+// TASK-218: the menu held over a game that is not there: every port is a fake, the menu, the scene and the rows are the real ones.
 #include "camera_360.hpp"
 #include "fov_adjust.hpp"
 #include "overlay_menu_host.hpp"
@@ -51,7 +51,7 @@ struct Game {
     ports.pump = [this] { return frames_until_window_closes != frames; };
     ports.read = [this] {
       ++frames;
-      check(frames < 5000, "the menu closed");
+      if (frames == 5000) check(false, "the menu closed by itself");
       if (frames >= 5000) host->menu().close();
       if (inputs.empty()) return Inputs{};
       const Inputs now = inputs.front();
@@ -60,14 +60,13 @@ struct Game {
     };
     ports.window_size = [this](int &w, int &h) { w = width; h = height; };
     ports.settle = [this] { event("settle"); };
-    ports.show = [this](const std::vector<std::uint32_t> &pixels, int w, int h) {
-      check(w > 0 && h > 0 && w <= width && h <= height, "the panel fits the window");
-      check(pixels.size() == static_cast<std::size_t>(w) * static_cast<std::size_t>(h), "the panel has its pixels");
-      event("show");
+    ports.show = [this](const Scene &scene) {
+      check(scene.shapes().size() < gt4::overlay::kMaxShapes, "the shapes fit the renderer's buffer");
+      if (events.back() != "repaint") event("show");
     };
     ports.hide = [this] { event("hide"); };
     ports.repaint = [this] { event("repaint"); };
-    ports.wait = [] {};
+    ports.wait = [] { return 1.0f / 60.0f; };
     ports.held = [this](bool held) { event(held ? "held" : "released"); };
     ports.may_open = [this] { return may_open; };
     ports.save = [this](const std::string &text) { saved = text; event("save"); return true; };
@@ -81,6 +80,8 @@ struct Game {
     controls.set_fullscreen = [this](bool on) { event(on ? "fullscreen" : "windowed"); };
     controls.force_strength = [] { return 1.0; };
     controls.set_force_strength = [](double) {};
+    controls.language = [] { return Language::pt_br; };
+    controls.set_language = [this](Language language) { host->menu().set_language(language); };
     controls.quit = [this] { event("quit"); frames_until_window_closes = frames; };
     return controls;
   }
@@ -157,9 +158,9 @@ void test_function_key() {
   Inputs pressed, released;
   pressed.toggle_key = true;
   game.host->filter({}, 0, true);
-  game.inputs = {pressed, pressed, pressed, released, released, pressed, released};
+  game.inputs = {pressed, pressed, pressed, released, released, pressed};  // and it stays down
   game.host->after_frame();
-  check(game.frames == 6, "F1 closes the menu when pressed again, not while still down");
+  check(game.frames >= 6 && game.frames < 30, "F1 closes the menu when pressed again, not while still down");
   game.host->filter({}, 0, true);
   game.host->after_frame();
   check(game.host->times_held() == 1, "the F1 that closed the menu does not open it again");
@@ -179,6 +180,11 @@ void test_changes() {
     check(saved == gt4::menu_changes::Changes{{"camera_360", "off"}, {"performance_hud", "fps"}}, "saved, with what an earlier session left");
     gt4::camera360::set_enabled(true);
   }
+  Game spoken;
+  spoken.press((down_to("language") + "lb").c_str());
+  spoken.open();
+  check(spoken.host->menu().language() == Language::en_us && gt4::menu_changes::from_text(spoken.saved).at("language") == "en-US", "the menu's language, at once and for the launcher");
+
   Game game;
   gt4::trigger_range::set_enabled(false);
   game.press((down_to("trigger_full_range") + "a").c_str());
@@ -216,16 +222,17 @@ void test_leaving() {
 
 void test_mouse() {
   Game game;
-  Panel panel(game.width, game.height);
+  Scene scene;
   Menu same(game_rows(game.controls()), Language::pt_br);
   same.open();
-  panel.draw(same.view());
+  scene.open();
+  scene.draw(same.view(), Buttons::xbox, game.width, game.height, 1.0f / 60.0f);
   const std::size_t row = down_to("fullscreen").size();
-  const Rect place = panel.places()[row].row;
+  const Rect place = scene.places()[row].row;
   Inputs away, over, click;
   away.mouse_button = true;  // down since before the menu opened: not a click
-  over.mouse_x = (game.width - panel.width()) / 2 + place.left + 4;
-  over.mouse_y = (game.height - panel.height()) / 2 + (place.top + place.bottom) / 2;
+  over.mouse_x = place.left + 4;
+  over.mouse_y = (place.top + place.bottom) / 2;
   click = over;
   click.mouse_button = true;
   game.inputs = {away, over, click, click, over};
@@ -233,7 +240,8 @@ void test_mouse() {
   back.keys[static_cast<std::size_t>(Key::back)] = true;
   game.inputs.push_back(back);
   game.open();
-  if (place.right > place.left) check(game.has("fullscreen") && !game.has("windowed"), "one click changes the row under the mouse once");
+  check(place.right > place.left, "the row is in sight");
+  check(game.has("fullscreen") && !game.has("windowed"), "one click changes the row under the mouse once");
 }
 
 void test_texts() {

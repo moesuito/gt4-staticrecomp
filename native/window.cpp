@@ -751,32 +751,38 @@ gt4::overlay_menu::Inputs read_menu_inputs() {
     return inputs;
   }
   const bool focused = GetForegroundWindow() == game_window;
+  const auto any_key = [&] { return std::find(inputs.keys.begin(), inputs.keys.end(), true) != inputs.keys.end(); };
   if (wheel_controller) {
     wheel_controller->prepare(focused, true);
     controller->set_excluded_devices(wheel_controller->owned_device_ids());
     const gt4::usb::DfpInput &wheel = wheel_controller->last_input();
     gt4::overlay_menu::add_wheel_keys(wheel.buttons, wheel.hat, inputs);
   }
+  gt4::overlay_menu::add_pad_keys(controller->poll(focused, 0), inputs);
+  // The wheel's buttons are named as the game's pad has them.
+  if (any_key()) inputs.buttons = controller->is_xbox_pad() ? gt4::overlay_menu::Buttons::xbox : gt4::overlay_menu::Buttons::playstation;
   const auto down = [](int virtual_key) { return (GetAsyncKeyState(virtual_key) & 0x8000) != 0; };
   constexpr struct { int virtual_key; Key key; } fixed_keys[] = {
       {VK_UP, Key::up},       {VK_DOWN, Key::down},   {VK_LEFT, Key::left},   {VK_RIGHT, Key::right},
       {VK_RETURN, Key::accept}, {VK_SPACE, Key::accept}, {VK_ESCAPE, Key::back}, {VK_BACK, Key::back}};
   // The keys the player bound to the pad work too, except the ones that already mean something here.
-  std::uint16_t buttons = 0;
+  PadState bound;
   if (focused) {
     const bool alt_held = down(VK_MENU);
+    const bool before = any_key();
     for (const auto &fixed : fixed_keys)
       if (down(fixed.virtual_key) && !(alt_held && fixed.virtual_key == VK_RETURN))
         inputs.keys[static_cast<std::size_t>(fixed.key)] = true;
     for (const auto &binding : keyboard_keys) {
       const bool taken = std::any_of(std::begin(fixed_keys), std::end(fixed_keys),
                                      [&](const auto &fixed) { return fixed.virtual_key == binding.virtual_key; });
-      if (!taken && down(binding.virtual_key)) buttons |= binding.button_mask;
+      if (!taken && down(binding.virtual_key)) bound.buttons |= binding.button_mask;
     }
+    gt4::overlay_menu::add_pad_keys(bound, inputs);
+    if (!before && any_key()) inputs.buttons = gt4::overlay_menu::Buttons::keyboard;
     inputs.toggle_key = menu_key_free && down(VK_F1);
     inputs.mouse_button = down(VK_LBUTTON);
   }
-  gt4::overlay_menu::add_pad_keys(controller->poll(focused, buttons), inputs);
   POINT point{};
   if (GetCursorPos(&point) && ScreenToClient(game_window, &point)) {
     inputs.mouse_x = point.x;
@@ -820,15 +826,19 @@ void hold_game(bool held) {
   std::fprintf(stderr, "[menu] closed at VBlank %llu\n", static_cast<unsigned long long>(input_vblank));
 }
 
-// One 60 Hz step of the held game.
-void wait_menu_frame() {
-  static std::int64_t next = 0;
-  const std::int64_t period = static_cast<std::int64_t>(frame_clock->frequency()) / 60, now = frame_clock->now();
+// One step of the held game: 60 a second, on a grid, so the menu moves evenly. The seconds since the last step.
+float wait_menu_frame() {
+  static std::int64_t next = 0, last = 0;
+  const std::int64_t frequency = static_cast<std::int64_t>(frame_clock->frequency()), period = frequency / 60, now = frame_clock->now();
   next = next + period < now || next > now + period ? now + period : next + period;
   frame_clock->wait_until(next);
+  const std::int64_t arrived = frame_clock->now();
+  const float seconds = static_cast<float>(std::min(arrived - last, frequency)) / static_cast<float>(frequency);
+  last = arrived;
   update_cursor();
   if (audio_output) audio_output->pump();  // what the game had already handed over
   gt4::achievements::while_held(game_window);
+  return seconds;
 }
 
 int starting_performance_display() {
@@ -859,6 +869,10 @@ void start_menu() {
   }
   controls.quit = [] { PostMessageW(game_window, WM_CLOSE, 0, 0); };
   controls.performance_display = starting_performance_display();
+  const bool windows_portuguese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
+  const menu::Language language = menu::menu_language(std::getenv("GT4_MENU_LANGUAGE"), windows_portuguese);
+  controls.language = [language] { return language; };
+  controls.set_language = [](menu::Language chosen) { menu_host->menu().set_language(chosen); };
 
   menu::Ports ports;
   ports.pump = pump_messages;
@@ -874,16 +888,14 @@ void start_menu() {
     gt4::mtvu::sync("menu");
 #endif
   };
-  ports.show = [](const std::vector<std::uint32_t> &pixels, int width, int height) { gt4::overlay::menu_surface().show(pixels, width, height); };
+  ports.show = [](const menu::Scene &scene) { gt4::overlay::menu_surface().show(scene.shapes(), scene.atlas()); };
   ports.hide = [] { gt4::overlay::menu_surface().hide(); };
   ports.repaint = gt4::gs_stream::repaint;
   ports.wait = wait_menu_frame;
   ports.held = hold_game;
   ports.may_open = gt4::achievements::may_hold;
   ports.save = save_menu_changes;
-  const bool windows_portuguese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
-  menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), menu::menu_language(std::getenv("GT4_MENU_LANGUAGE"), windows_portuguese),
-                                           std::move(ports));
+  menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), language, std::move(ports));
   if (std::ifstream earlier(menu_changes_file(), std::ios::binary); earlier)
     menu_host->keep(gt4::menu_changes::from_text(std::string(std::istreambuf_iterator<char>(earlier), std::istreambuf_iterator<char>())));
   gt4::gs_stream::set_after_vsync([] { menu_host->after_frame(); });

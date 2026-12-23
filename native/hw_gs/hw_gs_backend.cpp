@@ -19,7 +19,7 @@
 #include "hw_gs_vulkan_loader.hpp" // Vulkan names renamed to gt4_hw_*; pointers loaded at run time
 #include "../overlay_surface.hpp"
 #include "hud/hw_hud_layer.hpp"
-#include "hud/hw_panel_quad.hpp"
+#include "hud/hw_shape_layer.hpp"
 #include "writeback/hw_gs_vulkan_device_table.hpp"
 #include "writeback/hw_gs_present_scheduler.hpp"
 #include "writeback/hw_gs_writeback.hpp"
@@ -353,9 +353,9 @@ struct Backend::Impl {
   std::unique_ptr<gt4::hw::hud::Layer> hud_layer;
   std::mutex hud_present_mutex;  // hud_layer against note_present() of the presentation thread, when the menu replaces the layer
   // TASK-218: our own menu, over everything.
-  gt4::overlay::Surface::Picture menu_picture;
-  std::unique_ptr<gt4::hw::hud::PanelQuad> menu_quad;
-  bool menu_changed = false, menu_failed = false;
+  gt4::overlay::Surface::Frame menu_frame;
+  std::unique_ptr<gt4::hw::hud::ShapeLayer> menu_layer;
+  bool menu_failed = false;
 
   void make_hud_layer() {
     const char *scale = std::getenv("GT4_HW_SCALE");
@@ -384,15 +384,14 @@ struct Backend::Impl {
         }
       }
     }
-    if (gt4::overlay::menu_surface().update(menu_picture)) menu_changed = true;
-    if (!menu_picture.visible || menu_failed || !swapchain) return;
-    if (!menu_quad) menu_quad = std::make_unique<gt4::hw::hud::PanelQuad>(physical, device, frame_slots);
-    if (menu_quad->width() != menu_picture.width || menu_quad->height() != menu_picture.height) {
+    gt4::overlay::menu_surface().update(menu_frame);
+    if (!menu_frame.visible || menu_failed || !swapchain) return;
+    if (!menu_layer) menu_layer = std::make_unique<gt4::hw::hud::ShapeLayer>(physical, device, frame_slots);
+    if (menu_layer->must_wait(swapchain_format, extent)) {
       pacer_drain();
       device_wait_idle();
-      menu_changed = true;
     }
-    if (!menu_quad->prepare(swapchain_format, menu_picture.width, menu_picture.height)) fail_menu();
+    if (!menu_layer->prepare(swapchain_format, extent)) fail_menu();
   }
 
   void fail_menu() {
@@ -400,17 +399,12 @@ struct Backend::Impl {
     std::fprintf(stderr, "[menu] the menu could not be drawn; it stays hidden\n");
   }
 
-  void record_overlays(VkCommandBuffer cmd, std::uint32_t index) {
+  void record_overlays(VkCommandBuffer cmd, std::uint32_t index, const gt4::hw::hud::ShapeLayer::Picture &picture) {
     if (!present_transform.upright()) return;
     const std::uint32_t slot = static_cast<std::uint32_t>(submissions % frame_slots);
     if (hud_layer) hud_layer->record(cmd, slot, draw_images[index], swapchain_format, extent);
-    if (!menu_picture.visible || menu_failed || !menu_quad) return;
-    std::vector<gt4::hw::hud::PanelQuad::Rows> rows;
-    if (menu_changed) rows.push_back({0, menu_picture.height});
-    menu_changed = false;
-    const int left = std::max(0, (static_cast<int>(extent.width) - menu_picture.width) / 2);
-    const int top = std::max(0, (static_cast<int>(extent.height) - menu_picture.height) / 2);
-    if (!menu_quad->record(cmd, slot, draw_images[index], extent, menu_picture.pixels.data(), std::move(rows), left, top)) fail_menu();
+    if (!menu_frame.visible || menu_failed || !menu_layer) return;
+    if (!menu_layer->record(cmd, slot, draw_images[index], menu_frame, picture)) fail_menu();
   }
 
   // vkQueuePresentKHR with the log's id and times, counted as shown or failed (TASK-174).
@@ -528,7 +522,7 @@ struct Backend::Impl {
     device_wait_idle();
     frametime_close();
     hud_layer.reset();
-    menu_quad.reset();
+    menu_layer.reset();
     destroy_upload();
     renderer.reset();  // GPU drawer resources are released before the device
     destroy_swapchain();
@@ -637,7 +631,7 @@ struct Backend::Impl {
     if (!swapchain) return;
     frametime_drain();
     if (hud_layer) hud_layer->targets_gone();
-    if (menu_quad) menu_quad->targets_gone();
+    if (menu_layer) menu_layer->targets_gone();
     for (std::uint32_t i = 0; i < image_count; ++i) {
       if (render_finished[i]) vkDestroySemaphore(device, render_finished[i], nullptr);
       render_finished[i] = VK_NULL_HANDLE;
@@ -1281,7 +1275,7 @@ struct Backend::Impl {
       blit.dstOffsets[1] = {destination.x1, destination.y1, 1};
       gt4_hwd_vkCmdBlitImage(cmd, upload.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, draw_images[index],
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-      record_overlays(cmd, index);
+      record_overlays(cmd, index, {upload.image, level, lw, lh, destination.x0, destination.y0, destination.x1, destination.y1});
     });
   }
 

@@ -11,10 +11,22 @@ Start for one second on the controller, F1 on the keyboard; the race pauses whil
    stays in the menu's loop: it pumps the window's messages, reads the input, and asks the renderer for the same picture again.
    No guest instruction runs, so the race clock, the physics and the sound stay where they were, on every screen of both games.
    GT4's own pause is not used: it exists only in races and would change the game's state.
-3. **Drawing.** `Panel` draws the menu's `View` on the CPU when it changes; the CoreGS 2.0 HUD layer blends it over the picture.
-   GSdx draws in another process: there the shortcut does nothing yet and the log says so once.
+3. **Drawing.** `Scene` turns the menu's `View` and the time into a list of shapes (`native/overlay_shapes.hpp`): rounded boxes,
+   rings, letters and glass. CoreGS 2.0 draws the list as instanced quads (`hud/hw_shape_layer.*`, `menu_shapes.vert/.frag`) over the
+   picture, whose small blurred copy shows through the glass. So the menu moves at 60 a second at any resolution, and nothing is
+   made on the graphics card before it first opens. GSdx draws in another process: there the shortcut does nothing yet and the log
+   says so once.
 4. **Applying.** Each row changes the running game at once and is written to `game-changes.toml` (the feedback file of TASK-213),
    which the launcher merges when the game ends and at its next start. `game.ini` starts read it too.
+
+## How it looks (owner, 2026-12-22: "a prettier menu, with animations")
+
+- The launcher's colours and faces (Michroma, Roboto), a glass panel that slides in, rows that arrive one after the other.
+- The selection glides from row to row on a spring; switches, sliders and words follow their values.
+- A card beside the panel explains the selected setting with a small moving picture that follows the value: the camera going round
+  the car with the stick, or the stick as throttle and brake. Without room for the card, the help goes under the rows.
+- The footer names the buttons of the device used last: Xbox, PlayStation or keyboard. The mouse works too.
+- English and Portuguese, from the launcher or Windows, and changed in the menu itself.
 
 ## First rows
 
@@ -27,6 +39,7 @@ Start for one second on the controller, F1 on the keyboard; the race pauses whil
 | Force feedback strength (with a wheel) | 0 to 200% | `wheel.toml` |
 | Performance display | off, FPS, full | `performance_hud` |
 | Fullscreen | off, on | `fullscreen` |
+| Menu language | English, Português | `language` |
 | Quit game | action, asks first | |
 
 ## Files
@@ -34,9 +47,15 @@ Start for one second on the controller, F1 on the keyboard; the race pauses whil
 | File | Role |
 |---|---|
 | `native/overlay_menu.{hpp,cpp}` | rows, keys, questions, the shortcut, key repeat. No window, no renderer |
-| `native/overlay_menu_panel.{hpp,cpp}` | the picture of the menu |
+| `native/overlay_menu_scene.{hpp,cpp}`, `overlay_menu_pictures.cpp` | how it looks and moves; the small pictures |
+| `native/overlay_text.{hpp,cpp}`, `overlay_menu_fonts.rc` | the letters, drawn once by GDI into an atlas |
+| `native/overlay_menu_rows.{hpp,cpp}` | the rows of the running game |
+| `native/menu_changes.hpp` | `game-changes.toml` |
+| `native/hw_gs/hud/hw_shape_layer.{hpp,cpp}` | the shapes on the screen (Vulkan) |
 | `native/overlay_menu_host.{hpp,cpp}` | opening, holding the game, input, applying, saving |
-| `native/overlay_menu_fixture.cpp` | CTest `native_overlay_menu` |
+| `native/overlay_menu_fixture.cpp`, `_scene_fixture.cpp`, `_host_fixture.cpp` | CTest `native_overlay_menu`, `_scene`, `_host`; `overlay_menu_scene_fixture --pictures <folder>` writes the menu as pictures |
+
+`GT4_MENU_TEST=<vblank>:<keys>` opens the menu in a bench and presses keys (`u d l r a b`, a dot waits).
 
 ## Acceptance
 

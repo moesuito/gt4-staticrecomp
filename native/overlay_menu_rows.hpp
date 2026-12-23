@@ -18,6 +18,8 @@ struct GameControls {
   std::function<void(bool)> set_fullscreen;
   std::function<double()> force_strength;  // null: no wheel
   std::function<void(double)> set_force_strength;
+  std::function<Language()> language;
+  std::function<void(Language)> set_language;
   std::function<void()> quit;
   int performance_display = 0;  // overlay::kHudOff.. as the game started
 };

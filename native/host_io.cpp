@@ -317,6 +317,17 @@ void ControllerInput::rumble_sdl(std::uint16_t value) {
   rumble_sent_at_ = now;
 }
 
+bool ControllerInput::is_xbox_pad() const {
+  if (backend_ != gt4::pad::Backend::sdl) return true;
+  if (sdl_pad_ == nullptr) return false;  // a wheel alone: the game's own names
+  switch (SDL_GetGamepadType(sdl_pad_)) {
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5: return false;
+    default: return true;
+  }
+}
+
 void ControllerInput::stop() {
   if (backend_ == gt4::pad::Backend::sdl) {
     if (sdl_pad_ && motors_)

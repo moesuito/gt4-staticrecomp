@@ -7,13 +7,14 @@
 
 #include "menu_changes.hpp"
 #include "overlay_menu.hpp"
-#include "overlay_menu_panel.hpp"
+#include "overlay_menu_scene.hpp"
 #include "pad_mapping.hpp"
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +27,8 @@ struct Inputs {
   bool toggle_key = false;                    // F1
   int mouse_x = 0, mouse_y = 0;
   bool mouse_button = false;
+  // The device these keys came from; none when nothing is held.
+  std::optional<Buttons> buttons;
 };
 
 struct Ports {
@@ -33,15 +36,15 @@ struct Ports {
   std::function<bool()> pump;
   // Every input that drives the menu. Without focus: nothing held.
   std::function<Inputs()> read;
-  // The window's client size, for the panel.
+  // The window's client size.
   std::function<void(int &width, int &height)> window_size;
   // Everything the frame still owed is handed to the renderer (the VU1 worker's output). Once, before the first repaint.
   std::function<void()> settle;
-  std::function<void(const std::vector<std::uint32_t> &pixels, int width, int height)> show;
+  std::function<void(const Scene &scene)> show;
   std::function<void()> hide;
   std::function<void()> repaint;
-  // Waits for about one 60 Hz frame.
-  std::function<void()> wait;
+  // Waits for the next picture; returns the seconds since the last wait.
+  std::function<float()> wait;
   // The game is about to stop (true) or go on (false): rumble, forces, pacing.
   std::function<void(bool held)> held;
   // False refuses to open now (the achievements' hardcore rules).
@@ -100,10 +103,12 @@ public:
 
 private:
   void hold();
-  void mouse(const Inputs &inputs, const Panel &panel, int window_width, int window_height);
+  void mouse(const Inputs &inputs);
 
   Menu menu_;
+  Scene scene_;
   Ports ports_;
+  Buttons buttons_ = Buttons::keyboard;
   OpenGesture gesture_;
   KeyRepeat repeat_;
   bool wanted_ = false, toggle_was_down_ = false;

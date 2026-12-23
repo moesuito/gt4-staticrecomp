@@ -14,12 +14,12 @@ namespace {
 constexpr const char *kTitle = "GT4Recomp";
 
 struct Words {
-  const char *hints, *yes, *no, *on, *off;
+  const char *subtitle, *choose, *change, *leave, *yes, *no, *on, *off;
 };
 
 const Words &words_for(Language language) {
-  static const Words english{"D-pad choose    A change    B back", "Yes", "No", "On", "Off"};
-  static const Words portuguese{"Direcional escolhe    A muda    B volta", "Sim", "Não", "Ligado", "Desligado"};
+  static const Words english{"Game paused", "Choose", "Change", "Back", "Yes", "No", "On", "Off"};
+  static const Words portuguese{"Jogo pausado", "Escolher", "Alterar", "Voltar", "Sim", "Não", "Ligado", "Desligado"};
   return language == Language::pt_br ? portuguese : english;
 }
 
@@ -203,6 +203,24 @@ void Menu::click(int row, bool on_left_arrow, bool on_right_arrow) {
   }
 }
 
+void Menu::point_at_answer(bool yes) {
+  if (!open_ || !asking_ || yes_selected_ == yes) return;
+  yes_selected_ = yes;
+  ++revision_;
+}
+
+void Menu::answer(bool yes) {
+  if (!open_ || !asking_) return;
+  point_at_answer(yes);
+  press(Key::accept);
+}
+
+void Menu::set_language(Language language) {
+  if (language == language_) return;
+  language_ = language;
+  ++revision_;
+}
+
 void Menu::set_value(const std::string &id, int value) {
   for (Row &row : rows_) {
     if (row.id != id) continue;  // the first row with this id
@@ -217,18 +235,24 @@ View Menu::view() const {
   const Words &words = words_for(language_);
   View view;
   view.title = kTitle;
-  view.hints = words.hints;
+  view.subtitle = words.subtitle;
+  view.choose = words.choose;
+  view.change = words.change;
+  view.leave = words.leave;
+  view.language = language_;
   view.items.reserve(rows_.size());
   for (std::size_t i = 0; i < rows_.size(); ++i) {
     const Row &row = rows_[i];
     View::Item item;
+    item.id = row.id;
+    item.section = row.section.in(language_);
     item.label = row.label.in(language_);
+    item.number = row.value;
     item.kind = row.kind;
     item.selected = static_cast<int>(i) == selected_;
     switch (row.kind) {
       case RowKind::toggle:
-        item.on = row.value == 1;
-        item.value = row.values.empty() ? std::string(item.on ? words.on : words.off) : row.values[static_cast<std::size_t>(row.value)].in(language_);
+        item.value = row.values.empty() ? std::string(row.value == 1 ? words.on : words.off) : row.values[static_cast<std::size_t>(row.value)].in(language_);
         item.can_go_left = true;
         item.can_go_right = true;
         break;

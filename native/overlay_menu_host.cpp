@@ -108,43 +108,42 @@ void Host::hold() {
   ports_.held(true);
   ports_.settle();
   menu_.open();
+  scene_.open();
   repeat_.reset();
-  int width = 0, height = 0;
-  std::unique_ptr<Panel> panel;
-  std::uint64_t drawn = 0;
   bool window_there = true;
+  float seconds = 1.0f / 60.0f;
   mouse_was_down_ = true;  // a button already down is not a click
   mouse_x_ = mouse_y_ = -1;
-  while (menu_.is_open()) {
+  while (!scene_.gone()) {
     if (!ports_.pump()) {
       window_there = false;
       break;
     }
-    int now_width = 0, now_height = 0;
-    ports_.window_size(now_width, now_height);
-    if (now_width > 0 && now_height > 0 && (now_width != width || now_height != height)) {
-      width = now_width;
-      height = now_height;
-      panel = std::make_unique<Panel>(width, height);
-      drawn = 0;
-    }
+    int width = 0, height = 0;
+    ports_.window_size(width, height);
+    const bool visible = width > 0 && height > 0;  // not minimised
     const Inputs inputs = ports_.read();
-    bool down[KeyRepeat::kKeys];
-    for (int index = 0; index < KeyRepeat::kKeys; ++index) down[index] = inputs.keys[static_cast<std::size_t>(index)];
-    for (const Key pressed : repeat_.update(down)) menu_.press(pressed);
-    if (inputs.toggle_key && !toggle_was_down_) menu_.close();
-    toggle_was_down_ = inputs.toggle_key;
-    if (panel && menu_.is_open()) mouse(inputs, *panel, width, height);
-    if (!menu_.is_open()) break;
-    if (panel && drawn != menu_.revision()) {
-      panel->draw(menu_.view());
-      ports_.show(panel->pixels(), panel->width(), panel->height());
-      drawn = menu_.revision();
+    if (menu_.is_open()) {
+      if (inputs.buttons) buttons_ = *inputs.buttons;
+      bool down[KeyRepeat::kKeys];
+      for (int index = 0; index < KeyRepeat::kKeys; ++index) down[index] = inputs.keys[static_cast<std::size_t>(index)];
+      for (const Key pressed : repeat_.update(down)) menu_.press(pressed);
+      if (inputs.toggle_key && !toggle_was_down_) menu_.close();
+      if (visible && menu_.is_open()) mouse(inputs);
     }
-    ports_.repaint();
-    ports_.wait();
+    if (!menu_.is_open()) scene_.close();  // the picture goes out before the game goes on
+    toggle_was_down_ = inputs.toggle_key;
+    if (visible) {
+      scene_.draw(menu_.view(), buttons_, width, height, seconds);
+      ports_.show(scene_);
+      ports_.repaint();
+    } else if (!menu_.is_open()) {
+      break;
+    }
+    seconds = ports_.wait();
   }
   menu_.close();
+  scene_.close();
   ports_.hide();
   if (window_there) ports_.repaint();  // the picture without the menu, before the game goes on
   if (unsaved_) {
@@ -155,15 +154,25 @@ void Host::hold() {
   ports_.held(false);
 }
 
-void Host::mouse(const Inputs &inputs, const Panel &panel, int window_width, int window_height) {
-  const int x = inputs.mouse_x - (window_width - panel.width()) / 2, y = inputs.mouse_y - (window_height - panel.height()) / 2;
-  const bool moved = mouse_x_ != -1 && (inputs.mouse_x != mouse_x_ || inputs.mouse_y != mouse_y_);
-  mouse_x_ = inputs.mouse_x;
-  mouse_y_ = inputs.mouse_y;
+// The places are those of the last picture, which is what the player sees.
+void Host::mouse(const Inputs &inputs) {
+  const int x = inputs.mouse_x, y = inputs.mouse_y;
+  const bool moved = mouse_x_ != -1 && (x != mouse_x_ || y != mouse_y_);
+  mouse_x_ = x;
+  mouse_y_ = y;
   const bool clicked = inputs.mouse_button && !mouse_was_down_;
   mouse_was_down_ = inputs.mouse_button;
   if (!moved && !clicked) return;
-  const std::vector<Panel::ItemPlace> &places = panel.places();
+  if (menu_.asking()) {
+    const bool yes = scene_.yes_place().contains(x, y);
+    if (!yes && !scene_.no_place().contains(x, y)) return;
+    if (clicked)
+      menu_.answer(yes);
+    else
+      menu_.point_at_answer(yes);
+    return;
+  }
+  const std::vector<Scene::ItemPlace> &places = scene_.places();
   for (std::size_t row = 0; row < places.size(); ++row) {
     if (!places[row].row.contains(x, y)) continue;
     if (clicked)

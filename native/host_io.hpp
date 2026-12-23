@@ -50,6 +50,8 @@ public:
   void set_excluded_devices(std::vector<std::uint32_t> ids);
   void stop();
   gt4::pad::Backend backend() const { return backend_; }
+  // TASK-218: how the menu names the buttons: false for a pad of the PlayStation family.
+  bool is_xbox_pad() const;
 
 private:
   PadState poll_xinput(bool focused);
