@@ -3,9 +3,9 @@
 
 use gt4saves::SaveNames;
 #[allow(dead_code)]
-const GT4: SaveNames = SaveNames::new("BASCUS-97328GAMEDATA", "BASCUS-97328");
+const GT4: SaveNames = SaveNames::new("BASCUS-97328GAMEDATA", "BASCUS-97328", "Gran Turismo 4");
 #[allow(dead_code)]
-const SPEC2: SaveNames = SaveNames::new("BASCUS-97436GAMEDATA", "BASCUS-97436");
+const SPEC2: SaveNames = SaveNames::new("BASCUS-97436GAMEDATA", "BASCUS-97436", "Gran Turismo 4 Spec II");
 #[allow(dead_code)]
 const GT4_GAME_SAVE: &str = "BASCUS-97328GAMEDATA";
 use gt4saves::card::{Node, DirEntry, MODE_DIR_DEFAULT, MODE_FILE_DEFAULT};
@@ -162,6 +162,38 @@ fn backups_keep_only_the_newest_of_each_kind() {
     assert_eq!(lib.prune_backups().unwrap(), 0, "a second pass deletes nothing");
 }
 
+// `folder::export_item` moves an existing folder of the same name into `.replaced` beside it. A harvest replaces the
+// active save that way, so `Saves\Active\.replaced` grows by one full copy of the old save on every harvest, and
+// nothing removed them (the same defect the card backups had, owner 2026-11-03). They are copies of the active save
+// like the ones in `.backup`, so the same limit applies.
+#[test]
+fn replaced_copies_in_the_active_folder_keep_only_the_newest() {
+    use gt4saves::library::KEPT_ACTIVE_COPIES;
+    let root = scratch("prune-replaced");
+    let lib = Library::open(&root, GT4).unwrap();
+    let replaced = lib.active_dir().join(".replaced");
+    fs::create_dir_all(&replaced).unwrap();
+    let stamp = |minute: usize| format!("20261103-12{minute:02}00");
+    for minute in 0..14 {
+        fs::create_dir_all(replaced.join(format!("{GT4_GAME_SAVE}-{}", stamp(minute)))).unwrap();
+    }
+    fs::create_dir_all(replaced.join("kept by hand")).unwrap();
+
+    let deleted = lib.prune_backups().unwrap();
+    assert_eq!(deleted, 14 - KEPT_ACTIVE_COPIES);
+    let names = |dir: &PathBuf| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let left = names(&replaced);
+    assert_eq!(left.len(), KEPT_ACTIVE_COPIES + 1, "the newest copies and the unrelated folder stay");
+    assert!(left.contains(&"kept by hand".to_string()));
+    assert!(!left.contains(&format!("{GT4_GAME_SAVE}-{}", stamp(3))), "the oldest copies go");
+    assert!(left.contains(&format!("{GT4_GAME_SAVE}-{}", stamp(4))));
+    assert_eq!(lib.prune_backups().unwrap(), 0, "a second pass deletes nothing");
+}
+
 #[test]
 fn writing_a_card_image_prunes_old_backups() {
     use gt4saves::library::KEPT_CARD_BACKUPS;
@@ -303,4 +335,18 @@ fn library_refuses_unknown_names() {
     let lib = Library::open(&scratch("unknown"), GT4).unwrap();
     assert!(matches!(lib.export_psu("Save 09"), Err(gt4saves::LibraryError::NotFound(_))));
     assert!(matches!(lib.activate_slot("Save 09"), Err(gt4saves::LibraryError::NotFound(_))));
+}
+
+// The slot id only grows, so the Saves page reaches `Save 100` after `Save 99`: the folder names then sort wrong as
+// text ("Save 100" before "Save 11"). The library lists them by slot number instead.
+#[test]
+fn slots_are_listed_in_slot_number_order_past_a_hundred() {
+    assert_eq!(slot_name(100), "Save 100");
+    let lib = Library::open(&scratch("slot-order"), GT4).unwrap();
+    let expected: Vec<String> = (1..=101).map(slot_name).collect();
+    // Created newest first, so the folder listing order is not the answer.
+    for slot in expected.iter().rev() {
+        fs::create_dir_all(lib.slot_dir(slot).join(GT4_GAME_SAVE)).unwrap();
+    }
+    assert_eq!(lib.slots().unwrap(), expected);
 }

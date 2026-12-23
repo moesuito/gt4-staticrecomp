@@ -336,8 +336,9 @@
     function lacks(list, ids) {
       return ids.every(function (id) { return list.indexOf(id) < 0; });
     }
-    var both = ["renderer", "render_scale", "monitor", "resolution", "fullscreen", "vsync", "fxaa", "performance_mode"];
-    var gsdxOnly = ["graphics_api", "cas_mode", "cas_sharpness", "perf_overlay"];
+    var both = ["renderer", "render_scale", "monitor", "resolution", "fullscreen", "vsync", "fxaa", "effect_flares"];
+    var gsdxOnly = ["graphics_api", "cas_mode", "cas_sharpness", "perf_overlay", "blending", "hw_download_mode"];
+    var coregsOnly = ["frame_rate", "coregs_sharpening", "effect_road_sheen", "effect_targets"];
     await setHash("#/settings/about");
     await setHash("#/settings/graphics");
     await wait(200);
@@ -347,15 +348,15 @@
         return switches.every(function (item) { return list.indexOf(menu) < list.indexOf(item); });
       });
     }
-    check("GSdx shows its Graphics menus above its switches", menusAbove(gsdx, ["renderer", "render_scale", "graphics_api", "cas_mode"], ["performance_mode", "fxaa"]), gsdx.join("|"));
-    check("GSdx shows its rows and no FSR1", holds(gsdx, both) && holds(gsdx, gsdxOnly) && lacks(gsdx, ["frame_rate", "coregs_sharpening"]), gsdx.join("|"));
+    check("GSdx shows its Graphics menus above its switches", menusAbove(gsdx, ["renderer", "render_scale", "graphics_api", "cas_mode"], ["effect_flares", "fxaa"]), gsdx.join("|"));
+    check("GSdx shows its rows and no FSR1", holds(gsdx, both) && holds(gsdx, gsdxOnly) && lacks(gsdx, coregsOnly), gsdx.join("|"));
     await GT4.backend.call("set_setting", { id: "renderer", value: "coregs20" });
     await setHash("#/settings/about");
     await setHash("#/settings/graphics");
     await wait(200);
     var coregs = shown();
-    check("CoreGS 2.0 shows its Graphics menus above its switches", menusAbove(coregs, ["renderer", "render_scale", "frame_rate", "coregs_sharpening"], ["performance_mode", "fxaa"]), coregs.join("|"));
-    check("CoreGS 2.0 shows FSR1 and no API, CAS or overlay", holds(coregs, both) && holds(coregs, ["frame_rate", "coregs_sharpening"]) && lacks(coregs, gsdxOnly), coregs.join("|"));
+    check("CoreGS 2.0 shows its Graphics menus above its switches", menusAbove(coregs, ["renderer", "render_scale", "frame_rate", "coregs_sharpening"], ["effect_flares", "fxaa"]), coregs.join("|"));
+    check("CoreGS 2.0 shows FSR1 and no API, CAS or overlay", holds(coregs, both) && holds(coregs, coregsOnly) && lacks(coregs, gsdxOnly), coregs.join("|"));
     // TASK-175: the Performance HUD is a three-way choice (Off, FPS only, Full), Off by default, in the Advanced section.
     function hudNode() { return document.querySelector(".selector[data-setting=\"performance_hud\"]"); }
     var hudWords = ["off", "fps", "full"].map(function (value) { return T("choice.performance_hud." + value); });
@@ -537,7 +538,7 @@
     await wait(200);
     check("A on a DS2 button opens the rebind overlay", !!document.querySelector(".modal.is-capture") && GT4.capturing === true, "capturing " + GT4.capturing);
     check("the overlay names the button", new RegExp(T("controls.button.square")).test((document.querySelector(".modal.is-capture h3") || {}).textContent || ""), "no title");
-    check("the rebind footer shows only B Cancel", footerText() === "BCancel", footerText());
+    check("the rebind footer shows only B Cancel", footerText() === "B" + T("common.cancel"), footerText());
     press("Escape");
     await wait(200);
     check("Esc cancels the rebind and closes the overlay", !document.querySelector(".modal.is-capture") && GT4.capturing === false, "capturing " + GT4.capturing);
@@ -1007,6 +1008,161 @@
     check("the rows that went out are gone after the animation", document.querySelectorAll(".row-departing").length === 0, "left behind");
     await GT4.backend.call("set_setting", { id: "renderer", value: renderer });
     await setHash("#/settings/general");
+    await setHash("#/settings/graphics");
+  }
+
+  // TASK-193 (owner, 2026-11-06): an option row changes only through its arrows with a mouse or a finger. A click on the
+  // row's label or on its value does nothing; the left arrow steps back and the right arrow forward. The keyboard and the
+  // pad keep stepping forward on A and left/right, and the arrows got a bigger invisible hit area.
+  function pointerClick(node) {
+    var box = node.getBoundingClientRect();
+    var where = {
+      bubbles: true, cancelable: true, detail: 1, view: root,
+      clientX: Math.round(box.left + box.width / 2), clientY: Math.round(box.top + box.height / 2)
+    };
+    node.dispatchEvent(new MouseEvent("mousedown", where));
+    node.dispatchEvent(new MouseEvent("mouseup", where));
+    node.dispatchEvent(new MouseEvent("click", where));
+  }
+
+  function rowNode(id) {
+    return document.querySelector(".row[data-row=\"" + id + "\"]");
+  }
+
+  // The hit area the stylesheet gives the arrows: the base rule and the (pointer: coarse) rule of css/app.css.
+  function arrowHitFromRules(coarse) {
+    var found = "";
+    function walk(rules) {
+      Array.prototype.forEach.call(rules || [], function (rule) {
+        if (rule.cssRules && rule.media) {
+          var matches = rule.media.mediaText.indexOf("pointer: coarse") >= 0;
+          if (matches === coarse) {
+            walk(rule.cssRules);
+          }
+          return;
+        }
+        if (!rule.selectorText || rule.selectorText.indexOf(".selector-arrow") < 0 || !rule.style) {
+          return;
+        }
+        var hit = rule.style.getPropertyValue("--selector-arrow-hit");
+        if (hit) {
+          found = hit.trim();
+        }
+      });
+    }
+    Array.prototype.forEach.call(document.styleSheets, function (sheet) {
+      try {
+        walk(sheet.cssRules);
+      } catch (err) {
+        // a stylesheet from another origin: nothing to read
+      }
+    });
+    return found;
+  }
+
+  async function optionPointerChecks() {
+    await setHash("#/settings/graphics");
+    await wait(300);
+    var vsync = selectorNode("vsync");
+    check("a dropdown row is on Graphics for the pointer checks", !!vsync, "no vsync row");
+    if (!vsync) {
+      return;
+    }
+    var first = selectorText("vsync");
+    var firstValue = GT4.settingsModel.findRow(await GT4.backend.call("get_settings_table"), "vsync").current;
+    pointerClick(rowNode("vsync").querySelector(".k > span"));
+    await wait(200);
+    check("a click on the row's label does not change the value", selectorText("vsync") === first, selectorText("vsync") + " after the label click");
+    pointerClick(vsync.querySelector(".selector-value:not(.is-leaving)"));
+    await wait(200);
+    check("a click on the row's value does not change the value", selectorText("vsync") === first, selectorText("vsync") + " after the value click");
+    var tableAfterBody = GT4.settingsModel.findRow(await GT4.backend.call("get_settings_table"), "vsync");
+    check("the row body click writes nothing", !!tableAfterBody && String(tableAfterBody.current) === String(firstValue), tableAfterBody ? String(tableAfterBody.current) : "no row");
+
+    var arrows = vsync.querySelectorAll(".selector-arrow");
+    pointerClick(arrows[0]);
+    await wait(200);
+    var back = selectorText("vsync");
+    check("the left arrow steps back", back !== first, back + " (was " + first + ")");
+    pointerClick(arrows[1]);
+    await wait(200);
+    check("the right arrow steps forward again", selectorText("vsync") === first, selectorText("vsync"));
+
+    // The hit area: 32 x 32 px with a mouse, 44 x 44 px with a finger, drawn on the same 24 px glyph box.
+    var leftBox = arrows[0].getBoundingClientRect();
+    var rightBox = arrows[1].getBoundingClientRect();
+    check("each arrow has a 32 x 32 px hit area with a mouse",
+      Math.round(leftBox.width) >= 32 && Math.round(leftBox.height) >= 32 && Math.round(rightBox.width) >= 32 && Math.round(rightBox.height) >= 32,
+      Math.round(leftBox.width) + "x" + Math.round(leftBox.height) + " and " + Math.round(rightBox.width) + "x" + Math.round(rightBox.height));
+    check("a finger gets a 44 x 44 px hit area (the coarse rule)", arrowHitFromRules(true) === "44px" && arrowHitFromRules(false) === "32px",
+      "coarse " + arrowHitFromRules(true) + ", fine " + arrowHitFromRules(false));
+    var windowBox = vsync.querySelector(".selector-window").getBoundingClientRect();
+    var middleLeft = windowBox.left + windowBox.width / 3;
+    var middleRight = windowBox.right - windowBox.width / 3;
+    var leftReach = leftBox.right > middleLeft && leftBox.right < middleRight;
+    var rightReach = rightBox.left > middleLeft && rightBox.left < middleRight;
+    check("the arrows do not reach the middle of the value", !leftReach && !rightReach,
+      "left reaches " + Math.round(leftBox.right - windowBox.left) + " of " + Math.round(windowBox.width) + ", right from " + Math.round(rightBox.left - windowBox.left));
+    var glyph = arrows[0].querySelector("svg").getBoundingClientRect();
+    check("the arrow glyph stays where it was: centred in the drawn 24 px box",
+      Math.abs((glyph.left + glyph.width / 2) - (vsync.getBoundingClientRect().left + 12)) < 0.6,
+      "glyph centre " + (glyph.left + glyph.width / 2) + ", box centre " + (vsync.getBoundingClientRect().left + 12));
+
+    // The keyboard and the pad keep their behaviour: left and right step, A goes forward.
+    vsync.focus({ preventScroll: true });
+    press("ArrowRight");
+    await wait(200);
+    check("right on a focused row still steps it", selectorText("vsync") !== first, selectorText("vsync"));
+    press("ArrowLeft");
+    await wait(200);
+    check("left on a focused row still steps it back", selectorText("vsync") === first, selectorText("vsync"));
+    GT4.nav.activate();
+    await wait(200);
+    check("A on a focused row still goes to the next value", selectorText("vsync") !== first, selectorText("vsync"));
+    pointerClick(arrows[0]);
+    await wait(200);
+    check("the arrow puts the value back after the pad step", selectorText("vsync") === first, selectorText("vsync"));
+
+    // A toggle row follows the same pointer rule.
+    var toggle = selectorNode("fxaa");
+    check("a toggle row is on Graphics for the pointer checks", !!toggle, "no fxaa row");
+    if (toggle) {
+      var toggleFirst = selectorText("fxaa");
+      pointerClick(rowNode("fxaa").querySelector(".k > span"));
+      await wait(200);
+      check("a click on a toggle row's label does not change it", selectorText("fxaa") === toggleFirst, selectorText("fxaa"));
+      pointerClick(rowNode("fxaa").querySelector(".selector-value:not(.is-leaving)"));
+      await wait(250);
+      check("a click on a toggle row's value does not change it", selectorText("fxaa") === toggleFirst, selectorText("fxaa"));
+      var toggleArrows = toggle.querySelectorAll(".selector-arrow");
+      pointerClick(toggleArrows[0]);
+      await wait(250);
+      check("a toggle row's left arrow steps it", selectorText("fxaa") !== toggleFirst, selectorText("fxaa"));
+      pointerClick(toggle.querySelectorAll(".selector-arrow")[1]);
+      await wait(250);
+      check("a toggle row's right arrow steps it back", selectorText("fxaa") === toggleFirst, selectorText("fxaa"));
+    }
+
+    // The Wheel page's own cards use the same control.
+    await setHash("#/settings/wheel");
+    await wait(400);
+    var wheelToggle = selectorNode("wheel-ffb-enabled");
+    check("the force feedback card has an option row", !!wheelToggle, "no wheel-ffb-enabled row");
+    if (wheelToggle) {
+      var wheelFirst = selectorText("wheel-ffb-enabled");
+      pointerClick(rowNode("wheel-ffb-enabled").querySelector(".k > span"));
+      await wait(250);
+      check("a click on a Wheel card's row label does not change it", selectorText("wheel-ffb-enabled") === wheelFirst, selectorText("wheel-ffb-enabled"));
+      pointerClick(wheelToggle.querySelector(".selector-value:not(.is-leaving)"));
+      await wait(250);
+      check("a click on a Wheel card's row value does not change it", selectorText("wheel-ffb-enabled") === wheelFirst, selectorText("wheel-ffb-enabled"));
+      pointerClick(wheelToggle.querySelectorAll(".selector-arrow")[0]);
+      await wait(300);
+      check("a Wheel card's row steps through its arrows", selectorText("wheel-ffb-enabled") !== wheelFirst, selectorText("wheel-ffb-enabled"));
+      pointerClick(selectorNode("wheel-ffb-enabled").querySelectorAll(".selector-arrow")[1]);
+      await wait(300);
+      check("a Wheel card's row steps back through its arrows", selectorText("wheel-ffb-enabled") === wheelFirst, selectorText("wheel-ffb-enabled"));
+    }
     await setHash("#/settings/graphics");
   }
 
@@ -1829,8 +1985,10 @@
 
   async function wheelChecks() {
     // A still G27 for the live checks: +90 degrees (a fifth of the travel), the accelerator at 60%, button 1 down.
+    // The G27 layout of the shipped preset (TASK-189): axis 0 the wheel, 1 the accelerator, 2 the brake, 4 the clutch;
+    // button 17 (index 17) is Cross.
     GT4.devWheelLive = function () {
-      return { devices: [{ id: 11, guid: "030000006d0400009bc2000000000000", axes: [6554, 32767, Math.round(32767 - 0.6 * 65535), 32767], pressed: [0], hats: [0] }] };
+      return { devices: [{ id: 11, guid: "030000006d0400009bc2000000000000", axes: [6554, Math.round(32767 - 0.6 * 65535), 32767, 32767, 32767], pressed: [17], hats: [0] }] };
     };
     await setHash("#/settings/wheel");
     await wait(500);
@@ -1841,6 +1999,14 @@
     check("the Wheel footer offers Bind, Clear and Set up", footerText().indexOf(T("wheel.hint.bind")) >= 0 && footerText().indexOf(T("wheel.hint.clear")) >= 0 &&
       footerText().indexOf(T("wheel.hint.setup")) >= 0, footerText());
     check("the panel shows the steering with its rotation", wheelCardName() === T("wheel.steering") && !!document.querySelector("input[data-setting=\"wheel-rotation\"]"), wheelCardName());
+    check("the 'Your wheel' card is gone (TASK-189)", !document.querySelector(".wh-device") && !document.querySelector(".wh-device-name"), "still there");
+    check("the badge says Connected without the USB ID", (document.querySelector(".cx-status-sub") || {}).textContent === T("wheel.status_connected"),
+      (document.querySelector(".cx-status-sub") || {}).textContent);
+    check("the page says which preset was applied", (document.querySelector(".wh-preset-notice") || {}).textContent === T("wheel.preset_applied", { name: "Logitech G27" }),
+      (document.querySelector(".wh-preset-notice") || {}).textContent);
+    check("there is no 'Racing wheel in the game' switch", !document.querySelector("[data-setting=\"wheel-enabled\"]") && !document.querySelector(".wh-enabled"), "switch found");
+    var rotationTip = document.querySelector(".row[data-row=\"wheel-rotation\"] .info .tip");
+    check("the 900-degree advice is the Rotation row's tooltip", !!rotationTip && rotationTip.textContent.indexOf("900") >= 0, rotationTip ? rotationTip.textContent : "none");
 
     // The wheel turns at its real angle and the pedals show what the game gets.
     var turning = document.querySelector(".wheel-svg .wh-turning");
@@ -1870,11 +2036,34 @@
     await wait(200);
     check("A on a chip opens the bind overlay", !!document.querySelector(".modal.is-capture") && GT4.capturing === true, "capturing " + GT4.capturing);
     check("the overlay names the control", ((document.querySelector(".modal.is-capture h3") || {}).textContent || "").indexOf(T("wheel.control.cross")) >= 0, "title");
-    check("the bind footer shows only B Cancel", footerText() === "B" + T("common.cancel"), footerText());
+    check("the overlay says which game action it sets", ((document.querySelector(".cx-capture .wh-prompt") || {}).textContent || "") ===
+      T("wheel.prompt.button", { control: T("wheel.control.cross") }) &&
+      ((document.querySelector(".cx-capture-foot") || {}).textContent || "") === T("wheel.map_hint"),
+      (document.querySelector(".cx-capture .wh-prompt") || {}).textContent);
+    check("the bind footer offers B Cancel and Y Clear", footerText() === "B" + T("common.cancel") + "|" + "Y" + T("wheel.hint.clear"), footerText());
     press("Escape");
     await wait(200);
     check("Esc cancels the bind and closes the overlay", !document.querySelector(".modal.is-capture") && GT4.capturing === false, "capturing " + GT4.capturing);
     check("after a cancel, focus is back on the chip", wheelFocused() === "cross", "focus " + wheelFocused());
+
+    // TASK-189: one click on a control of the drawing opens the same popup; its Clear removes the control.
+    var crossChipNode = document.querySelector(".wh-item[data-control=\"cross\"] .chip-text");
+    if (crossChipNode) {
+      var box = crossChipNode.getBoundingClientRect();
+      crossChipNode.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 }));
+      await wait(250);
+    }
+    check("one click on a chip opens the capture popup", !!document.querySelector(".modal.is-capture") && GT4.capturing === true, "capturing " + GT4.capturing);
+    var clearInPopup = Array.prototype.filter.call(document.querySelectorAll(".modal.is-capture .modal-actions button"), function (button) {
+      return button.textContent === T("wheel.clear");
+    })[0];
+    check("the popup offers Clear", !!clearInPopup, "no Clear");
+    if (clearInPopup) {
+      clearInPopup.click();
+      await wait(300);
+    }
+    check("Clear in the popup unbinds the control", (await wheelConfig()).buttons.cross.length === 0 && !document.querySelector(".modal.is-capture"),
+      JSON.stringify((await wheelConfig()).buttons.cross));
 
     // Y clears Cross; A binds it again (the mock answers button 1).
     GT4.hooks.y();
@@ -1914,6 +2103,20 @@
     await GT4.backend.call("set_wheel_setting", { key: "steering.rotation_degrees", value: 900 });
 
     // Force feedback: the test plays and lists the effects; the last game's line says Received.
+    // TASK-194: the centring spring row (Off by default, Follow the game) and the damper floor at 0%.
+    check("the force feedback card has a centring spring row, Off by default",
+      !!document.querySelector("[data-setting=\"wheel-ffb-centering\"]") &&
+        selectorText("wheel-ffb-centering") === T("wheel.ffb.centering_off") && (await wheelConfig()).ffb.centering_spring === false,
+      document.querySelector("[data-setting=\"wheel-ffb-centering\"]") ? selectorText("wheel-ffb-centering") : "no row");
+    check("the damping starts at 0%", (await wheelConfig()).ffb.damper === 0, String((await wheelConfig()).ffb.damper));
+    if (document.querySelector("[data-setting=\"wheel-ffb-centering\"]")) {
+      await stepSelector("wheel-ffb-centering", 1);
+      check("the centring spring steps to Follow the game and is written", (await wheelConfig()).ffb.centering_spring === true &&
+        selectorText("wheel-ffb-centering") === T("wheel.ffb.centering_game"), JSON.stringify((await wheelConfig()).ffb));
+      await stepSelector("wheel-ffb-centering", -1);
+      check("and back to Off", (await wheelConfig()).ffb.centering_spring === false &&
+        selectorText("wheel-ffb-centering") === T("wheel.ffb.centering_off"), JSON.stringify((await wheelConfig()).ffb));
+    }
     var test = document.querySelector(".wh-test");
     check("the force test is enabled while the game is not running", !!test && !test.disabled, "disabled");
     if (test) {
@@ -1922,6 +2125,9 @@
     }
     check("the force test reports the effects it found", ((document.querySelector(".wh-test-result") || {}).textContent || "").indexOf(T("wheel.effect.constant")) >= 0, (document.querySelector(".wh-test-result") || {}).textContent);
     check("the last game's force feedback reads Received", (document.querySelector(".wh-received-v") || {}).textContent === T("wheel.received.yes"), (document.querySelector(".wh-received-v") || {}).textContent);
+    check("the last game's line is shown when the game reported it", !!document.querySelector(".wh-received") && !document.querySelector(".wh-received").hidden, "hidden");
+    check("the force feedback result is one compact line", !!document.querySelector(".wh-test-result") &&
+      document.querySelector(".wh-test-result").className.indexOf("wh-test-result") === 0, document.querySelector(".wh-test-result") ? document.querySelector(".wh-test-result").className : "none");
 
     // The wizard, from the intro to the summary: every step answered by the mock, the wheel turned on at the end.
     await GT4.backend.call("set_wheel_setting", { key: "wheel.enabled", value: false });
@@ -1952,7 +2158,8 @@
       after.brake.source === "axis:3" && after.clutch.source === "axis:1" && JSON.stringify(after.buttons.r2) === "[\"btn:4\"]" &&
       JSON.stringify(after.buttons.dpad_left) === "[\"hat:0:left\"]", JSON.stringify(after.buttons));
     check("turning left read negative: the steering is not reversed", after.steering.invert === false, String(after.steering.invert));
-    check("the wizard turned the wheel on", after.enabled === true, String(after.enabled));
+    check("the wizard leaves the on/off to Play (no switch on the page)", after.enabled === false &&
+      !document.querySelector("[data-setting=\"wheel-enabled\"]"), String(after.enabled));
     var done = Array.prototype.filter.call(document.querySelectorAll(".modal button"), function (button) { return button.textContent === T("wheel.wizard.done"); })[0];
     if (done) {
       done.click();
@@ -1982,6 +2189,186 @@
     await wait(200);
     check("B returns Wheel to the tab list", sideStepOk("wheel"), sideDetail());
     delete GT4.devWheelLive;
+  }
+
+  // TASK-199 (owner, 2026-11-06: the next row's text showed through an open info card). A Settings row's entrance
+  // animation leaves a transform on the row, which makes every row its own stacking context: the card of a row could
+  // never paint above the rows after it. The card is now drawn in one layer on the body (.popover-layer, ui.js), so an
+  // open card is the top element at its centre and at its four corners, on any page, in either language and at any
+  // window size, and it never leaves the window.
+  function cardWrongPoints(tip) {
+    var box = tip.getBoundingClientRect();
+    var points = {
+      "the centre": [box.left + box.width / 2, box.top + box.height / 2],
+      "the top left": [box.left + 3, box.top + 3],
+      "the top right": [box.right - 3, box.top + 3],
+      "the bottom left": [box.left + 3, box.bottom - 3],
+      "the bottom right": [box.right - 3, box.bottom - 3]
+    };
+    var wrong = [];
+    Object.keys(points).forEach(function (name) {
+      var hit = document.elementFromPoint(points[name][0], points[name][1]);
+      if (!hit || !tip.contains(hit)) {
+        wrong.push(name + " is " + (hit ? (hit.className || hit.tagName) : "nothing"));
+      }
+    });
+    return wrong;
+  }
+
+  function cardInWindow(tip) {
+    var box = tip.getBoundingClientRect();
+    return box.left >= 0 && box.top >= 0 && box.right <= root.innerWidth && box.bottom <= root.innerHeight;
+  }
+
+  function shownCard() {
+    return document.querySelector(".popover-layer .tip.is-shown");
+  }
+
+  // Opens the card of one row's "i" with a click, and returns it. A row out of view is scrolled to the middle first; a
+  // row already in view keeps its place, so a row near the bottom edge is checked where it is.
+  async function openCard(rowId) {
+    var row = document.querySelector(".row[data-row=\"" + rowId + "\"]");
+    var info = row && row.querySelector(".info");
+    if (!info) {
+      return null;
+    }
+    var box = info.getBoundingClientRect();
+    if (box.top < 8 || box.bottom > root.innerHeight - 8) {
+      info.scrollIntoView({ block: "center" });
+      await wait(80);
+    }
+    info.click();
+    await wait(80);
+    return shownCard();
+  }
+
+  // Opens the card of an "i" that is not inside a settings row (the Controls and Wheel headers).
+  function openCardFrom(info) {
+    info.click();
+    return shownCard();
+  }
+
+  async function cardRowChecks(rowId, name) {
+    var tip = await openCard(rowId);
+    var wrong = tip ? cardWrongPoints(tip) : ["no card"];
+    check("the card of " + name + " is the top element at its centre and at its four corners", !!tip && wrong.length === 0, wrong.join("; "));
+    check("the card of " + name + " stays inside the window", !!tip && cardInWindow(tip),
+      tip ? JSON.stringify([Math.round(tip.getBoundingClientRect().left), Math.round(tip.getBoundingClientRect().top)]) : "no card");
+    var row = document.querySelector(".row[data-row=\"" + rowId + "\"]");
+    if (row) {
+      row.querySelector(".info").click();
+      await wait(60);
+    }
+  }
+
+  async function tipLayerChecks() {
+    await setHash("#/settings/graphics");
+    await wait(500);
+    var content = document.querySelector(".stage .content");
+
+    // The owner's own row: the card of Sun glare and light flares opens over the textures line that follows it.
+    var tip = await openCard("effect_flares");
+    check("an open info card is drawn in the layer on the body, not inside its row",
+      !!tip && !document.querySelector(".row .tip.is-shown"), tip ? tip.parentElement.className : "no card");
+    var wrong = tip ? cardWrongPoints(tip) : ["no card"];
+    check("the Sun glare and light flares card is the top element at its centre and at its four corners", !!tip && wrong.length === 0, wrong.join("; "));
+    var note = document.querySelector(".stage .content .note.textures-path");
+    var box = tip ? tip.getBoundingClientRect() : null;
+    var noteBox = note ? note.getBoundingClientRect() : null;
+    var overlaps = !!box && !!noteBox && box.left < noteBox.right && box.right > noteBox.left && box.top < noteBox.bottom && box.bottom > noteBox.top;
+    var overNote = null;
+    if (overlaps) {
+      var x = (Math.max(box.left, noteBox.left) + Math.min(box.right, noteBox.right)) / 2;
+      var y = (Math.max(box.top, noteBox.top) + Math.min(box.bottom, noteBox.bottom)) / 2;
+      overNote = document.elementFromPoint(x, y);
+    }
+    check("the textures line that follows the row draws under the card, not through it",
+      overlaps && !!overNote && tip.contains(overNote), (overNote ? (overNote.className || overNote.tagName) : "no overlap") + ", overlaps " + overlaps);
+    check("the card stays inside the window", !!tip && cardInWindow(tip), tip ? JSON.stringify([Math.round(box.left), Math.round(box.top), Math.round(box.width), Math.round(box.height)]) : "no card");
+    var flaresInfo = document.querySelector(".row[data-row=\"effect_flares\"] .info");
+
+    // A second click closes it, puts it back under its "i" and empties the layer.
+    if (flaresInfo) {
+      flaresInfo.click();
+      await wait(60);
+    }
+    check("a second click closes the card and puts it back under its i",
+      !shownCard() && !!flaresInfo && !!flaresInfo.querySelector(".tip") && flaresInfo.getAttribute("aria-expanded") === "false",
+      flaresInfo ? flaresInfo.getAttribute("aria-expanded") + " / " + shownCard() : "no i");
+
+    // A tap outside closes it.
+    await openCard("effect_flares");
+    content.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    await wait(60);
+    check("a tap outside closes the card", !shownCard(), shownCard() ? "still open" : "");
+
+    // A tap on the card itself closes it, as it did before (the tap reached the button then).
+    var tapTip = await openCard("fxaa");
+    if (tapTip) {
+      var tapBox = tapTip.getBoundingClientRect();
+      var inCard = document.elementFromPoint(tapBox.left + tapBox.width / 2, tapBox.top + tapBox.height / 2);
+      if (inCard) {
+        inCard.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+      await wait(60);
+    }
+    check("a tap on the card itself closes it", !!tapTip && !shownCard(), tapTip ? "still open" : "no card");
+
+    // One more row in the middle and the first row of the page.
+    await cardRowChecks("monitor", "Monitor");
+    await cardRowChecks("fxaa", "Anti-aliasing");
+
+    // The last row of the page, with the window scrolled to the end: the card slides up and stays inside the window.
+    content.scrollTop = content.scrollHeight;
+    await wait(120);
+    await cardRowChecks("launcher_gpu", "the last row");
+
+    // Keys and pad: the focused "i" shows its card, and a mouse press hides it again.
+    var monitorInfo = document.querySelector(".row[data-row=\"monitor\"] .info");
+    content.scrollTop = 0;
+    await wait(120);
+    if (document.activeElement && document.activeElement.blur) {
+      document.activeElement.blur();
+    }
+    press("ArrowDown");
+    await wait(60);
+    if (document.activeElement && document.activeElement.blur) {
+      document.activeElement.blur();
+    }
+    if (monitorInfo) {
+      monitorInfo.focus();
+      await wait(80);
+    }
+    var focusTip = shownCard();
+    var focusWrong = focusTip ? cardWrongPoints(focusTip) : ["no card"];
+    check("with a keyboard or a pad, the focused i shows its card on top", !!focusTip && focusWrong.length === 0, focusWrong.join("; "));
+    content.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    await wait(80);
+    check("a mouse press hides the card again", !shownCard(), shownCard() ? "still open" : "");
+
+    // The same layer covers the header cards of the Controls and the Wheel pages.
+    await setHash("#/settings/controls");
+    await wait(400);
+    var controlsInfo = document.querySelector(".cx-head .info");
+    var controlsTip = controlsInfo ? openCardFrom(controlsInfo) : null;
+    check("the Controls page's card is the top element at its centre and at its four corners",
+      !!controlsTip && cardWrongPoints(controlsTip).length === 0, controlsTip ? cardWrongPoints(controlsTip).join("; ") : "no card");
+    if (controlsInfo) {
+      controlsInfo.click();
+      await wait(60);
+    }
+    await setHash("#/settings/wheel");
+    await wait(400);
+    var wheelInfo = document.querySelector(".cx-head .info");
+    var wheelTip = wheelInfo ? openCardFrom(wheelInfo) : null;
+    check("the Wheel page's card is the top element at its centre and at its four corners",
+      !!wheelTip && cardWrongPoints(wheelTip).length === 0, wheelTip ? cardWrongPoints(wheelTip).join("; ") : "no card");
+    if (wheelInfo) {
+      wheelInfo.click();
+      await wait(60);
+    }
+    await setHash("#/settings/general");
+    await wait(200);
   }
 
   async function run() {
@@ -2022,6 +2409,12 @@
       await advancedSectionChecks();
       await controlsChecks();
       await wheelChecks();
+      // The pointer rule of the option rows, after the wheel page's own checks (a wheel setting written here clears the
+      // mock's "preset applied by itself" notice those checks read).
+      await optionPointerChecks();
+      // TASK-199: an open info card draw above everything, on every page (after the Wheel checks, which leave the tab
+      // list and the settings state in their own shape).
+      await tipLayerChecks();
       await gamesChecks();
       await achievementsChecks();
       await shaderWindowChecks();

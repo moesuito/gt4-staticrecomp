@@ -50,4 +50,10 @@ void configure_from_environment() {
 
 bool enabled() { return g_enabled; }
 
+bool set_enabled(bool on) {
+  if (on && !active_addresses().complete()) return false;
+  g_enabled = on;
+  return true;
+}
+
 }  // namespace gt4::camera360

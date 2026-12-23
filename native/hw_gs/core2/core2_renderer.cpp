@@ -912,7 +912,16 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     }();
     const bool presentResample_ = std::getenv("GT4_CORE2_PRESENT_FILTER") == nullptr ||
                                   std::strcmp(std::getenv("GT4_CORE2_PRESENT_FILTER"), "bilinear") != 0;
-    const float rcasSharpness_ = std::getenv("GT4_CORE2_FSR_SHARPNESS") != nullptr
+    // TASK-182 R8: the deinterlaced frame's display merge writes this field's history image directly, so neither of the
+    // two full-display copies the deinterlace used to record is needed (on since rc18; GT4_CORE2_DEINT_FIELD_COMPOSE=0 is
+    // the old order, the A/B reference).
+    const bool deintFieldCompose_ = std::getenv("GT4_CORE2_DEINT_FIELD_COMPOSE") == nullptr ||
+                                    std::strcmp(std::getenv("GT4_CORE2_DEINT_FIELD_COMPOSE"), "0") != 0;
+    // TASK-182 step 2c: the adaptive deinterlace skips its motion tests where the words it has already loaded decide
+    // the saved word. Exact; on since rc18, GT4_CORE2_DEINT_SKIP_DECISION=0 is the full test path (A/B).
+    const bool deintSkipDecision_ = std::getenv("GT4_CORE2_DEINT_SKIP_DECISION") == nullptr ||
+                                    std::strcmp(std::getenv("GT4_CORE2_DEINT_SKIP_DECISION"), "0") != 0;
+    float rcasSharpness_ = std::getenv("GT4_CORE2_FSR_SHARPNESS") != nullptr
                                      ? std::exp2(-std::max(0.0f, static_cast<float>(std::atof(std::getenv("GT4_CORE2_FSR_SHARPNESS")))))
                                      : 0.0f;
     static constexpr std::size_t kNoTargetSlot = static_cast<std::size_t>(-1);
@@ -958,6 +967,9 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     DeinterlaceHistory deinterlace_;
     // A second compose in the same VBlank (a dump next to the present) returns the first, so the history moves once.
     std::uint64_t composedVblank_ = ~std::uint64_t{0};
+    // TASK-182 R8 (GT4_CORE2_DEINT_FIELD_COMPOSE=1): the display image holds the last deinterlaced output (no merge
+    // wrote it since), so the deinterlace can read `previous_output` from it instead of a copied image.
+    bool displayHoldsLastOutput_ = false;
     writeback::GpuFrame lastFrame_;
 
     std::vector<Target> targets_;
@@ -1020,7 +1032,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     };
     std::map<std::array<std::uint32_t, 7>, DelayedDownload> delayed_;
     // IN-497: GT4_CORE2_EFFECTS_1X=0 or 1 overrides the default, on in Performance Mode (see CreateTarget).
-    const bool effectTargets1x_ = std::getenv("GT4_CORE2_EFFECTS_1X") != nullptr
+    bool effectTargets1x_ = std::getenv("GT4_CORE2_EFFECTS_1X") != nullptr
                                       ? std::strcmp(std::getenv("GT4_CORE2_EFFECTS_1X"), "0") != 0
                                       : std::getenv("GT4_CORE2_PERFORMANCE") != nullptr && std::strcmp(std::getenv("GT4_CORE2_PERFORMANCE"), "0") != 0;
     const bool performance_ = std::getenv("GT4_CORE2_PERFORMANCE") != nullptr &&
@@ -1031,9 +1043,15 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // IN-441 (performance mode, as rc7's TASK-117 does for the PCSX2 GS): GT4's night race reads back its light flare
     // visibility table, a 64 x 8 PSMCT32 rectangle (2048 bytes), once per frame; the VU1 scales every light flare and the
     // sun glare by its entry. Answered as zeros, without a readback, the game draws none of them: no GPU wait for the
-    // table and no flare draws. GT4_GS_HIDE_FLARES=0/1 overrides the performance mode default (the same switch as rc7's).
-    const bool hideFlares_ = std::getenv("GT4_GS_HIDE_FLARES") != nullptr
+    // table and no flare draws.
+    // TASK-186 (owner, 2026-11-06): Performance Mode is now a set of independent effect toggles. This one hides the sun
+    // glare and the light flares; they share the one table, so they cannot be split (the VU1 scales both by it).
+    // GT4_CORE2_PERF_FLARES=1 turns them off; the older GT4_GS_HIDE_FLARES says the same and wins (it is the A/B and the
+    // switch the GSdx path has used since TASK-117); GT4_CORE2_PERFORMANCE=1 still turns every item off.
+    bool hideFlares_ = std::getenv("GT4_GS_HIDE_FLARES") != nullptr
                                  ? std::strcmp(std::getenv("GT4_GS_HIDE_FLARES"), "0") != 0
+                             : std::getenv("GT4_CORE2_PERF_FLARES") != nullptr
+                                 ? std::strcmp(std::getenv("GT4_CORE2_PERF_FLARES"), "0") != 0
                                  : performance_;
     bool zeroRead_ = false;  // the pending LOCAL->HOST read is a hidden flare table: its bytes are zeros
     const char *readbackReason_ = "other";  // diagnostics (GT4_CORE2_READBACK_TRACE): why the next readback runs
@@ -1274,7 +1292,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // from memory), and the load reads GS memory alone, under no drawn target (no readback and no GPU load, IN-408 and
     // IN-417, which keep one GPU CLUT state). Texture replacement looks a texture up by its one palette: no segments.
     bool PaletteSegmentAllowed(const clut::Tex0Write &write, const Batch &pending) const {
-        if (!paletteSegments_ || replacementLoader_) return false;
+        if (!paletteSegments_ || Replacing()) return false;
         const std::uint64_t tex0 = pending.state.ctx.tex0;
         if (GpuPaletteKey(static_cast<std::uint32_t>(tex0::Psm(tex0)), static_cast<std::uint32_t>(tex0::Cpsm(tex0)),
                           static_cast<std::uint32_t>(tex0::Csa(tex0))) != 0) {
@@ -1316,7 +1334,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         return textured && batch.cls == PrimClass::Sprite && tex0::Psm(batch.state.ctx.tex0) == 0x13u;
     }
     SegmentRoute RoutePaletteSegments(const Batch &batch) {
-        if (!replacementLoader_) {
+        if (!Replacing()) {
             if (!ToneShape(batch) || (!toneActive_ && ShuffleSource(batch) == nullptr)) return SegmentRoute::Whole;
             bool anyShape = false;
             const std::uint32_t segments = PaletteSegmentCount(batch);
@@ -2491,7 +2509,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         std::string error;
         // IN-497: Performance Mode: the small effect targets stay at 1x in a scaled picture, like a lower shadow or
         // reflection resolution in a modern game (reflections, glow reductions; the picture's own target is wider).
-        const ImageId image = gpu_.CreateImage(width, height, !(effectTargets1x_ && width <= 256u), error);
+        const ImageId image = gpu_.CreateImage(width, height, ScaledTarget(width), error);
         if (image == kNoImage) {
             Fail(error);
             return nullptr;
@@ -2518,6 +2536,32 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         stats.targetsCreated++;
         SeedFromRecentUploads(*slot);
         return slot;
+    }
+
+    // TASK-222: whether a target of this native width is drawn at the internal scale (IN-497: the small effect targets may not be).
+    bool ScaledTarget(std::uint32_t width) const { return !(effectTargets1x_ && width <= 256u); }
+
+    // TASK-222: every target at the scale it would be made with now, with its picture. A larger scale may not hold the native size of
+    // a target (the device's largest image): that content goes to memory and the target is made again when it is drawn.
+    bool RescaleTargets(std::string &error) {
+        const std::uint32_t side = gpu_.MaxNativeSide();
+        for (const Target &t : targets_) {
+            if (!t.alive || (t.width <= side && t.height <= side)) continue;
+            if (!ReadbackAll()) return false;
+            break;
+        }
+        for (Target &t : targets_) {
+            if (!t.alive) continue;
+            if (t.width > side || t.height > side) {
+                const RecentUpload kept{BufferView{t.view.basePointer, t.view.bufferWidth, ReadbackPsm(t)}, t.valid, TargetSpan(t, t.valid), drawCounter_};
+                DestroyTarget(t);
+                if (!kept.rect.Empty()) recentUploads_.push_back(kept);
+                continue;
+            }
+            if (!gpu_.RescaleImage(t.image, ScaledTarget(t.width) ? scale_ : 1u, error)) return false;
+            ++t.imageChanges;
+        }
+        return true;
     }
 
     // IN-509: on George V Paris GT4 draws a 256 x 256 Z target at BP 0 every second VBlank, after drawing the same memory
@@ -4186,6 +4230,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         const memory::LocalMemory &local_;
     };
     std::unique_ptr<ReplacementLoader> replacementLoader_;
+    bool replacementOn_ = true;  // TASK-222: off keeps the packs loaded and draws the game's own textures
+    bool Replacing() const { return replacementLoader_ && (replacementOn_ || textureDumps_); }
     hw_gs_replace::ReplacementIndex replacementIndex_;
     bool replacementSync_ = false;
     bool textureDumps_ = false;
@@ -4209,6 +4255,24 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     std::uint64_t replacementWaitedUs_ = 0;  // this VBlank
     bool replacementTrace_ = false;
 
+    // TASK-222: the player's packs on or off in a running game; `folder` is where they are.
+    void SetReplacement(bool on, const std::filesystem::path &folder) {
+        replacementOn_ = on;
+        if (!on || stats.replacementFiles != 0 || folder.empty()) return;
+        ScanReplacements(folder);
+        if (stats.replacementFiles != 0 && !replacementLoader_) replacementLoader_ = std::make_unique<ReplacementLoader>();
+        replacementLookups_.clear();  // the misses of before
+        replacementByContent_.clear();
+    }
+
+    void ScanReplacements(const std::filesystem::path &folder) {
+        hw_gs_replace::UnsupportedArchiveReader archives;
+        const hw_gs_replace::ScanReport report = replacementIndex_.ScanFormatPFolder(folder, archives);
+        std::fprintf(stderr, "[core2] texture replacement: %zu files registered, %zu duplicates, %zu other names\n",
+                     report.filesRegistered, report.duplicatesIgnored, report.unparsedNames);
+        stats.replacementFiles = report.filesRegistered;
+    }
+
     void StartTextureReplacement() {
         // Read as Windows holds them: in the narrow form an accented folder is in the ANSI code page, not UTF-8.
         const wchar_t *root = _wgetenv(L"GT4_HW_TEXTURES");
@@ -4223,13 +4287,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                               : static_cast<std::uint64_t>(gpu_.Integrated() ? 512 : 1536) << 20;
         const std::filesystem::path folder =
             root != nullptr && *root != 0 ? std::filesystem::path(root) : std::filesystem::path{};
-        if (!folder.empty()) {
-            hw_gs_replace::UnsupportedArchiveReader archives;
-            const hw_gs_replace::ScanReport report = replacementIndex_.ScanFormatPFolder(folder, archives);
-            std::fprintf(stderr, "[core2] texture replacement: %zu files registered, %zu duplicates, %zu other names\n",
-                         report.filesRegistered, report.duplicatesIgnored, report.unparsedNames);
-            stats.replacementFiles = report.filesRegistered;
-        }
+        if (!folder.empty()) ScanReplacements(folder);
         if (textureDumps_) {
             const wchar_t *dumpDir = _wgetenv(L"GT4_HW_TEXTURE_DUMP_DIR");
             textureDumpDir_ = dumpDir != nullptr ? std::filesystem::path(dumpDir)
@@ -4350,7 +4408,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     const ReplacedTexture *FindReplacement(const Batch &batch, const writeback::BatchTranslation &t) {
         namespace rp = hw_gs_replace;
         lastLookupName_.clear();
-        if (!replacementLoader_ || !t.glmTexture) {
+        if (!Replacing() || !t.glmTexture) {
             lastLookupName_ = "(not a memory texture)";
             return nullptr;
         }
@@ -5029,6 +5087,15 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             namespace gf = gpu::gpufield;
             const bool frameUntouched = draw.texture == draw.frame && draw.texture != draw.depth &&
                                         t.state.fields[gf::Fbmsk] == 0xFFFFFFFFu;
+            // TASK-182 step 2a: the two ways a self-sampled batch needs no copy (the oracle's D3 path 2 and IN-495), counted
+            // for the sync trace. Only the copy path below ever reaches Gpu::Draw as `selfCopy`.
+            if (selfCopy_ && (draw.texture == draw.frame || draw.texture == draw.depth)) {
+                if (frameUntouched) {
+                    gpu_.NoteSelfSampleNoCopy(Gpu::SelfSampleNoCopy::FrameUntouched);
+                } else if (Intersect(textureFootprint_, t.rect).Empty()) {
+                    gpu_.NoteSelfSampleNoCopy(Gpu::SelfSampleNoCopy::Disjoint);
+                }
+            }
             if (selfCopy_ && !frameUntouched && (draw.texture == draw.frame || draw.texture == draw.depth) &&
                 !Intersect(textureFootprint_, t.rect).Empty()) {
                 const PixelRect copy = Intersect(textureFootprint_,
@@ -5182,8 +5249,13 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             ScopedUs timer(clock_, &PhaseTimes::draw);
             drawn = gpu_.Draw(draw, error);
             stats.specialisedBatches = gpu_.Stats().specialisedBatches;
+            stats.uberBatches = gpu_.Stats().uberBatches;
+            stats.specPipelines = gpu_.Stats().specPipelines;
+            stats.specDeferred = gpu_.Stats().specDeferred;
+            stats.specDeferredBatches = gpu_.Stats().specDeferredBatches;
             stats.computeFills = gpu_.Stats().computeFills;
             stats.selfCopies = gpu_.Stats().selfCopies;
+            stats.selfCopyDraws = gpu_.Stats().selfCopyDraws;
         }
         if (!drawn) {
             Fail(error);
@@ -5506,9 +5578,10 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         return true;
     }
 
-    // 13.4 at scale (IN-405): the old core's history rules around Gpu::Deinterlace.
-    bool DeinterlaceGpu(display::DeinterlaceMode mode, int vblankField, std::uint32_t width, std::uint32_t height,
-                        std::string &error) {
+    // 13.4 at scale (IN-405): the old core's history rules around Gpu::Deinterlace. The step is planned before the
+    // display merge, because with GT4_CORE2_DEINT_FIELD_COMPOSE=1 the merge writes this field's history image directly.
+    void PlanDeinterlace(display::DeinterlaceMode mode, int vblankField, std::uint32_t width, std::uint32_t height,
+                         gpu::GpuDrawer::DeinterlaceStep &step) {
         DeinterlaceHistory &h = deinterlace_;
         if (h.width != width || h.height != height) {
             h.Clear();
@@ -5516,11 +5589,11 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             h.height = height;
         }
         const int rowParity = (vblankField ^ (settings_.bottomFieldFirst ? 1 : 0)) & 1;
-        gpu::GpuDrawer::DeinterlaceStep step;
         step.width = width;
         step.height = height;
         step.rowParity = static_cast<std::uint32_t>(rowParity);
         step.field = static_cast<std::uint32_t>(vblankField & 1);
+        step.skipDeadDecision = deintSkipDecision_ ? 1u : 0u;
         // IN-386: one output row per algorithm row (the reference); GT4_HW_DEINTERLACE_ROWS=native: one native row.
         const bool nativeRows = std::getenv("GT4_HW_DEINTERLACE_ROWS") != nullptr &&
                                        std::strcmp(std::getenv("GT4_HW_DEINTERLACE_ROWS"), "native") == 0;
@@ -5571,11 +5644,15 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 break;
             }
         }
-        if (!gpu_.Deinterlace(step, error)) return false;
+    }
+
+    bool RunDeinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, bool fieldComposed, std::string &error) {
+        if (!gpu_.Deinterlace(step, fieldComposed, error)) return false;
+        DeinterlaceHistory &h = deinterlace_;
         if (step.mode >= 5) {
-            h.valid[current] = true;  // only the adaptive mode keeps a field history
-            h.parity[current] = rowParity;
-            h.age[current] = ++h.clock;
+            h.valid[step.current] = true;  // only the adaptive mode keeps a field history
+            h.parity[step.current] = static_cast<int>(step.rowParity);
+            h.age[step.current] = ++h.clock;
             h.output = true;
         }
         if (step.mode == 2 || step.mode == 3) h.woven = true;
@@ -5839,7 +5916,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                          words[3], words[4], words[5], replace3d_ ? 1 : 0);
         }
         const ImageId source = replace3d_ ? kNoImage : present.image;
-        if (!gpu_.Compose(words, source, kNoImage, outWidth, outHeight, error)) {
+        displayHoldsLastOutput_ = false;  // TASK-182 R8: this writes the display image, not a deinterlace field
+        if (!gpu_.Compose(words, source, kNoImage, outWidth, outHeight, false, error)) {
             Fail(error);
             return false;
         }
@@ -6140,10 +6218,44 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             words[26 + i] = c.display_height;
         }
         std::string error;
-        bool composed = gpu_.Compose(words, sources[0], sources[1], outWidth, outHeight, error);
+        // TASK-182 R8: the merge of a deinterlaced frame is written straight into this field's history image, so the
+        // copy of the composed display into the history and the copy of the deinterlaced display into a separate
+        // "last output" image both disappear (Gpu::PrepareDeinterlace and Gpu::Deinterlace with fieldComposed). The one
+        // case the new order cannot serve is the kernel's fallback to the last output of an earlier field (no history
+        // entry of the opposite parity, `haveOutput`): the display image is that output only while every VBlank since
+        // the last deinterlace composed into a field. Such a VBlank takes the old order instead, so the result stays
+        // bit-identical; with alternating fields and a history cleared on a size change it does not arise (Hyp).
+        gpu::GpuDrawer::DeinterlaceStep step;
+        bool fieldComposed = false;
+        if (interlaced && deinterlace) {
+            PlanDeinterlace(effective, vblankField, outWidth, outHeight, step);
+            const bool needsLastOutput = step.previousOther >= gpu::kGpuDeinterlaceHistory && step.haveOutput;
+            fieldComposed = deintFieldCompose_ && !needsLastOutput;
+            if (fieldComposed) {
+                if (!gpu_.PrepareDeinterlace(step, error)) {
+                    Fail(error);
+                    return false;
+                }
+            }
+        }
+        // TASK-182 R8: a merge that writes the display image ends the "the display is the last deinterlaced output"
+        // state. While it lasts the deinterlace reads `previous_output` from the display; otherwise the old order's
+        // output image has to hold that output, so it is copied once here (a transition frame: 480i -> 480p, or the
+        // kernel's rare `previousOther >= 4` fallback above).
+        if (deintFieldCompose_ && displayHoldsLastOutput_ && !fieldComposed) {
+            if (!gpu_.SnapshotLastOutput(error)) {
+                Fail(error);
+                return false;
+            }
+            displayHoldsLastOutput_ = false;
+        }
+        bool composed = gpu_.Compose(words, sources[0], sources[1], outWidth, outHeight, fieldComposed, error);
         if (composed && interlaced) {
             if (offsetRows != 0) counters.interlaceOffsetFrames++;
-            if (deinterlace) composed = DeinterlaceGpu(effective, vblankField, outWidth, outHeight, error);
+            if (deinterlace) {
+                composed = RunDeinterlace(step, fieldComposed, error);
+                if (composed) displayHoldsLastOutput_ = true;
+            }
         }
         const bool fxaa = composed && fxaa_;
         if (fxaa) composed = gpu_.Fxaa(outWidth, outHeight, error);  // IN-376
@@ -6206,7 +6318,7 @@ namespace {
 
 // The [core2] session line (replay summary, game log every 600 VBlanks).
 void PrintCore2Stats(const Core2Counters &c, const Core2GpuStats &g, std::uint64_t vblanks,
-                     const std::string &barrierReport, const clut::ClutUnit &clut) {
+                     const std::string &barrierReport, const std::string &syncReport, const clut::ClutUnit &clut) {
     std::fprintf(stderr,
                  "[core2] vblank=%llu targets created=%llu aged=%llu replaced=%llu grown=%llu textures targets=%llu "
                  "memory=%llu cache_hits=%llu decodes=%llu dirty=%llu dirty_px=%llu readbacks=%llu "
@@ -6245,7 +6357,7 @@ void PrintCore2Stats(const Core2Counters &c, const Core2GpuStats &g, std::uint64
                  (unsigned long long)c.paletteSegmentToneRefusals);
     // Diagnostics: GT4_CORE2_BARRIER_TRACE=1 adds the cumulative full barriers by command and hazard.
     static const bool barrierTrace = std::getenv("GT4_CORE2_BARRIER_TRACE") != nullptr;
-    if (barrierTrace) std::fprintf(stderr, "[core2] barriers by reason%s\n", barrierReport.c_str());
+    if (barrierTrace) std::fprintf(stderr, "[core2] barriers by reason%s\n%s", barrierReport.c_str(), syncReport.c_str());
     if (c.replacementFiles != 0 || c.replacementDumps != 0) {
         std::fprintf(stderr,
                      "[core2] texture replacement files=%llu keys=%llu requests=%llu loads=%llu failed=%llu hits=%llu "
@@ -6256,17 +6368,19 @@ void PrintCore2Stats(const Core2Counters &c, const Core2GpuStats &g, std::uint64
                      (unsigned long long)c.replacementLate, (unsigned long long)c.replacementMemoryPalettes, static_cast<double>(c.replacementWaitUs) / 1000.0,
                      static_cast<double>(c.replacementBytes) / (1024.0 * 1024.0), (unsigned long long)c.replacementDumps);
     }
-    // IN-437: specialised pipelines (batches with their own variant, with the uber one while it compiled).
+    // IN-437: specialised pipelines (batches with their own variant, with the uber one while it compiled). TASK-204:
+    // variants this session deferred to the next prepare, and the uber batches they caused.
     std::fprintf(stderr,
                  "[core2] specialised pipelines=%llu states=%llu batches=%llu uber_batches=%llu compile_ms=%.1f "
-                 "compile_max_ms=%.1f failures=%llu rop_batches=%llu delayed_downloads=%llu hidden_flare_tables=%llu compute_fills=%llu "
+                 "compile_max_ms=%.1f failures=%llu deferred=%llu deferred_uber_batches=%llu rop_batches=%llu delayed_downloads=%llu hidden_flare_tables=%llu compute_fills=%llu "
                  "fill_mpx=%.1f unchanged_uploads=%llu stale_by upload=%llu readback=%llu delayed=%llu move=%llu whole=%llu "
                  "block_hits=%llu clut_memo hits=%llu reads=%llu uploads_replayed=%llu (%.0f MiB) whole_clears=%llu plain_batches=%llu road_sheens_skipped=%llu sheens_early=%llu "
                  "depth_into_colour=%llu (%.1f Mpx)\n",
                  (unsigned long long)g.specPipelines, (unsigned long long)g.specRequested,
                  (unsigned long long)g.specialisedBatches, (unsigned long long)g.uberBatches,
                  static_cast<double>(g.specCompileNs) / 1.0e6, static_cast<double>(g.specCompileMaxNs) / 1.0e6,
-                 (unsigned long long)g.specFailures, (unsigned long long)g.ropBatches, (unsigned long long)c.delayedDownloads,
+                 (unsigned long long)g.specFailures, (unsigned long long)g.specDeferred,
+                 (unsigned long long)g.specDeferredBatches, (unsigned long long)g.ropBatches, (unsigned long long)c.delayedDownloads,
                  (unsigned long long)c.hiddenFlareTables, (unsigned long long)g.computeFills,
                  static_cast<double>(g.fillPixels) / 1.0e6, (unsigned long long)c.unchangedUploads,
                  (unsigned long long)c.staleBy[0], (unsigned long long)c.staleBy[1], (unsigned long long)c.staleBy[2],
@@ -6302,7 +6416,7 @@ void PrintSplitStats(const Core2Counters &c, const Core2GpuStats &g) {
 
 Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 Renderer::~Renderer() {
-    PrintCore2Stats(impl_->stats, impl_->gpu_.Stats(), impl_->vblanks_, impl_->gpu_.BarrierReport(), impl_->frontEnd_.Clut());
+    PrintCore2Stats(impl_->stats, impl_->gpu_.Stats(), impl_->vblanks_, impl_->gpu_.BarrierReport(), impl_->gpu_.SyncReport(impl_->vblanks_), impl_->frontEnd_.Clut());
     PrintSplitStats(impl_->stats, impl_->gpu_.Stats());
 }
 
@@ -6314,8 +6428,44 @@ void Renderer::SetScale(std::uint32_t scale, float shift) {
 
 std::uint32_t Renderer::Scale() const { return impl_->scale_; }
 
-bool Renderer::PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error) {
-    return impl_->gpu_.PrepareShaders(progress, error);
+// TASK-222. Nothing is drawn meanwhile: the game is held between two frames.
+bool Renderer::ApplyGraphics(const gt4::live::Graphics &wanted, float shift) {
+    Impl &s = *impl_;
+    s.frontEnd_.FlushBatch(FlushReason::VBlank);
+    s.hideFlares_ = !wanted.flares;
+    s.gpu_.SetRoadSheenSkipped(!wanted.road_sheen);
+    s.fxaa_ = wanted.fxaa;
+    s.rcasSharpness_ = wanted.sharpening == 0 ? 0.0f : std::exp2(-static_cast<float>(std::atof(gt4::live::kSharpeningStops[wanted.sharpening])));
+    const wchar_t *folder = _wgetenv(L"GT4_MENU_TEXTURES");
+    s.SetReplacement(wanted.textures, folder != nullptr ? std::filesystem::path(folder) : std::filesystem::path());
+
+    const std::uint32_t scale = static_cast<std::uint32_t>(std::max(wanted.scale, 1));
+    const bool newScale = scale != s.scale_, newEffects = s.effectTargets1x_ == wanted.full_effect_targets;
+    s.effectTargets1x_ = !wanted.full_effect_targets;
+    std::string error;
+    if (newScale || newEffects) {
+        const std::uint32_t before = s.scale_;
+        const float shiftBefore = s.shift_;
+        const auto change = [&](std::uint32_t to, float toShift) {
+            if (to != s.scale_ && !s.gpu_.ChangeScale(to, toShift, error)) return false;
+            SetScale(to, toShift);
+            return s.RescaleTargets(error);
+        };
+        if (!change(scale, shift)) {
+            // Most likely the card's memory: back to what fitted.
+            std::fprintf(stderr, "[core2] scale %u did not fit (%s); back to %u\n", scale, error.c_str(), before);
+            if (!change(before, shiftBefore)) s.Fail(error);
+        }
+        s.deinterlace_.Clear();
+        s.displayHoldsLastOutput_ = false;  // the display image has another size now
+    }
+    s.composedVblank_ = ~std::uint64_t{0};  // the next compose is a new one, with these settings
+    return s.scale_ == scale && !s.failed_;
+}
+
+bool Renderer::PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
+                              std::size_t *recorded, std::size_t *added, std::uint32_t atScale, const std::atomic<bool> *stop) {
+    return impl_->gpu_.PrepareShaders(progress, error, recorded, added, atScale, stop);
 }
 
 bool Renderer::Init(const gpu::VulkanHandles &handles, std::string &error) {
@@ -6327,10 +6477,13 @@ bool Renderer::Init(const gpu::VulkanHandles &handles, std::string &error) {
         impl_->textureBudget_ = impl_->gpu_.Integrated() ? kTextureCacheBytesIntegrated : kTextureCacheBytes;
     }
     impl_->StartTextureReplacement();
-    if (impl_->delayedDownloads_ || impl_->hideFlares_) {
-        std::fprintf(stderr, "[core2] performance mode (decision 0073): delayed downloads %s, flares hidden %s\n",
-                     impl_->delayedDownloads_ ? "on" : "off", impl_->hideFlares_ ? "on" : "off");
-    }
+    // TASK-186: the effect toggles this session took, one per item (Performance Mode is no bundle any more).
+    // `on` means the effect is drawn; GT4_CORE2_PERF_<ITEM>=1 turns one off.
+    std::fprintf(stderr,
+                 "[core2] effects (TASK-186; GT4_CORE2_PERF_<ITEM>=1 turns one off, GT4_CORE2_PERFORMANCE=1 all): "
+                 "sun glare and light flares %s, road sheen %s, effect targets at 1x %s, delayed downloads %s\n",
+                 impl_->hideFlares_ ? "off" : "on", impl_->gpu_.RoadSheenSkipped() ? "off" : "on",
+                 impl_->effectTargets1x_ ? "on" : "off", impl_->delayedDownloads_ ? "on" : "off");
     // The prefix and the state as the last word stay as before (bench scripts read them).
     std::fprintf(stderr, "[core2] palette segments (TASK-168) [default off, GT4_CORE2_PALETTE_SEGMENTS=1 for on] %s\n",
                  impl_->paletteSegments_ ? "on" : "off");
@@ -6547,7 +6700,7 @@ void Renderer::Flush() {
         s.stats.liveTargets = 0;
         for (const Target &t : s.targets_) s.stats.liveTargets += t.alive ? 1u : 0u;
         s.stats.targetSlots = s.targets_.size();
-        PrintCore2Stats(s.stats, s.gpu_.Stats(), s.vblanks_, s.gpu_.BarrierReport(), s.frontEnd_.Clut());
+        PrintCore2Stats(s.stats, s.gpu_.Stats(), s.vblanks_, s.gpu_.BarrierReport(), s.gpu_.SyncReport(s.vblanks_), s.frontEnd_.Clut());
         PrintSplitStats(s.stats, s.gpu_.Stats());
         if (s.d1Stats_) s.PrintD1Classes();
         const PhaseTimes &p = s.times_;
@@ -6557,6 +6710,28 @@ void Renderer::Flush() {
         const double wall = std::chrono::duration<double, std::milli>(now - last).count() / 600.0;
         last = now;
         std::fprintf(stderr, "[core2] wall ms/vblank=%.2f (the whole emulator, GS thread included)\n", wall);
+        if (std::getenv("GT4_CORE2_GPU_CATEGORIES") != nullptr) {  // TASK-182
+            static std::uint64_t lastCat[9] = {}, lastBusy = 0, lastPostCopies = 0;
+            const Core2GpuStats &gs = s.gpu_.Stats();
+            double ms[9];
+            double sum = 0;
+            for (int k = 0; k < 9; ++k) {
+                ms[k] = static_cast<double>(gs.catNs[k] - lastCat[k]) / 600.0e6;
+                lastCat[k] = gs.catNs[k];
+                sum += ms[k];
+            }
+            const double busy = static_cast<double>(gs.gpuNs - lastBusy) / 600.0e6;
+            lastBusy = gs.gpuNs;
+            std::fprintf(stderr,
+                         "[core2] gpu categories ms/vblank draw_passes=%.2f compose=%.2f deinterlace=%.2f fxaa=%.2f "
+                         "present=%.2f compose_deinterlace=%.2f uploads_copies=%.2f compute=%.2f readback=%.2f "
+                         "start_gap=%.2f unattributed=%.2f (gpu_busy=%.2f, the sum of each submission's first-to-last "
+                         "timestamp) field_composes=%llu post_copies=%.2f/vblank\n",
+                         ms[0], ms[1], ms[2], ms[3], ms[4], ms[1] + ms[2], ms[5], ms[6], ms[7], ms[8], busy - sum, busy,
+                         static_cast<unsigned long long>(gs.fieldComposes),
+                         static_cast<double>(gs.postCopies - lastPostCopies) / 600.0);
+            lastPostCopies = gs.postCopies;
+        }
         std::fprintf(stderr,
                      "[core2] ms/vblank gif=%.2f batch=%.2f upload=%.2f (%.0f) written=%.2f clut=%.2f (%.0f) hook=%.2f glm_hook=%.2f translate=%.2f targets=%.2f texture=%.2f draw=%.2f readback=%.2f "
                      "patch=%.2f compose=%.2f flush=%.2f cpu_sprites=%.2f sprite_check=%.2f gpu_wait=%.2f glm=%.2f (%.0f calls, "
@@ -6795,6 +6970,8 @@ const Core2Counters &Renderer::Core2Stats() const {
     impl_->stats.sheensEarly = impl_->gpu_.Stats().sheensEarly;
     impl_->stats.drains = impl_->gpu_.Stats().drains;
     impl_->stats.afterWaitSubmissions = impl_->gpu_.Stats().afterWaitSubmissions;
+    impl_->stats.postFieldComposes = impl_->gpu_.Stats().fieldComposes;
+    impl_->stats.postCopies = impl_->gpu_.Stats().postCopies;
     return impl_->stats;
 }
 bool Renderer::Failed() const { return impl_->failed_; }

@@ -88,6 +88,23 @@ impl Iso {
         self.volume_space_bytes
     }
 
+    /// The bytes a complete image needs at least: the first layer, and on a dual-layer DVD the second one too. The second
+    /// layer has its own primary descriptor right after the first layer's space (within 64 sectors, as the game's disc
+    /// reader looks for it), and that descriptor gives the layer's size. When the image ends before it, only the first
+    /// layer can be asked for.
+    pub fn required_bytes(&mut self) -> u64 {
+        const SEARCH_SECTORS: u64 = 64;
+        let first_layer = self.volume_space_bytes / SECTOR_BYTES;
+        for sector in first_layer..first_layer + SEARCH_SECTORS {
+            let Ok(descriptor) = read_at(&mut self.file, sector * SECTOR_BYTES, SECTOR_BYTES as usize) else { break };
+            if descriptor[0] == 1 && &descriptor[1..6] == b"CD001" && sector >= PRIMARY_DESCRIPTOR_SECTOR {
+                let layer_sectors = u32::from_le_bytes([descriptor[80], descriptor[81], descriptor[82], descriptor[83]]);
+                return (sector - PRIMARY_DESCRIPTOR_SECTOR + layer_sectors as u64) * SECTOR_BYTES;
+            }
+        }
+        self.volume_space_bytes
+    }
+
     /// The volume identifier from the primary descriptor (used to recognise other discs).
     pub fn volume_identifier(&self) -> &str {
         &self.volume_identifier

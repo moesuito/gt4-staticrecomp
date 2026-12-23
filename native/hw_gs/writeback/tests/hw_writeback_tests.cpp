@@ -19,12 +19,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../../core2/core2_gpu.hpp"
 #include "../../core2/core2_renderer.hpp"
+#include "../../core2/core2_variant_scale.hpp"
 #include "../../cpuref/cpuref_draw.hpp"
 #include "../../cpuref/cpuref_memory.hpp"
 #include "../../memory/hw_memory.hpp"
@@ -3308,6 +3310,173 @@ int TestCore2InterlacedPresent(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// hw_core2_post_field_compose (TASK-182 R8, step 2c): GT4_CORE2_DEINT_FIELD_COMPOSE=1 has the display merge of a
+// deinterlaced frame write straight into that field's deinterlace history image, and reads the last adaptive output from
+// the display image, so both full-display image copies the deinterlace used to record disappear; TASK-182 step 2c
+// (GT4_CORE2_DEINT_SKIP_DECISION=1) has the adaptive kernel skip its motion tests where the words it already loaded
+// decide the saved one. The composed output of the same 480i stream must be identical in all four switch combinations at
+// 1x, 2x, 3x and 10x, for the adaptive (rule 6, the default), the weave and the bob modes; a progressive stream (no
+// deinterlace: the merge writes the display in every run) must be identical too. The counters must show the path each
+// run took: 8 field composes and no copy with the field switch, and no field compose with the copies of the old path
+// (one per field, plus the last-output copy of the adaptive modes).
+int TestCore2PostFieldCompose(const gpu::VulkanHandles& handles) {
+    constexpr uint32_t kWidth = 64;
+    constexpr uint32_t kRows = 32;  // field buffer rows; the frame is 64 rows when interlaced
+    auto lineColour = [](uint32_t line, uint32_t x, uint32_t frame) {
+        // TASK-182 step 2c: rows 4..11 are one flat colour, so the rows above and below a missing row and the
+        // woven row hold the same word there and the motion-test skip of the adaptive modes runs (it must save
+        // that same word).
+        if (line >= 4 && line < 12) return 0x80000000u | 0x005A7B3Cu;
+        const uint32_t moving = x >= kWidth / 2 ? frame * 0x00302010u : 0u;  // the right half changes every VBlank
+        return 0x80000000u | (((line * 7u + 3u) & 0xFFu) | (((line * 13u) & 0xFFu) << 8) | ((x * 3u) << 16)) + moving;
+    };
+    auto upload = [&](writeback::Renderer& renderer, uint32_t fieldLine, uint32_t frame) {
+        std::vector<Qword> stream;
+        stream.push_back(PackedTag(4, false, 0, {0xE}));
+        stream.push_back(Qword{(uint64_t{1} << 16) | (uint64_t{1} << 48), 0x50});  // BITBLTBUF: DBP 0, DBW 1, CT32
+        stream.push_back(Qword{0, 0x51});
+        stream.push_back(Qword{uint64_t{kWidth} | (uint64_t{kRows} << 32), 0x52});
+        stream.push_back(Qword{0, 0x53});
+        const uint32_t qwords = kWidth * kRows / 4;
+        stream.push_back(PackedTag(qwords, true, 2, {}));
+        for (uint32_t i = 0; i < qwords; ++i) {
+            const uint32_t row = (i * 4) / kWidth;
+            const uint32_t x = (i * 4) % kWidth;
+            uint32_t c[4];
+            for (uint32_t k = 0; k < 4; ++k) c[k] = lineColour(2 * row + fieldLine, x + k, frame);
+            stream.push_back(Qword{uint64_t{c[0]} | (uint64_t{c[1]} << 32), uint64_t{c[2]} | (uint64_t{c[3]} << 32)});
+        }
+        renderer.GifTransfer(1, reinterpret_cast<const uint8_t*>(stream.data()), stream.size() * sizeof(Qword));
+    };
+    auto setup = [&](writeback::Renderer& renderer, display::DeinterlaceMode mode, bool interlaced) {
+        writeback::OutputSettings settings;
+        settings.deinterlace = mode;
+        renderer.SetOutputSettings(settings);
+        renderer.WritePrivileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));  // PMODE: RC1, MMOD 1, ALP 255
+        renderer.WritePrivileged(0x12000010u, uint64_t{2} << 13);              // SMODE1: NTSC
+        renderer.WritePrivileged(0x12000020u, interlaced ? 3u : 0u);           // SMODE2: INT and FFMD when interlaced
+        renderer.WritePrivileged(0x12000060u, interlaced ? 1u : 0u);           // SYNCV: an interlaced signal (13.1)
+        renderer.WritePrivileged(0x12000070u, uint64_t{1} << 9);               // DISPFB1: FBP 0, FBW 1, CT32
+        renderer.WritePrivileged(0x12000080u, (uint64_t{3} << 23) | (uint64_t{4 * kWidth - 1} << 32) |
+                                                  (uint64_t{2 * kRows - 1} << 44));  // DISPLAY1: MAGH 3, 64 x 64
+    };
+    struct PostRun {
+        std::vector<std::vector<uint32_t>> frames;
+        std::uint64_t deinterlaced = 0, fieldComposes = 0, copies = 0;
+        std::uint32_t width = 0, height = 0;
+    };
+    auto run = [&](uint32_t scale, display::DeinterlaceMode mode, bool interlaced, bool on, bool skip, PostRun& out) {
+        _putenv_s("GT4_HW_DEINTERLACE_ROWS", "native");
+        _putenv_s("GT4_HW_DEINTERLACE_MOVING", "");
+        _putenv_s("GT4_CORE2_DEINT_FIELD_COMPOSE", on ? "1" : "0");
+        _putenv_s("GT4_CORE2_DEINT_SKIP_DECISION", skip ? "1" : "0");
+        _putenv_s("GT4_HW_CORE", "2");
+        writeback::Renderer renderer;
+        _putenv_s("GT4_HW_CORE", "");
+        std::string error;
+        renderer.SetScale(scale, static_cast<float>(scale));
+        const bool ready = renderer.Init(handles, error);  // reads both TASK-182 switches
+        _putenv_s("GT4_CORE2_DEINT_FIELD_COMPOSE", "");
+        _putenv_s("GT4_CORE2_DEINT_SKIP_DECISION", "");
+        if (!ready) {
+            std::printf("  init failed: %s\n", error.c_str());
+            return false;
+        }
+        setup(renderer, mode, interlaced);
+        for (uint32_t frame = 0; frame < 8; ++frame) {
+            const bool odd = (frame & 1u) != 0;
+            upload(renderer, odd ? 1u : 0u, frame);
+            renderer.SetDisplayField(odd);
+            renderer.Flush();
+            writeback::GpuFrame gpuFrame;
+            std::vector<std::uint32_t> pixels;
+            if (!renderer.ComposeFrameGpu(gpuFrame) || !gpuFrame.valid || !renderer.ReadGpuFrame(gpuFrame, pixels)) {
+                std::printf("  compose failed: %s\n", renderer.LastError().c_str());
+                return false;
+            }
+            out.width = gpuFrame.width;
+            out.height = gpuFrame.height;
+            out.frames.push_back(std::move(pixels));
+        }
+        if (renderer.Failed()) {
+            std::printf("  renderer failed: %s\n", renderer.LastError().c_str());
+            return false;
+        }
+        out.deinterlaced = renderer.GetCounters().deinterlacedFrames;
+        const core2::Core2Counters* counters = renderer.Core2Stats();
+        if (!counters) return false;
+        out.fieldComposes = counters->postFieldComposes;
+        out.copies = counters->postCopies;
+        return true;
+    };
+    int failures = 0;
+    const struct {
+        display::DeinterlaceMode mode;
+        bool interlaced;
+        std::uint64_t copiesPerField;  // the old path: the history copy, plus the last-output copy of modes 5 and 6
+        const char* name;
+    } cases[] = {{display::DeinterlaceMode::Auto, true, 2, "adaptive rule 6"},
+                 {display::DeinterlaceMode::Weave, true, 1, "weave"},
+                 {display::DeinterlaceMode::Bob, true, 1, "bob"},
+                 {display::DeinterlaceMode::Auto, false, 0, "progressive (no deinterlace)"}};
+    auto compare = [](const PostRun& a, const PostRun& b, std::uint64_t& compared, std::uint64_t& differing) {
+        compared = differing = 0;
+        if (a.frames.size() != b.frames.size()) {
+            differing = 1;
+            return;
+        }
+        for (std::size_t frame = 0; frame < a.frames.size(); ++frame) {
+            if (a.frames[frame].size() != b.frames[frame].size()) {
+                ++differing;
+                continue;
+            }
+            for (std::size_t i = 0; i < a.frames[frame].size(); ++i) {
+                ++compared;
+                if (a.frames[frame][i] != b.frames[frame][i]) ++differing;
+            }
+        }
+    };
+    // TASK-182 step 2c adds the third and fourth runs: the motion-test skip alone, and both TASK-182 switches. All four
+    // orders must produce the same composed frames as today's (off, off), at 10x too.
+    for (uint32_t scale : {1u, 2u, 3u, 10u}) {
+        for (const auto& c : cases) {
+            PostRun base, fieldOnly, skipOnly, both;
+            const bool ok = run(scale, c.mode, c.interlaced, false, false, base) &&
+                            run(scale, c.mode, c.interlaced, true, false, fieldOnly) &&
+                            run(scale, c.mode, c.interlaced, false, true, skipOnly) &&
+                            run(scale, c.mode, c.interlaced, true, true, both);
+            std::uint64_t compared = 0, differing = 0, compared2 = 0, differing2 = 0, compared3 = 0, differing3 = 0;
+            compare(base, fieldOnly, compared, differing);
+            compare(base, skipOnly, compared2, differing2);
+            compare(base, both, compared3, differing3);
+            const std::uint64_t fieldFrames = c.interlaced ? 8 : 0;
+            const bool counters = fieldOnly.fieldComposes == fieldFrames && both.fieldComposes == fieldFrames &&
+                                  base.fieldComposes == 0 && skipOnly.fieldComposes == 0 && fieldOnly.copies == 0 &&
+                                  both.copies == 0 && base.copies == 8 * c.copiesPerField &&
+                                  skipOnly.copies == 8 * c.copiesPerField && base.deinterlaced == both.deinterlaced &&
+                                  base.deinterlaced == skipOnly.deinterlaced;
+            std::printf("  %s at %ux: field compose %llu, skip %llu, both %llu differing of %llu, size %ux%u, "
+                        "deinterlaced %llu/%llu, field composes %llu/%llu, display copies %llu/%llu\n",
+                        c.name, scale, static_cast<unsigned long long>(differing),
+                        static_cast<unsigned long long>(differing2), static_cast<unsigned long long>(differing3),
+                        static_cast<unsigned long long>(compared), base.width, base.height,
+                        static_cast<unsigned long long>(base.deinterlaced),
+                        static_cast<unsigned long long>(both.deinterlaced),
+                        static_cast<unsigned long long>(base.fieldComposes),
+                        static_cast<unsigned long long>(both.fieldComposes),
+                        static_cast<unsigned long long>(base.copies), static_cast<unsigned long long>(both.copies));
+            if (!ok || differing != 0 || differing2 != 0 || differing3 != 0 || compared == 0 || !counters ||
+                base.width != both.width || base.height != both.height) {
+                ++failures;
+            }
+        }
+    }
+    _putenv_s("GT4_HW_DEINTERLACE_MOVING", "");
+    _putenv_s("GT4_HW_DEINTERLACE_ROWS", "");
+    std::printf("hw_core2_post_field_compose: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 // ---- Core 2 A/B fixtures (IN-407, IN-408) ------------------------------------------------------------------------
 // Core 2 at 2x replays one stream twice, with an A/B switch (an environment variable core 2 reads when it is built)
 // set to "0" and left unset, and compares both runs with each other and with the CPU reference renderer (1x, the GS
@@ -5044,6 +5213,98 @@ int TestCore2SelfTexture(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// TASK-182 step 2a (R1): two self-sampling sprites over one 64 x 64 CT32 frame (pages 0-1), after a 64 x 64 pattern
+// texture is drawn into it 1:1. The first samples the whole frame and writes its top-left quarter at half size, so the
+// copied rectangle meets what it draws (the spec 8.8 case the renderer already had). A SCISSOR write flushes its batch
+// under pixels the same sprite would draw anyway, and the second sprite samples the frame's top-right quarter into its
+// bottom-left one, so the copied rectangle is disjoint from what it draws (the oracle's D3 path 2 case: a copy nothing
+// needs, still copied by both paths here).
+cpuref::CaptureWriter Core2SelfCopyDrawCapture() {
+    cpuref::CaptureWriter capture;
+    constexpr uint64_t kPatternPage = 16;
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x, uint32_t y) { return uint64_t{x * 16} | (uint64_t{y * 16} << 16); };
+    auto uv = [](uint32_t u, uint32_t v) { return uint64_t{u * 16} | (uint64_t{v * 16} << 16); };
+    auto tex0 = [](uint64_t page) {  // CT32 64 x 64, TBW 1, TCC, decal
+        return uint64_t{page * 32} | (uint64_t{1} << 14) | (uint64_t{6} << 26) | (uint64_t{6} << 30) |
+               (uint64_t{1} << 34) | (uint64_t{1} << 35);
+    };
+    auto scissor = [](uint32_t x1, uint32_t y1) {  // SCISSOR_1 at (0, 0) with inclusive corner (x1, y1)
+        return uint64_t{x1} << 16 | uint64_t{y1} << 48;
+    };
+    capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+    capture.Privileged(0x12000010u, uint64_t{2} << 13);
+    capture.Privileged(0x12000070u, uint64_t{1} << 9);
+    capture.Privileged(0x12000080u, (uint64_t{63} << 32) | (uint64_t{63} << 44));
+    auto ad = [&](const std::vector<uint64_t>& words) {
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE},
+                                                     words));
+    };
+    ad({(kPatternPage * 32) << 32 | (uint64_t{1} << 48), 0x50, 0, 0x51, uint64_t{64} | (uint64_t{64} << 32), 0x52, 0,
+        0x53});
+    auto texel = [](uint32_t n) {
+        const uint32_t x = n % 64, y = n / 64;
+        return uint64_t{(x * 4u) | ((y * 4u) << 8) | ((((x ^ y) * 4u) & 0xFFu) << 16) | (0x80u << 24)};
+    };
+    std::vector<uint64_t> pixels;
+    for (uint32_t n = 0; n < 64 * 64; n += 2) pixels.push_back(texel(n) | (texel(n + 1) << 32));
+    capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(pixels.size() / 2), true, false, 0, 2, {},
+                                                 pixels));
+    const uint64_t sprite = 6u | (1u << 4) | (1u << 8);  // sprite, TME, FST
+    // The pattern into pages 0-1, under a scissor that encloses every self-sampling sprite.
+    ad({scissor(63, 63), 0x40, 0, 0x18, uint64_t{1} << 17, 0x47, uint64_t{1} << 32, 0x4E,
+        uint64_t{1} << 16, 0x4C, tex0(kPatternPage), 0x06, 0, 0x14, sprite, 0x00, rgbaq(0x80808080u), 0x01, uv(0, 0),
+        0x03, xyz(0, 0), 0x05, uv(64, 64), 0x03, xyz(64, 64), 0x05});
+    // Sprite 1: samples pages 0-1 whole (they are the frame), writes their top-left 32 x 32 at half size: the copy meets
+    // the draw.
+    ad({tex0(0), 0x06, 0, 0x14, sprite, 0x00, rgbaq(0x80808080u), 0x01, uv(0, 0), 0x03, xyz(0, 0), 0x05, uv(64, 64),
+        0x03, xyz(32, 32), 0x05});
+    // A scissor the sprites already fit in, written between them: it flushes the batch before it without changing a pixel,
+    // so each sprite is a batch of its own.
+    ad({scissor(31, 63), 0x40});
+    // Sprite 2: samples texels 32..56 and writes pixels 4..27, so its sampled rectangle (with the copy's border) meets
+    // nothing it draws: no copy at all (the oracle's D3 path 2, which the renderer already takes).
+    ad({tex0(0), 0x06, 0, 0x14, sprite, 0x00, rgbaq(0x80808080u), 0x01, uv(32, 32), 0x03, xyz(4, 4), 0x05, uv(56, 56),
+        0x03, xyz(28, 28), 0x05});
+    ad({scissor(63, 63), 0x40});
+    // Sprite 3: a 1:1 pass over the frame's bottom-right 16 x 16 (GT4's luminance reduction): the copy meets the draw
+    // again, and it is the second copy of the stream.
+    ad({tex0(0), 0x06, 0, 0x14, sprite, 0x00, rgbaq(0x80808080u), 0x01, uv(48, 48), 0x03, xyz(48, 48), 0x05, uv(64, 64),
+        0x03, xyz(64, 64), 0x05});
+    capture.FrameEnd(0);
+    return capture;
+}
+
+// hw_core2_self_copy_draw (TASK-182 step 2a, R1): GT4_CORE2_SELF_COPY_DRAW=1 draws the spec 8.8 self copy inside the open
+// render pass (core2_self_copy.frag) instead of running vkCmdCopyImage after closing it. The stream has two copies (one
+// meeting the drawn rectangle at half size, one a 1:1 pass) and one self-sampling sprite whose sampled rectangle is
+// disjoint from what it draws and so needs no copy in either path. The two runs must give the same image and the same GS
+// memory at 1x and at scale, and the drawn path must be the one that ran.
+int TestCore2SelfCopyDraw(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    const cpuref::CaptureWriter capture = Core2SelfCopyDrawCapture();
+    for (uint32_t scale : {1u, 2u, 3u, 12u}) {
+        const std::string tag = " at " + std::to_string(scale) + "x";
+        failures += CheckCore2Ab(
+            handles, ("self copy draw" + tag).c_str(), capture, 1, "GT4_CORE2_SELF_COPY_DRAW", scale == 1,
+            [](const Core2AbRun& off, const Core2AbRun& on) {
+                std::printf("  copies %llu (transfer run %llu), of which drawn in the pass %llu (transfer run %llu)\n",
+                            static_cast<unsigned long long>(on.stats.selfCopies),
+                            static_cast<unsigned long long>(off.stats.selfCopies),
+                            static_cast<unsigned long long>(on.stats.selfCopyDraws),
+                            static_cast<unsigned long long>(off.stats.selfCopyDraws));
+                // Two self-sampling batches need a copy, both drawn in the pass with the switch on and neither with it off.
+                return on.stats.selfCopies == 2 && on.stats.selfCopyDraws == 2 && off.stats.selfCopies == 2 &&
+                               off.stats.selfCopyDraws == 0
+                           ? 0
+                           : 1;
+            },
+            false, scale, "1");
+    }
+    std::printf("hw_core2_self_copy_draw: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 // hw_core2_compute_fills (IN-442): constant fills drawn by core2_fill.comp (GT4_CORE2_COMPUTE_FILLS, on by default)
 // against the same batches rasterised (=0) on the core 2 streams with untextured sprites: identical images and GS
 // memory at 1x (and equal to the CPU reference where the stream is exact) and at 2x and 3x, with fills counted.
@@ -5840,8 +6101,10 @@ int TestCore2ShaderGuard(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
-// hw_core2_shader_cache (IN-489): GT4_HW_SHADER_CACHE keeps the variants between sessions: a second session finds them,
-// the pictures do not change, and damaged files only cost the time to compile again.
+// hw_core2_shader_cache (IN-489, TASK-204): GT4_HW_SHADER_CACHE keeps the variants between sessions. A play session
+// records what it needs (TASK-204: it draws those with the uber pipeline and compiles nothing); the launcher's prepare
+// compiles the list; the next session recreates those variants from the disk cache, so the pictures do not change.
+// Damaged files only cost the time to compile again.
 int TestCore2ShaderCache(const gpu::VulkanHandles& handles) {
     namespace fs = std::filesystem;
     const fs::path folder = fs::temp_directory_path() / ("gt4_shader_cache_test_" + std::to_string(_getpid()));
@@ -5860,13 +6123,51 @@ int TestCore2ShaderCache(const gpu::VulkanHandles& handles) {
     Core2AbRun first, second, damaged;
     session("first session", first);
     const auto variantsSize = fs::file_size(folder / "variants.bin", ignored);
+    std::printf("  after the first session: variants.bin %llu bytes, %llu variants deferred, %llu pipelines\n",
+                static_cast<unsigned long long>(variantsSize), static_cast<unsigned long long>(first.stats.specDeferred),
+                static_cast<unsigned long long>(first.stats.specPipelines));
+    // TASK-204: the play session compiles nothing; it records the variants for the prepare.
+    if (handles.pixelInterlock && (variantsSize <= 24u || first.stats.specDeferred == 0)) ++failures;
+    if (first.stats.specPipelines != 0) {
+        std::printf("  the first session compiled %llu pipelines during play\n",
+                    static_cast<unsigned long long>(first.stats.specPipelines));
+        ++failures;
+    }
+    // The launcher's prepare compiles the recorded list into the disk cache. TASK-206: at the session's own render scale
+    // (`ReplayCore2Ab` below runs at 2x), because the prepared list is the one a session at that scale asks for.
+    std::size_t recorded = 0;
+    {
+        core2::Gpu prepare;
+        std::string error;
+        if (!prepare.Init(handles, 2, 1.0f, error)) {
+            std::printf("  the prepare did not start: %s\n", error.c_str());
+            ++failures;
+        } else {
+            std::size_t total = 0;
+            if (!prepare.PrepareShaders([&](std::size_t, std::size_t all) { total = all; }, error, &recorded)) {
+                std::printf("  the prepare failed: %s\n", error.c_str());
+                ++failures;
+            }
+            std::printf("  prepare: %zu variants, %zu recorded by the session\n", total, recorded);
+            if (recorded == 0) ++failures;
+        }
+    }
     const auto compiledSize = fs::file_size(folder / "pipelines.bin", ignored);
-    std::printf("  after the first session: variants.bin %llu bytes, pipelines.bin %llu bytes\n",
-                static_cast<unsigned long long>(variantsSize), static_cast<unsigned long long>(compiledSize));
-    if (handles.pixelInterlock && (variantsSize <= 24u || compiledSize == 0u)) ++failures;
+    std::printf("  after the prepare: variants.bin %llu bytes, pipelines.bin %llu bytes\n",
+                static_cast<unsigned long long>(fs::file_size(folder / "variants.bin", ignored)),
+                static_cast<unsigned long long>(compiledSize));
+    if (handles.pixelInterlock && compiledSize == 0u) ++failures;
     session("second session", second);
+    std::printf("  second session: %llu pipelines created from the disk cache, %llu deferred\n",
+                static_cast<unsigned long long>(second.stats.specPipelines),
+                static_cast<unsigned long long>(second.stats.specDeferred));
     if (second.images != first.images) {
         std::printf("  the second session's pictures differ\n");
+        ++failures;
+    }
+    // The second session found the prepared list in the disk cache instead of compiling it again.
+    if (handles.pixelInterlock && second.stats.specPipelines == 0) {
+        std::printf("  the second session did not recreate the prepared variants\n");
         ++failures;
     }
     if (fs::file_size(folder / "variants.bin", ignored) < variantsSize) {
@@ -5887,6 +6188,401 @@ int TestCore2ShaderCache(const gpu::VulkanHandles& handles) {
     _putenv_s("GT4_HW_SHADER_CACHE", "");
     fs::remove_all(folder, ignored);
     std::printf("hw_core2_shader_cache: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_no_ingame_compile (TASK-204): a play session never compiles a variant it has not seen before. An unknown key
+// is recorded in variants.bin, drawn with the uber pipeline, and the pictures are the ones the in-play compile drew
+// (GT4_CORE2_INGAME_COMPILE=1, the A/B). The stamp follows variants.bin, so a key a session records makes the next
+// prepare run again. A key left in compiling.bin by a session in play is quarantined at its first strike; the launcher's
+// prepare keeps the two strikes of TASK-170c.
+int TestCore2NoIngameCompile(const gpu::VulkanHandles& handles) {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / ("gt4_no_ingame_compile_test_" + std::to_string(_getpid()));
+    std::error_code ignored;
+    fs::remove_all(folder, ignored);
+    _putenv_s("GT4_HW_SHADER_CACHE", folder.string().c_str());
+    int failures = 0;
+    const auto capture = CacheFixtureCapture();
+    auto run = [&](bool compileInPlay, Core2AbRun& out, const char* what) {
+        std::string error;
+        if (!ReplayCore2Ab(handles, capture, "GT4_CORE2_INGAME_COMPILE", compileInPlay, out, error, 0, 2, {},
+                           compileInPlay ? "1" : "0")) {
+            std::printf("  %s: replay failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        return true;
+    };
+    auto count_in_file = [&]() -> std::uint32_t {
+        const std::vector<std::uint8_t> bytes = [&] {
+            std::ifstream file(folder / "variants.bin", std::ios::binary | std::ios::ate);
+            if (!file) return std::vector<std::uint8_t>{};
+            std::vector<std::uint8_t> data(static_cast<std::size_t>(file.tellg()));
+            file.seekg(0);
+            file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            return data;
+        }();
+        if (bytes.size() < 24) return 0;
+        std::uint32_t count = 0;
+        std::memcpy(&count, bytes.data() + 20, sizeof count);  // magic 8, shaderSet 8, keyWords 4, count 4
+        return count;
+    };
+
+    // 1. Play with the default: the keys are recorded for the next prepare and drawn with the uber pipeline.
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");  // deterministic, but no compile happens in play
+    Core2AbRun deferred, compiled;
+    const bool deferredOk = run(false, deferred, "play without the switch");
+    const std::uint32_t recordedKeys = count_in_file();
+    const bool compiledOk = run(true, compiled, "play with GT4_CORE2_INGAME_COMPILE=1");
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    if (deferredOk) {
+        std::printf("  play: %llu variants deferred, %llu uber batches caused by them, %llu pipelines created, %u recorded\n",
+                    static_cast<unsigned long long>(deferred.stats.specDeferred),
+                    static_cast<unsigned long long>(deferred.stats.specDeferredBatches),
+                    static_cast<unsigned long long>(deferred.stats.specPipelines), recordedKeys);
+        if (deferred.stats.specPipelines != 0 || deferred.stats.specialisedBatches != 0) ++failures;
+        if (deferred.stats.specDeferred == 0 && handles.pixelInterlock) ++failures;
+        if (deferred.stats.specDeferredBatches == 0 && handles.pixelInterlock) ++failures;
+        if (deferred.stats.specDeferredBatches != deferred.stats.uberBatches && handles.pixelInterlock) ++failures;
+        if (recordedKeys != deferred.stats.specDeferred && handles.pixelInterlock) ++failures;
+    }
+    if (compiledOk) {
+        std::printf("  play with the switch: %llu pipelines created, %llu specialised batches, %llu deferred\n",
+                    static_cast<unsigned long long>(compiled.stats.specPipelines),
+                    static_cast<unsigned long long>(compiled.stats.specialisedBatches),
+                    static_cast<unsigned long long>(compiled.stats.specDeferred));
+        if (compiled.stats.specPipelines == 0 && handles.pixelInterlock) ++failures;
+        if (compiled.stats.specDeferred != 0) ++failures;
+    }
+    // The uber fallback draws the same pixels as the in-play compile: every frame of both runs is identical.
+    if (deferredOk && compiledOk) {
+        std::size_t different = 0, frames = std::min(deferred.images.size(), compiled.images.size());
+        for (std::size_t frame = 0; frame < frames; ++frame) different += deferred.images[frame] != compiled.images[frame];
+        std::printf("  pixels: %zu of %zu frames differ between the uber fallback and the in-play compile\n", different, frames);
+        if (deferred.images.size() != compiled.images.size() || different != 0) ++failures;
+    }
+
+    // 2. The stamp follows the list: after the prepare it is ready; one more recorded key asks for another prepare.
+    auto prepare_work = [&](std::size_t* recorded, std::size_t* total, const char* what) -> bool {
+        core2::Gpu prepare;
+        std::string error;
+        if (!prepare.Init(handles, 1, 1.0f, error)) {
+            std::printf("  %s: did not start: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        bool worked = false;
+        *total = 0;
+        const bool ready = prepare.PrepareShaders([&](std::size_t, std::size_t all) { worked = true; *total = all; }, error, recorded);
+        if (!ready) {
+            std::printf("  %s: failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        std::printf("  %s: worked %d, %zu variants, %zu recorded\n", what, worked ? 1 : 0, *total, *recorded);
+        return worked;
+    };
+    std::size_t recordedNow = 0, totalNow = 0;
+    prepare_work(&recordedNow, &totalNow, "a prepare for the recorded keys");
+    if (recordedNow == 0) ++failures;
+    if (prepare_work(&recordedNow, &totalNow, "the same prepare again")) ++failures;  // nothing to do
+    // Grow the list: a key the prepare must compile (a copy of a recorded one with another Format field).
+    {
+        const std::vector<std::uint8_t> bytes = [&] {
+            std::ifstream file(folder / "variants.bin", std::ios::binary | std::ios::ate);
+            if (!file) return std::vector<std::uint8_t>{};
+            std::vector<std::uint8_t> data(static_cast<std::size_t>(file.tellg()));
+            file.seekg(0);
+            file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            return data;
+        }();
+        if (bytes.size() >= 24 + 132) {  // header + one 33-word key
+            std::vector<std::uint8_t> grown = bytes;
+            std::vector<std::uint8_t> key(grown.end() - 132, grown.end());
+            key[0] ^= 0x01u;  // another Format value
+            grown.insert(grown.end(), key.begin(), key.end());
+            std::uint32_t count = 0;
+            std::memcpy(&count, grown.data() + 20, sizeof count);
+            ++count;
+            std::memcpy(grown.data() + 20, &count, sizeof count);
+            std::ofstream file(folder / "variants.bin", std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char*>(grown.data()), static_cast<std::streamsize>(grown.size()));
+        } else {
+            std::printf("  variants.bin has no key to copy (%zu bytes)\n", bytes.size());
+            ++failures;
+        }
+    }
+    if (!prepare_work(&recordedNow, &totalNow, "a prepare after the list grew")) ++failures;
+    if (recordedNow == 0) ++failures;
+
+    // 3. One strike in play quarantines; the launcher's prepare keeps its two strikes.
+    auto abandoned_play = [&](const char* what) {
+        _putenv_s("GT4_CORE2_TEST_COMPILE_ABANDON", "1");
+        _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+        Core2AbRun died;
+        run(true, died, what);
+        _putenv_s("GT4_CORE2_TEST_COMPILE_ABANDON", "");
+        _putenv_s("GT4_CORE2_SPECIALIZE", "");
+        if (!fs::exists(folder / "compiling.bin", ignored)) {
+            std::printf("  %s: no compiling.bin was left\n", what);
+            ++failures;
+        }
+    };
+    auto guard_state = [&](const char* prepareEnv, const char* what, std::size_t wantQuarantined, std::size_t wantSuspects) {
+        _putenv_s("GT4_HW_SHADER_PREPARE", prepareEnv);
+        core2::Gpu renderer;
+        std::string error;
+        if (!renderer.Init(handles, 1, 1.0f, error)) {
+            std::printf("  %s: did not start: %s\n", what, error.c_str());
+            ++failures;
+            _putenv_s("GT4_HW_SHADER_PREPARE", "");
+            return;
+        }
+        const core2::Gpu::ShaderGuardState guard = renderer.ShaderGuard();
+        _putenv_s("GT4_HW_SHADER_PREPARE", "");
+        std::printf("  %s: %zu quarantined, %zu suspects, serial %d\n", what, guard.quarantined, guard.suspects,
+                    guard.serial ? 1 : 0);
+        if (guard.quarantined != wantQuarantined || guard.suspects != wantSuspects) ++failures;
+    };
+    abandoned_play("a play session that stopped inside its first compile");
+    guard_state("1", "the launcher prepare after that strike", 0, 1);
+    abandoned_play("a second play session that stopped inside a compile");
+    guard_state("", "a play session after that strike", 1, 0);
+
+    _putenv_s("GT4_HW_SHADER_CACHE", "");
+    fs::remove_all(folder, ignored);
+    std::printf("hw_core2_no_ingame_compile: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_prepare_scale (TASK-206): the render scale is part of the CoreGS 2.0 key (TASK-205), so the list the prepare
+// compiles is the one a session at the session's own scale asks for. The fixture checks the prepare-time transformation
+// over the shipped corpus (the counts at 1x/2x/4x/6x, the two shapes of a key and their push words, no duplicates), a real
+// prepare at 4x (the file holds exactly the expanded list, the stamp names the scale), that a 1x session does not use a 4x
+// prepare (it defers and compiles nothing, TASK-204) and that a prepare at the session's scale is used (nothing deferred,
+// the same pixels), and the cap.
+int TestCore2PrepareScale(const gpu::VulkanHandles& handles) {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / ("gt4_prepare_scale_test_" + std::to_string(_getpid()));
+    std::error_code ignored;
+    fs::remove_all(folder, ignored);
+    _putenv_s("GT4_HW_SHADER_CACHE", folder.string().c_str());
+    int failures = 0;
+    using Key = std::vector<std::uint32_t>;
+    constexpr std::size_t kKeyWords = core2::kVariantKeyWords;
+    // The shipped corpus, exactly as core2_gpu.cpp builds kKnownVariantWords.
+    constexpr std::uint32_t shipped[] = {
+#include "../core2/core2_known_variants.inc"
+    };
+    static_assert(sizeof(shipped) % (kKeyWords * 4) == 0, "the shipped corpus is a whole number of keys");
+    const std::size_t shippedKeys = sizeof(shipped) / (kKeyWords * 4);
+
+    // 1. The transformation over the shipped corpus. Every key of a session at S samples an image at 1x (the atlas, a
+    // replacement image, a mipmapped game texture, a 1x effect target) or a target at S, and the two frame flags follow
+    // the frame: set above 1x where the draw keeps them, cleared at 1x. Every other word is the recorded one.
+    auto shape_ok = [&](const std::uint32_t* key, std::uint32_t scale, const std::uint32_t* twin) {
+        const std::uint32_t push = twin[core2::kVariantPushSlot];
+        const std::uint32_t textureScale = push & core2::kPushSampledScaleMask;
+        if (textureScale != 1 && textureScale != scale) return false;
+        std::uint32_t flags = 0;
+        if (scale > 1) {
+            if (key[core2::kVariantZtestSlot] != 0) flags |= core2::kPushDepthFromPosition;
+            if (key[core2::kVariantDitherSlot] != 0) flags |= core2::kPushDitherFine;
+        }
+        if ((push & core2::kPushFrameScaleMask) != flags) return false;
+        for (std::size_t word = 0; word < kKeyWords; ++word) {
+            if (word != core2::kVariantPushSlot && twin[word] != key[word]) return false;
+        }
+        return true;
+    };
+    // The real counts of the 644-key shipped corpus (TASK-208, measured 2026-11-07 on an RX 9060 XT): after the expansion
+    // and the dedupe of the whole corpus, before the card filters of variants_to_prepare. 315 is the corpus with the scale
+    // taken out; above 1x every textured key adds the target shape, which adds 91 distinct keys and is the same for any
+    // scale because the shape replaces the scale with 1 or S. (TASK-206 measured 255 and 336 on the 544-key corpus.)
+    struct Expected {
+        std::uint32_t scale;
+        std::size_t keys;
+    };
+    const Expected expected[] = {{1, 315}, {2, 406}, {4, 406}, {6, 406}};
+    for (const Expected& want : expected) {
+        std::set<Key> unique;
+        std::size_t written = 0, twoShapes = 0;
+        bool shapes = true;
+        for (std::size_t i = 0; i < shippedKeys; ++i) {
+            const std::uint32_t* key = shipped + i * kKeyWords;
+            std::uint32_t twins[2][kKeyWords];
+            const std::size_t count = core2::variant_scaled_keys(key, want.scale, twins);
+            written += count;
+            if (count == 2) ++twoShapes;
+            for (std::size_t twin = 0; twin < count; ++twin) {
+                unique.emplace(twins[twin], twins[twin] + kKeyWords);
+                shapes = shapes && shape_ok(key, want.scale, twins[twin]);
+            }
+        }
+        std::printf("  %ux: %zu shipped keys -> %zu written (%zu with both shapes) -> %zu distinct\n", want.scale, shippedKeys,
+                    written, twoShapes, unique.size());
+        if (written == 0 || unique.size() > written || !shapes) ++failures;
+        if (unique.size() != want.keys) {
+            std::printf("  %ux: %zu distinct keys, the fixture expects %zu\n", want.scale, unique.size(), want.keys);
+            ++failures;
+        }
+        // At 1x both shapes are one key: the expansion is the identity of a 1x corpus (the flags are cleared).
+        if (want.scale == 1 && (written != shippedKeys || twoShapes != 0)) ++failures;
+        if (want.scale > 1 && twoShapes == 0) ++failures;
+    }
+
+    auto read_keys = [&](std::vector<Key>& keys) {
+        keys.clear();
+        std::ifstream file(folder / "variants.bin", std::ios::binary | std::ios::ate);
+        if (!file) return false;
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(file.tellg()));
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        constexpr std::size_t kHeader = 8 + 8 + 4 + 4;  // magic, shaderSet, keyWords, count
+        if (bytes.size() < kHeader) return false;
+        std::uint32_t count = 0;
+        std::memcpy(&count, bytes.data() + 20, sizeof count);
+        if (bytes.size() != kHeader + std::size_t{count} * kKeyWords * 4) return false;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            Key key(kKeyWords);
+            std::memcpy(key.data(), bytes.data() + kHeader + std::size_t{i} * kKeyWords * 4, kKeyWords * 4);
+            keys.push_back(std::move(key));
+        }
+        return true;
+    };
+    // The scale the stamp recorded: the last word of prepared.bin (TASK-206; the file's layout is PreparedStamp in
+    // core2_gpu.cpp and its magic says which layout).
+    auto stamped_scale = [&]() -> std::uint32_t {
+        std::ifstream file(folder / "prepared.bin", std::ios::binary | std::ios::ate);
+        if (!file) return 0;
+        const auto size = static_cast<std::size_t>(file.tellg());
+        if (size < 4) return 0;
+        file.seekg(static_cast<std::streamoff>(size - 4));
+        std::uint32_t scale = 0;
+        file.read(reinterpret_cast<char*>(&scale), sizeof scale);
+        return scale;
+    };
+    auto prepare = [&](std::uint32_t scale, const char* what, std::size_t* total, std::size_t* added) {
+        core2::Gpu renderer;
+        std::string error;
+        bool worked = false;
+        *total = 0;
+        *added = 0;
+        if (!renderer.Init(handles, scale, 1.0f, error)) {
+            std::printf("  %s: init failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        std::size_t recorded = 0;
+        const bool ready = renderer.PrepareShaders([&](std::size_t, std::size_t all) { worked = true; *total = all; }, error, &recorded, added);
+        std::printf("  %s: ready %d, worked %d, %zu keys (%zu added for the scale, %zu recorded)\n", what, ready ? 1 : 0,
+                    worked ? 1 : 0, *total, *added, recorded);
+        if (!ready) {
+            std::printf("  %s: failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        return worked;
+    };
+
+    // 2. A prepare at 4x: the file holds the expanded list, every key is one a 4x session can ask for, no duplicate, and
+    // the stamp names the scale.
+    std::size_t total4 = 0, added4 = 0;
+    const bool worked4 = prepare(4, "the first prepare at 4x", &total4, &added4);
+    if (!worked4 || total4 == 0 || added4 == 0) ++failures;
+    std::vector<Key> file4;
+    if (!read_keys(file4)) {
+        std::printf("  4x: variants.bin cannot be read\n");
+        ++failures;
+    } else {
+        std::set<Key> unique(file4.begin(), file4.end());
+        std::size_t wrongShape = 0;
+        for (const Key& key : file4) {
+            const std::uint32_t push = key[core2::kVariantPushSlot];
+            const std::uint32_t textureScale = push & core2::kPushSampledScaleMask;
+            std::uint32_t flags = 0;
+            if (key[core2::kVariantZtestSlot] != 0) flags |= core2::kPushDepthFromPosition;
+            if (key[core2::kVariantDitherSlot] != 0) flags |= core2::kPushDitherFine;
+            if ((textureScale != 1 && textureScale != 4) || (push & core2::kPushFrameScaleMask) != flags) ++wrongShape;
+        }
+        std::printf("  4x: variants.bin holds %zu keys, %zu distinct, %zu of another shape\n", file4.size(), unique.size(),
+                    wrongShape);
+        if (file4.size() != total4 || unique.size() != file4.size() || wrongShape != 0) ++failures;
+    }
+    if (stamped_scale() != 4) {
+        std::printf("  4x: prepared.bin names scale %u\n", stamped_scale());
+        ++failures;
+    }
+    if (prepare(4, "the same prepare at 4x again", &total4, &added4)) ++failures;  // ready: nothing to do
+
+    // 3. A 1x session does not use a list prepared for 4x: it compiles nothing and records what it asks for (TASK-204).
+    const auto capture = CacheFixtureCapture();
+    auto session = [&](std::uint32_t scale, const char* what, Core2AbRun& run) -> bool {
+        std::string error;
+        if (!ReplayCore2Ab(handles, capture, "GT4_CORE2_NO_SUCH_SWITCH", true, run, error, 0, scale)) {
+            std::printf("  %s: replay failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        std::printf("  %s: %llu pipelines, %llu deferred, %llu specialised batches\n", what,
+                    static_cast<unsigned long long>(run.stats.specPipelines),
+                    static_cast<unsigned long long>(run.stats.specDeferred),
+                    static_cast<unsigned long long>(run.stats.specialisedBatches));
+        return true;
+    };
+    Core2AbRun onFour, onOne;
+    const bool onFourOk = session(1, "a 1x session on the 4x prepare", onFour);
+    if (onFourOk && handles.pixelInterlock) {
+        if (onFour.stats.specPipelines != 0) ++failures;
+        if (onFour.stats.specDeferred == 0) ++failures;
+    }
+
+    // 4. A prepare at the session's scale: the list is the 1x one (the expansion adds nothing at 1x) and the next 1x
+    // session recreates every variant from the disk cache with nothing deferred, drawing the same pixels.
+    std::size_t total1 = 0, added1 = 0;
+    const bool worked1 = prepare(1, "a prepare at 1x", &total1, &added1);
+    if (!worked1 || added1 != 0 || total1 == 0) ++failures;
+    if (stamped_scale() != 1) ++failures;
+    std::vector<Key> file1;
+    if (read_keys(file1)) {
+        std::size_t wrongShape = 0;
+        for (const Key& key : file1) {
+            const std::uint32_t push = key[core2::kVariantPushSlot];
+            if ((push & core2::kPushSampledScaleMask) != 1 || (push & core2::kPushFrameScaleMask) != 0) ++wrongShape;
+        }
+        std::printf("  1x: variants.bin holds %zu keys, %zu with another shape\n", file1.size(), wrongShape);
+        if (!file1.empty() && wrongShape != 0) ++failures;
+    }
+    if (prepare(1, "a prepare at 1x on a session's list", &total1, &added1)) ++failures;  // nothing to do now
+    const bool onOneOk = session(1, "a 1x session on the 1x prepare", onOne);
+    if (onOneOk) {
+        if (onOne.stats.specDeferred != 0) ++failures;
+        if (handles.pixelInterlock && onOne.stats.specPipelines == 0) ++failures;
+        if (onFourOk && onOne.images != onFour.images) {
+            std::printf("  the pixels differ between the deferred and the prepared session\n");
+            ++failures;
+        }
+    }
+
+    // 5. The cap: with a small cap the prepare writes exactly that many keys, never a duplicate and never more.
+    fs::remove_all(folder, ignored);
+    _putenv_s("GT4_CORE2_TEST_SPEC_CAP", "8");
+    std::size_t totalCapped = 0, addedCapped = 0;
+    if (prepare(4, "a prepare at 4x under a cap of 8", &totalCapped, &addedCapped) && totalCapped != 8) ++failures;
+    _putenv_s("GT4_CORE2_TEST_SPEC_CAP", "");
+    std::vector<Key> capped;
+    if (read_keys(capped)) {
+        std::set<Key> unique(capped.begin(), capped.end());
+        std::printf("  cap 8: variants.bin holds %zu keys, %zu distinct\n", capped.size(), unique.size());
+        if (capped.size() != 8 || unique.size() != capped.size()) ++failures;
+    } else {
+        ++failures;
+    }
+
+    _putenv_s("GT4_HW_SHADER_CACHE", "");
+    fs::remove_all(folder, ignored);
+    std::printf("hw_core2_prepare_scale: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
 
@@ -6611,6 +7307,231 @@ int TestCore2GpuClut(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// TASK-186: replays a capture under an arbitrary set of environment switches (the effect toggles), for the
+// equivalence checks below. The switches are read at init, so they are cleared as soon as the renderer exists.
+bool ReplayWithEnv(const gpu::VulkanHandles& handles, const cpuref::CaptureWriter& capture,
+                   const std::vector<std::pair<const char*, const char*>>& env, Core2AbRun& out, std::string& error,
+                   uint32_t scale = 2, const std::function<void(writeback::Renderer&)>& between = {}) {
+    for (const auto& [name, value] : env) _putenv_s(name, value);
+    _putenv_s("GT4_HW_CORE", "2");
+    writeback::Renderer renderer;
+    _putenv_s("GT4_HW_CORE", "");
+    renderer.SetScale(scale, static_cast<float>(scale));
+    const bool ready = renderer.Init(handles, error);
+    for (const auto& [name, value] : env) {
+        (void)value;
+        _putenv_s(name, "");
+    }
+    if (!ready) return false;
+    if (!renderer.Core2()) {
+        error = "GT4_HW_CORE=2 did not select core 2";
+        return false;
+    }
+    if (between) between(renderer);
+    writeback::WritebackReplayTarget target(renderer);
+    cpuref::ReplaySummary summary;
+    const bool ok = cpuref::ReplayCapture(capture.Bytes(), target, summary,
+                                          [&](uint64_t, const cpuref::FrameImage& image) {
+                                              std::vector<uint8_t> rgb;
+                                              for (const display::Rgba8& p : image.image.pixels) {
+                                                  rgb.push_back(p.r);
+                                                  rgb.push_back(p.g);
+                                                  rgb.push_back(p.b);
+                                              }
+                                              out.images.push_back(std::move(rgb));
+                                              const uint8_t* slm = renderer.Slm();
+                                              out.memory.emplace_back(slm, slm + kGsMemoryBytes);
+                                              if (between) between(renderer);
+                                          },
+                                          error);
+    if (const core2::Core2Counters* stats = renderer.Core2Stats()) out.stats = *stats;
+    if (renderer.Failed()) error += " " + renderer.LastError();
+    return ok && !renderer.Failed();
+}
+
+// hw_core2_live_graphics (TASK-222): the settings the game's menu changes between two frames.
+//   - to twice or three times the scale and back: every pixel comes back as itself, so images and memory are those of a run left alone;
+//   - an effect switched off in a running renderer is the effect switched off at the start;
+//   - switched off and on again within one gap, nothing changed.
+int TestCore2LiveGraphics(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    const auto same = [](const Core2AbRun& a, const Core2AbRun& b) { return !a.images.empty() && a.images == b.images && a.memory == b.memory; };
+    const auto report = [&](bool good, const std::string& what) {
+        std::printf("  %s: %s\n", what.c_str(), good ? "ok" : "FAILED");
+        if (!good) ++failures;
+    };
+    const auto apply = [](writeback::Renderer& renderer, gt4::live::Graphics wanted) {
+        return renderer.ApplyGraphics(wanted, static_cast<float>(wanted.scale));
+    };
+    struct Named {
+        const char* name;
+        cpuref::CaptureWriter capture;
+    };
+    std::vector<Named> captures;
+    captures.push_back({"cache stream", CacheFixtureCapture()});
+    captures.push_back({"texture from a target", Core2TargetTextureCapture(3)});
+    captures.push_back({"stream over a GPU-read render", Core2StreamOverRenderCapture(6)});
+    captures.push_back({"GPU palettes", Core2GpuPaletteCapture(4)});
+    captures.push_back({"road sheen", Core2RoadSheenCapture()});
+    for (const Named& named : captures) {
+        for (const auto& [scale, other] : {std::pair{1, 3}, std::pair{2, 4}, std::pair{2, 6}}) {
+            Core2AbRun alone, moved;
+            std::string error;
+            const uint32_t start = static_cast<uint32_t>(scale);
+            bool accepted = true;
+            const bool ran = ReplayWithEnv(handles, named.capture, {}, alone, error, start) &&
+                             ReplayWithEnv(handles, named.capture, {}, moved, error, start, [&](writeback::Renderer& renderer) {
+                                 gt4::live::Graphics graphics;
+                                 graphics.scale = other;
+                                 accepted &= apply(renderer, graphics) && renderer.Scale() == static_cast<uint32_t>(other);
+                                 graphics.scale = scale;
+                                 accepted &= apply(renderer, graphics) && renderer.Scale() == start;
+                             });
+            report(ran && accepted && same(alone, moved),
+                   std::string(named.name) + ", " + std::to_string(scale) + "x to " + std::to_string(other) + "x and back" + (error.empty() ? "" : " (" + error + ")"));
+        }
+        Core2AbRun alone, switched;
+        std::string error;
+        const bool ran = ReplayWithEnv(handles, named.capture, {}, alone, error) &&
+                         ReplayWithEnv(handles, named.capture, {}, switched, error, 2, [&](writeback::Renderer& renderer) {
+                             gt4::live::Graphics off;
+                             off.scale = 2;
+                             off.flares = off.road_sheen = false;
+                             apply(renderer, off);
+                             gt4::live::Graphics on;
+                             on.scale = 2;
+                             apply(renderer, on);
+                         });
+        report(ran && same(alone, switched), std::string(named.name) + ", the effects off and on again");
+    }
+    {
+        Core2AbRun fromStart, live;
+        std::string error;
+        const bool ran = ReplayWithEnv(handles, captures.back().capture,
+                                       {{"GT4_CORE2_PERF_ROAD_SHEEN", "1"}, {"GT4_CORE2_EFFECTS_1X", "1"}, {"GT4_CORE2_PERF_FLARES", "1"}}, fromStart, error) &&
+                         ReplayWithEnv(handles, captures.back().capture, {}, live, error, 2, [&](writeback::Renderer& renderer) {
+                             gt4::live::Graphics graphics;
+                             graphics.scale = 2;
+                             graphics.flares = graphics.road_sheen = graphics.full_effect_targets = false;
+                             apply(renderer, graphics);
+                         });
+        report(ran && same(fromStart, live) && live.stats.roadSheensSkipped != 0, "the effects off in the menu are the effects off at the start");
+    }
+    std::printf("hw_core2_live_graphics: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_effect_toggles (TASK-186, owner 2026-11-06): Performance Mode is a set of independent effect switches now.
+// Every effect on must be the picture of today's accurate mode, each new GT4_CORE2_PERF_<ITEM> switch must mean exactly
+// what the older A/B switch of that item means (the same picture and the same GS memory), every item together must be
+// what GT4_CORE2_PERFORMANCE=1 did, and the flare table must be answered as zeros under the new name, on a 64 x 8
+// download.
+int TestCore2EffectToggles(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    std::string error;
+    const auto sheen = Core2RoadSheenCapture();
+    Core2AbRun new_off, old_off, bundle, all_off_names, all_on, by_default;
+    const bool replayed =
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_PERF_ROAD_SHEEN", "1"}}, new_off, error) &&
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_ROAD_SHEEN", "0"}}, old_off, error) &&
+        ReplayWithEnv(handles, sheen,
+                      {{"GT4_CORE2_PERF_ROAD_SHEEN", "1"}, {"GT4_CORE2_PERF_FLARES", "1"},
+                       {"GT4_CORE2_EFFECTS_1X", "1"}}, all_off_names, error) &&
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_PERFORMANCE", "1"}}, bundle, error) &&
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_PERF_ROAD_SHEEN", "0"}, {"GT4_CORE2_PERF_FLARES", "0"}}, all_on,
+                      error) &&
+        ReplayWithEnv(handles, sheen, {}, by_default, error);
+    if (!replayed) {
+        std::printf("  replay failed: %s\n", error.c_str());
+        ++failures;
+    } else {
+        // 1. Every effect on is today's accurate mode: the explicit 0 switches change nothing.
+        const bool same_default = all_on.images == by_default.images && all_on.memory == by_default.memory;
+        std::printf("  every effect on against the default: pictures %s\n", same_default ? "identical" : "DIFFER");
+        if (!same_default) ++failures;
+        // 2. The new road sheen switch is the old one.
+        const bool same_old = new_off.images == old_off.images && new_off.memory == old_off.memory;
+        std::printf("  road sheen: new switch skips %llu pass(es), old switch %llu, pictures %s\n",
+                    static_cast<unsigned long long>(new_off.stats.roadSheensSkipped),
+                    static_cast<unsigned long long>(old_off.stats.roadSheensSkipped), same_old ? "identical" : "DIFFER");
+        if (!same_old || new_off.stats.roadSheensSkipped == 0) ++failures;
+        // 3. Every effect together is the old Performance Mode bundle (the small effect targets at 1x are the bundle's third
+        // item, effectTargets1x_).
+        const bool same_bundle = all_off_names.images == bundle.images && all_off_names.memory == bundle.memory;
+        std::printf("  all effects off against GT4_CORE2_PERFORMANCE=1: pictures %s\n", same_bundle ? "identical" : "DIFFER");
+        if (!same_bundle) ++failures;
+    }
+
+    // 4. The flare table: GT4_CORE2_PERF_FLARES=1 answers GT4's 64 x 8 visibility table as zeros, exactly as
+    // GT4_GS_HIDE_FLARES=1 (the older name and the GSdx path's switch) does.
+    auto flare_answer = [&](const char* name, const char* value, std::vector<std::uint32_t>& words) {
+        if (name != nullptr) _putenv_s(name, value);
+        _putenv_s("GT4_HW_CORE", "2");
+        writeback::Renderer renderer;
+        _putenv_s("GT4_HW_CORE", "");
+        if (name != nullptr) _putenv_s(name, "");
+        renderer.SetScale(2, 2.0f);
+        std::string init_error;
+        if (!renderer.Init(handles, init_error) || !renderer.Core2()) return false;
+        auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+        auto xyz = [](uint32_t x, uint32_t y) { return uint64_t{x * 16} | (uint64_t{y * 16} << 16); };
+        std::vector<Qword> stream;
+        stream.push_back(PackedTag(14, true, 0, {0xE}));
+        stream.push_back(Qword{uint64_t{0} | (uint64_t{1} << 16), 0x4C});
+        stream.push_back(Qword{uint64_t{64} | (uint64_t{1} << 32), 0x4E});
+        stream.push_back(Qword{(uint64_t{63} << 16) | (uint64_t{63} << 48), 0x40});
+        stream.push_back(Qword{0, 0x18});
+        stream.push_back(Qword{(uint64_t{1} << 16) | (uint64_t{1} << 17), 0x47});
+        stream.push_back(Qword{6, 0x00});
+        stream.push_back(Qword{rgbaq(0x80336699u), 0x01});
+        stream.push_back(Qword{xyz(0, 0), 0x05});
+        stream.push_back(Qword{xyz(64, 8), 0x05});
+        stream.push_back(Qword{uint64_t{0} | (uint64_t{1} << 16), 0x50});
+        stream.push_back(Qword{0, 0x51});
+        stream.push_back(Qword{uint64_t{64} | (uint64_t{8} << 32), 0x52});
+        stream.push_back(Qword{1, 0x53});
+        stream.push_back(Qword{0, 0x7F});
+        if (!renderer.GifTransfer(1, reinterpret_cast<const uint8_t*>(stream.data()), stream.size() * sizeof(Qword))) {
+            return false;
+        }
+        words.assign(64 * 8, 0xFFFFFFFFu);
+        return renderer.ReadFifo(words.data(), words.size() * 4) == words.size() * 4;
+    };
+    std::vector<std::uint32_t> by_new, by_old, by_none;
+    if (!flare_answer("GT4_CORE2_PERF_FLARES", "1", by_new) || !flare_answer("GT4_GS_HIDE_FLARES", "1", by_old) ||
+        !flare_answer(nullptr, "", by_none)) {
+        std::printf("  flare table: the streams could not be read\n");
+        ++failures;
+    } else {
+        const auto zeros = [](const std::vector<std::uint32_t>& words) {
+            return std::all_of(words.begin(), words.end(), [](std::uint32_t word) { return word == 0u; });
+        };
+        const auto drawn = [](const std::vector<std::uint32_t>& words) {
+            return std::all_of(words.begin(), words.end(), [](std::uint32_t word) { return word == 0x80336699u; });
+        };
+        std::printf("  flare table: new switch %s, old switch %s, every effect on %s\n", zeros(by_new) ? "zeros" : "NOT zeros",
+                    zeros(by_old) ? "zeros" : "NOT zeros", drawn(by_none) ? "the drawn words" : "NOT the drawn words");
+        if (!zeros(by_new) || by_new != by_old || !drawn(by_none)) ++failures;
+    }
+    std::printf("hw_core2_effect_toggles: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_sync_trace (TASK-182): GT4_CORE2_BARRIER_TRACE (counts of barriers, pass ends, flushes, submissions and descriptor
+// traffic) and GT4_CORE2_GPU_CATEGORIES (a timestamp at each change of kind of work) are diagnostics only: the images and
+// the GS memory of every frame must be identical with each switch on and off.
+int TestCore2SyncTrace(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    for (const char* diagnostics : {"GT4_CORE2_BARRIER_TRACE", "GT4_CORE2_GPU_CATEGORIES"}) {
+        failures += CheckCore2Ab(handles, diagnostics, CacheFixtureCapture(), kCacheFixtureFrames, diagnostics, false,
+                                 [](const Core2AbRun&, const Core2AbRun&) { return 0; });
+        failures += CheckCore2Ab(handles, diagnostics, Core2GpuPaletteCapture(4), 4, diagnostics, false,
+                                 [](const Core2AbRun&, const Core2AbRun&) { return 0; });
+    }
+    std::printf("hw_core2_sync_trace: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 // hw_postfx_fxaa (IN-376, chapter 13.5): a dark buffer with one bright flat triangle whose long edges are steep
 // and shallow, composed on the GPU at 1x and 2x with and without FXAA. Edge-only FXAA must leave every pixel away
 // from the edges unchanged, change pixels along them, and only produce colours between the two flat colours.
@@ -7240,6 +8161,7 @@ int main(int argc, char** argv) {
     if (name == "hw_tone_hle_exact") return TestToneHleExact(handles);
     if (name == "hw_scale_interlaced_present") return TestScaleInterlacedPresent(handles);
     if (name == "hw_core2_interlaced_present") return TestCore2InterlacedPresent(handles);
+    if (name == "hw_core2_post_field_compose") return TestCore2PostFieldCompose(handles);
     if (name == "hw_core2_cpu_sprites") return TestCore2CpuSprites(handles);
     if (name == "hw_core2_gpu_clut") return TestCore2GpuClut(handles);
     if (name == "hw_core2_palette_segments") return TestCore2PaletteSegments(handles);
@@ -7260,14 +8182,20 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_rop") return TestCore2Rop(handles);
     if (name == "hw_core2_road_sheen") return TestCore2RoadSheen(handles);
     if (name == "hw_core2_shader_cache") return TestCore2ShaderCache(handles);
+    if (name == "hw_core2_no_ingame_compile") return TestCore2NoIngameCompile(handles);
     if (name == "hw_core2_prepare_shaders") return TestCore2PrepareShaders(handles);
+    if (name == "hw_core2_prepare_scale") return TestCore2PrepareScale(handles);
     if (name == "hw_core2_shader_guard") return TestCore2ShaderGuard(handles);
     if (name == "hw_core2_delayed_downloads") return TestCore2DelayedDownloads(handles);
     if (name == "hw_core2_compute_fills") return TestCore2ComputeFills(handles);
     if (name == "hw_core2_self_texture") return TestCore2SelfTexture(handles);
+    if (name == "hw_core2_self_copy_draw") return TestCore2SelfCopyDraw(handles);
     if (name == "hw_core2_texture_replacement") return TestCore2TextureReplacement(handles);
     if (name == "hw_core2_overlap_order") return TestCore2OverlapOrder(handles);
     if (name == "hw_core2_point_quads") return TestCore2PointQuads(handles);
+    if (name == "hw_core2_effect_toggles") return TestCore2EffectToggles(handles);
+    if (name == "hw_core2_live_graphics") return TestCore2LiveGraphics(handles);
+    if (name == "hw_core2_sync_trace") return TestCore2SyncTrace(handles);
     if (name == "hw_core2_present_scale") return TestCore2PresentScale(handles);
     if (name == "hw_core2_forced_bilinear") return TestCore2ForcedBilinear(handles);
     std::printf("unknown test: %s\n", name.c_str());

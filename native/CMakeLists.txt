@@ -56,9 +56,11 @@ if(GT4_PERF_RUNTIME_SOURCE)
     set(GT4_PERF_ASYNC_PORT OFF)
     set(GT4_PERF_PACING_PORT OFF)
     set(GT4_GS_STREAM_PORT OFF)
-    # slice200-port is the slice191 adapter with a --portable-check entry point (main.cpp only).
+    # slice200-port is the slice191 adapter with a --portable-check entry point (main.cpp only). slice425-port is the same
+    # entry point derived by prepare_external_vulkan.py --installed-game (the hand-edited slice200 text is lost).
     if((PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice191-gs-stream-port" OR
-        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice200-port") AND
+        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice200-port" OR
+        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice425-port") AND
        SHADERS STREQUAL "${GT4_PRIVATE_BASE}/private/slice153-pacing-shaders")
         # TASK-035 (slice191): the slice153 pacing port with the GS stream seam in gs.cpp
         # (prepare_external_vulkan.py --gs-stream-hooks); needs the slice191 runtime capsule.
@@ -212,6 +214,7 @@ endforeach()
 # rename) and flushes a pending save on exit. The manifest pins the derived file's SHA-256.
 set(GT4_MEMCARD_RUNTIME_SOURCE "" CACHE PATH "Verified memory card capsule: derived sio2.cpp and runtime.json")
 set(GT4_MEMCARD_FLUSH_ENABLED OFF)
+set(GT4_SECOND_PAD_ENABLED OFF)
 if(GT4_MEMCARD_RUNTIME_SOURCE)
     get_filename_component(memcard_capsule "${GT4_MEMCARD_RUNTIME_SOURCE}" ABSOLUTE)
     if(NOT EXISTS "${memcard_capsule}/sio2.cpp" OR NOT EXISTS "${memcard_capsule}/runtime.json")
@@ -229,6 +232,13 @@ if(GT4_MEMCARD_RUNTIME_SOURCE)
     set_source_files_properties("${memcard_capsule}/sio2.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${memcard_capsule}/sio2.cpp")
     set(GT4_MEMCARD_FLUSH_ENABLED ON)
+    # Fork (split screen): a capsule made with --second-pad also plugs in the second controller port.
+    string(JSON memcard_second_pad ERROR_VARIABLE memcard_no_second_pad GET "${memcard_manifest}" second_pad)
+    if(memcard_no_second_pad)
+        set(GT4_SECOND_PAD_ENABLED OFF)
+    else()
+        set(GT4_SECOND_PAD_ENABLED ON)
+    endif()
 endif()
 # TASK-027 IN-490: faster IPU video decoder, exactly the donor's results. A capsule (scripts/prepare_ipu_fast.py) replaces the
 # donor ipu/ipu.cpp with the derived source; the manifest pins the derived file's SHA-256.
@@ -270,6 +280,26 @@ if(GT4_SPU2_RUNTIME_SOURCE)
     set_source_files_properties("${spu2_capsule}/spu2.cpp" PROPERTIES
         INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop;${CMAKE_CURRENT_SOURCE_DIR}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spu2_capsule}/spu2.cpp")
+endif()
+# Issues #247, #264, #290: IOP library capsule (scripts/prepare_iop_libs_runtime.py). Replaces the donor iop/libs.cpp with the
+# derived source whose cancelled alarms are erased, so the game's USB driver no longer slows the game down with a wheel; the
+# manifest pins the derived file's SHA-256.
+set(GT4_IOP_LIBS_RUNTIME_SOURCE "" CACHE PATH "Verified IOP library capsule: derived iop/libs.cpp and runtime.json")
+if(GT4_IOP_LIBS_RUNTIME_SOURCE)
+    get_filename_component(iop_libs_capsule "${GT4_IOP_LIBS_RUNTIME_SOURCE}" ABSOLUTE)
+    if(NOT EXISTS "${iop_libs_capsule}/libs.cpp" OR NOT EXISTS "${iop_libs_capsule}/runtime.json")
+        message(FATAL_ERROR "The IOP library capsule needs libs.cpp and runtime.json")
+    endif()
+    file(READ "${iop_libs_capsule}/runtime.json" iop_libs_manifest)
+    string(JSON iop_libs_expected GET "${iop_libs_manifest}" libs_sha256)
+    file(SHA256 "${iop_libs_capsule}/libs.cpp" iop_libs_actual)
+    if(NOT iop_libs_actual STREQUAL iop_libs_expected)
+        message(FATAL_ERROR "IOP libs.cpp differs from its runtime.json pin")
+    endif()
+    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/iop/libs\\.cpp$")
+    list(APPEND RUNTIME_FILES "${iop_libs_capsule}/libs.cpp")
+    set_source_files_properties("${iop_libs_capsule}/libs.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${iop_libs_capsule}/libs.cpp")
 endif()
 # TASK-018 (native DFP wheel): USB capsule (scripts/prepare_usb_runtime.py). Replaces the donor iop/hw.cpp with the
 # derived source whose OHCI registers reach native/usb_ohci.cpp (the virtual Driving Force Pro of native/usb_dfp.cpp); the
@@ -393,6 +423,18 @@ add_library(gt4_install_paths STATIC install_paths.cpp)
 target_compile_options(gt4_install_paths PRIVATE /W4)
 target_compile_definitions(gt4_install_paths PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_include_directories(gt4_install_paths PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# TASK-218: the in-game menu's rows, keys and shortcut (overlay_menu.cpp), how it looks and moves (overlay_menu_scene.cpp and
+# overlay_menu_pictures.cpp) and its letters (overlay_text.cpp, drawn by GDI from the faces in overlay_menu_fonts.rc).
+add_library(gt4_overlay_menu STATIC overlay_menu.cpp overlay_menu_scene.cpp overlay_menu_pictures.cpp overlay_text.cpp)
+target_compile_options(gt4_overlay_menu PRIVATE /W4)
+target_include_directories(gt4_overlay_menu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(gt4_overlay_menu PUBLIC gdi32)
+enable_language(RC)
+set(GT4_MENU_FONTS "${CMAKE_CURRENT_SOURCE_DIR}/overlay_menu_fonts.rc")
+add_executable(overlay_menu_fixture overlay_menu_fixture.cpp ${GT4_MENU_FONTS})
+target_link_libraries(overlay_menu_fixture PRIVATE gt4_overlay_menu)
+target_compile_options(overlay_menu_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu COMMAND $<TARGET_FILE:overlay_menu_fixture>)
 # TASK-025 Part A / TASK-058: atomic memory card writer, used by the memcard capsule's sio2.cpp.
 add_library(gt4_memcard STATIC memcard_store.cpp)
 target_compile_options(gt4_memcard PRIVATE /W4)
@@ -417,7 +459,7 @@ target_compile_options(license_guard_fixture PRIVATE /W4)
 add_test(NAME native_license_guard COMMAND $<TARGET_FILE:license_guard_fixture>)
 # TASK-100 S3: the per-target guest-hook table (v2.00 values and the disabled Spec II default).
 # TASK-097: the standalone start rules (paths from the executable folder, receipt check, defaults, precedence, command line).
-add_executable(standalone_fixture standalone_fixture.cpp standalone.cpp)
+add_executable(standalone_fixture standalone_fixture.cpp standalone.cpp controls.cpp)
 target_compile_options(standalone_fixture PRIVATE /W4)
 target_link_libraries(standalone_fixture PRIVATE gt4_pad_mapping)  # TASK-148: parse_pad_choice for game.ini `pad`
 target_compile_definitions(standalone_fixture PRIVATE GT4_STANDALONE_SAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/standalone_samples")
@@ -464,7 +506,8 @@ target_compile_options(mtvu_journal_fixture PRIVATE /W4)
 # TASK-090: the VU1 tap lives with the worker that emits PATH1 (coregs3_tap.cpp); an unconfigured tap is one branch.
 # TASK-090 S1: the `.gt4gs` PATH2/PATH3 recorder lives next to it (coregs3_gsstream.cpp), written from the same EE
 # acceptance points; the file is written at shutdown from a preallocated ring.
-add_library(gt4_mtvu_runtime STATIC mtvu_runtime.cpp coregs3/coregs3_tap.cpp coregs3/coregs3_gsstream.cpp)
+add_library(gt4_mtvu_runtime STATIC mtvu_runtime.cpp coregs3/coregs3_tap.cpp coregs3/coregs3_gsstream.cpp
+    coregs3/coregs3_routing.cpp)
 target_include_directories(gt4_mtvu_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
 target_link_libraries(gt4_mtvu_runtime PUBLIC gt4_mtvu_journal gt4_mtvu_measure gt4_perf_probe gt4_quickfix)
 target_compile_options(gt4_mtvu_runtime PRIVATE /W4)
@@ -736,7 +779,15 @@ if(GT4_PERF_RUNTIME_SOURCE)
        NOT perf_donor_head STREQUAL "1b4808793a12c45125262fd2d5f50a9ec9f7c020" OR perf_donor_dirty)
         message(FATAL_ERROR "Performance donor requires pinned clean checkout")
     endif()
+    set(perf_capsule_manifest "${perf_manifest}")
     foreach(directory IN ITEMS PORT SHADERS)
+        # The slice425 adapter has its own pin; the runtime capsule manifests name the slice200 one.
+        set(perf_manifest "${perf_capsule_manifest}")
+        if(directory STREQUAL "PORT" AND PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice425-port")
+            set(perf_port_pin "${GT4_ROOT}/docs/inputs/slice425-port.json")
+            file(READ "${perf_port_pin}" perf_manifest)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${perf_port_pin}")
+        endif()
         string(JSON perf_input_count LENGTH "${perf_manifest}" inputs "${directory}")
         math(EXPR perf_input_last "${perf_input_count} - 1")
         set(expected_input_files)
@@ -757,6 +808,7 @@ if(GT4_PERF_RUNTIME_SOURCE)
             message(FATAL_ERROR "Unexpected file in performance ${directory} capsule")
         endif()
     endforeach()
+    set(perf_manifest "${perf_capsule_manifest}")
     file(GLOB perf_files CONFIGURE_DEPENDS RELATIVE "${perf_source}" "${perf_source}/*")
     list(SORT perf_files)
     set(perf_sources system.cpp vif.cpp vu_micro.cpp)
@@ -974,6 +1026,18 @@ else()
     set(GT4_ACHIEVEMENTS_FIXTURE_LIB gt4_achievements)
     set(GT4_ACHIEVEMENTS_SPEC2_LIB gt4_achievements_spec2_fixture)
 endif()
+# TASK-218: the menu over the running game (docs/tasks/RC18-OVERLAY-MENU.md): the rows of this game and the loop that holds it still.
+add_library(gt4_overlay_menu_host STATIC overlay_menu_host.cpp overlay_menu_rows.cpp)
+target_link_libraries(gt4_overlay_menu_host PUBLIC gt4_overlay_menu gt4_quickfix native_host_io)
+target_compile_options(gt4_overlay_menu_host PRIVATE /W4)
+add_executable(overlay_menu_host_fixture overlay_menu_host_fixture.cpp ${GT4_MENU_FONTS})
+target_link_libraries(overlay_menu_host_fixture PRIVATE gt4_overlay_menu_host)
+target_compile_options(overlay_menu_host_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu_host COMMAND overlay_menu_host_fixture)
+add_executable(overlay_menu_scene_fixture overlay_menu_scene_fixture.cpp ${GT4_MENU_FONTS})
+target_link_libraries(overlay_menu_scene_fixture PRIVATE gt4_overlay_menu_host)
+target_compile_options(overlay_menu_scene_fixture PRIVATE /W4)
+add_test(NAME native_overlay_menu_scene COMMAND overlay_menu_scene_fixture)
 # Windows icon and version resource of the game executable (display name "Gran Turismo 4").
 set(GT4_BRANDING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../launcher/assets/brand" CACHE PATH "Brand assets folder (official or neutral)")
 set(GT4_VERSION "1.0.0")
@@ -990,7 +1054,7 @@ endif()
 # after the standalone rules of standalone.cpp built the command line and environment the launcher would have passed.
 set_source_files_properties("${PORT}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "main=gt4_donor_main")
 add_executable(gt4vulkan "${PORT}/main.cpp" game_main.cpp standalone.cpp window.cpp crash_dump.cpp
-               ${GT4VULKAN_RESOURCES})
+               ${GT4VULKAN_RESOURCES} ${GT4_MENU_FONTS})
 # TASK-159: the host side of the call that scripts/camera360_units.py adds to the translated chase camera. An EE library built
 # from those units needs it; one built from the plain units leaves it unused.
 target_sources(gt4vulkan PRIVATE camera_360_hook.cpp fov_adjust_hook.cpp)
@@ -1019,10 +1083,13 @@ target_include_directories(gt4vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(GT4_MEMCARD_FLUSH_ENABLED)
     # window.cpp calls the capsule's flush_cards_now() on exit (TASK-025 Part A / TASK-058).
     target_compile_definitions(gt4vulkan PRIVATE GT4_MEMCARD_FLUSH_OVERLAY)
+    if(GT4_SECOND_PAD_ENABLED)
+        target_compile_definitions(gt4vulkan PRIVATE GT4_SECOND_PAD)
+    endif()
 endif()
 target_link_libraries(gt4vulkan PRIVATE
     "${GAME_LIBRARY}"
-    ps2runtime_vulkan native_host_io gt4_achievements user32 bcrypt)
+    ps2runtime_vulkan native_host_io gt4_achievements gt4_overlay_menu_host user32 bcrypt)
 # TASK-075: SDL3.dll and its licence next to the executables that load it (the build tree; make_distribution ships them).
 add_custom_command(TARGET gt4vulkan POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GT4_SDL3_ROOT}/${GT4_SDL3_RUNTIME_DLL}" "$<TARGET_FILE_DIR:gt4vulkan>/SDL3.dll")
@@ -1102,6 +1169,10 @@ add_executable(coregs3_fixture coregs3/coregs3_fixture.cpp)
 target_link_libraries(coregs3_fixture PRIVATE gt4_coregs3)
 target_compile_options(coregs3_fixture PRIVATE /W4)
 add_test(NAME native_coregs3 COMMAND $<TARGET_FILE:coregs3_fixture>)
+add_executable(coregs3_routing_fixture coregs3/coregs3_routing_fixture.cpp coregs3/coregs3_routing.cpp)
+target_link_libraries(coregs3_routing_fixture PRIVATE gt4_coregs3 gt4_perf_probe)
+target_compile_options(coregs3_routing_fixture PRIVATE /W4)
+add_test(NAME native_coregs3_routing COMMAND $<TARGET_FILE:coregs3_routing_fixture>)
 # TASK-090: the measured VU1 vertex transform (docs/COREGS3-HOOKS.md §10.2), on hand-checked pairs and synthetic cases.
 add_executable(coregs3_vertex_fixture coregs3/coregs3_vertex_fixture.cpp)
 target_link_libraries(coregs3_vertex_fixture PRIVATE gt4_coregs3)

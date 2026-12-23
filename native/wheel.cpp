@@ -346,26 +346,6 @@ PedalAxisMode parse_pedal_axis_mode(std::string_view text, const std::string &so
            "' (expected inverted, normal, positive, combined_negative, or combined_positive)");
 }
 
-const char *curve_name(Curve curve) {
-  switch (curve) {
-  case Curve::linear:
-    return "linear";
-  case Curve::quadratic:
-    return "quadratic";
-  case Curve::cubic:
-    return "cubic";
-  case Curve::s_curve:
-    return "s_curve";
-  case Curve::smooth_power:
-    return "smooth_power";
-  case Curve::sublinear:
-    return "sublinear";
-  case Curve::logarithmic:
-    return "logarithmic";
-  }
-  return "linear";
-}
-
 SourceRef parse_source_ref(std::string_view text, const std::string &source_name, std::size_t line_no) {
   text = trim(text);
   if (text.empty() || text == "none")
@@ -615,7 +595,21 @@ WheelConfig parse_wheel_config(std::string_view text, const std::string &source_
             config.ffb.damper = d;
           } else if (key == "invert") {
             config.ffb.invert = parse_bool_token(value, source_name, line_no);
-          } else if (key == "centering_spring" || key == "curb_rumble") {
+          } else if (key == "centering_spring" || key == "centring_spring") {
+            // TASK-192: the game's own centring springs. "off" (the default) plays neither the game's spring effects nor the
+            // DFP's default spring; "game" plays them. A 1.2.x file's amount or boolean still parses: nonzero means "game".
+            const std::string_view token = trim(value);
+            if (token == "\"off\"" || token == "false") {
+              config.ffb.centering_spring = false;
+            } else if (token == "\"game\"" || token == "true") {
+              config.ffb.centering_spring = true;
+            } else {
+              const double amount = parse_double_token(token, source_name, line_no, "centering_spring");
+              if (amount < 0.0 || amount > 1.0)
+                fail(source_name, line_no, "ffb centering_spring must be \"off\" or \"game\"");
+              config.ffb.centering_spring = amount > 0.0;
+            }
+          } else if (key == "curb_rumble") {
             // Pad bridge rumble shaping; the game's own forces replace it. Ignored.
           } else {
             fail(source_name, line_no, "unknown [ffb] key '" + std::string(key) + "'");
@@ -686,7 +680,8 @@ std::string serialize_wheel_config(const WheelConfig &config) {
   out << "enabled = " << (config.ffb.enabled ? "true" : "false") << "\n";
   out << "strength = " << config.ffb.strength << "\n";
   out << "damper = " << config.ffb.damper << "\n";
-  out << "invert = " << (config.ffb.invert ? "true" : "false") << "\n\n";
+  out << "invert = " << (config.ffb.invert ? "true" : "false") << "\n";
+  out << "centering_spring = \"" << (config.ffb.centering_spring ? "game" : "off") << "\"\n\n";
 
   out << "[buttons]\n";
   for (std::size_t i = 0; i < button_slots.size(); ++i) {
@@ -817,6 +812,11 @@ bool extract_guid_vid_pid(std::string_view guid, std::uint16_t &vid, std::uint16
   return true;
 }
 
+bool uses_plain_haptic_start(std::uint16_t vid, std::uint16_t pid) {
+  // Logitech G920 (both modes) and G923 for Xbox.
+  return vid == 0x046D && (pid == 0xC261 || pid == 0xC262 || pid == 0xC26D || pid == 0xC26E);
+}
+
 bool is_known_wheel_vid_pid(std::uint16_t vid, std::uint16_t pid) {
   struct Model {
     std::uint16_t vid, pid;
@@ -871,20 +871,42 @@ bool is_candidate_wheel_device(bool sdl_is_wheel_type, bool sdl_is_gamepad, std:
 int select_primary_device(const WheelConfig &config, const std::vector<DeviceReading> &devices) {
   if (!config.enabled)
     return -1;
-  int selected = -1;
+  std::vector<int> matches;
+  const std::string wanted = to_lower_ascii(config.device_guid);
   for (std::size_t i = 0; i < devices.size(); ++i) {
     const auto &device = devices[i];
-    if (!config.device_guid.empty()) {
-      if (to_lower_ascii(device.guid) == to_lower_ascii(config.device_guid)) {
-        if (selected >= 0)
-          return -1;
-        selected = static_cast<int>(i);
-      }
-    } else if (is_candidate_wheel_device(device.is_wheel, device.is_gamepad, device.name, device.guid)) {
-      return static_cast<int>(i);
-    }
+    if (wanted.empty() ? is_candidate_wheel_device(device.is_wheel, device.is_gamepad, device.name, device.guid)
+                       : to_lower_ascii(device.guid) == wanted)
+      matches.push_back(static_cast<int>(i));
   }
-  return selected;
+  if (matches.empty())
+    return -1;
+  // One wheel can be listed twice (issue #243, from luanantony's PR #258): the Logitech G920 shows a gamepad node beside its
+  // own, sometimes with the same GUID, and only its own node plays forces. The node that is not a gamepad wins.
+  for (const int index : matches) {
+    const auto &device = devices[static_cast<std::size_t>(index)];
+    if (device.is_wheel && !device.is_gamepad)
+      return index;
+  }
+  if (wanted.empty() || matches.size() == 1)
+    return matches.front();
+  // Several devices with the chosen GUID and no node of the wheel's own: a wheel is still told apart from plain gamepads.
+  for (const int index : matches)
+    if (devices[static_cast<std::size_t>(index)].is_wheel)
+      return index;
+  return -1;
+}
+
+std::int16_t resting_axis_value(const WheelConfig &config, std::size_t axis) {
+  for (const PedalConfig *pedal : {&config.throttle, &config.brake, &config.clutch, &config.handbrake}) {
+    if (pedal->source.kind != SourceKind::axis || pedal->source.index != axis)
+      continue;
+    if (pedal->mode == PedalAxisMode::inverted)
+      return 32767;
+    if (pedal->mode == PedalAxisMode::normal)
+      return -32768;
+  }
+  return 0;
 }
 
 gt4::usb::DfpInput map_dfp_input(const WheelConfig &config, const std::vector<DeviceReading> &devices, int primary,
@@ -998,7 +1020,8 @@ SDL_HapticEffect sdl_effect(EffectKind kind, const EffectParams &params) {
 // active (2026-11-05). Features the device lacks are never called (the R5 has no autocentre).
 class SdlHapticSink final : public HapticSink {
 public:
-  SdlHapticSink(SDL_Haptic *haptic, Uint32 features) : haptic_(haptic), features_(features) {}
+  SdlHapticSink(SDL_Haptic *haptic, Uint32 features, bool plain_start)
+      : haptic_(haptic), features_(features), plain_start_(plain_start) {}
   ~SdlHapticSink() override { release(); }
 
   bool create(EffectKind kind, const EffectParams &params) override {
@@ -1007,7 +1030,7 @@ public:
       return false;
     SDL_HapticEffect effect = sdl_effect(kind, params);
     ids_[index] = SDL_CreateHapticEffect(haptic_, &effect);
-    if (ids_[index] < 0)
+    if (ids_[index] < 0 && errors_++ < 20)
       std::fprintf(stderr, "[wheel] DFP %s effect not created: %s\n", effect_kind_name(kind), SDL_GetError());
     return ids_[index] >= 0;
   }
@@ -1026,9 +1049,25 @@ public:
     const int id = ids_[static_cast<std::size_t>(kind)];
     if (!haptic_ || id < 0)
       return false;
-    if (SDL_RunHapticEffect(haptic_, id, SDL_HAPTIC_INFINITY))
+    if (SDL_RunHapticEffect(haptic_, id, plain_start_ ? 1u : SDL_HAPTIC_INFINITY)) {
+      // Once per effect: whether the device really plays it. A driver can accept the start and stay silent (issue #298).
+      bool &reported = reported_[static_cast<std::size_t>(kind)];
+      if (!reported)
+        std::fprintf(stderr, "[wheel] %s effect started, the wheel says %s\n", effect_kind_name(kind),
+                     SDL_GetHapticEffectStatus(haptic_, id) ? "it plays" : "it does not play");
+      reported = true;
       return true;
+    }
     std::fprintf(stderr, "[wheel] DFP %s effect not started: %s\n", effect_kind_name(kind), SDL_GetError());
+    return false;
+  }
+  bool stop(EffectKind kind) override {
+    const int id = ids_[static_cast<std::size_t>(kind)];
+    if (!haptic_ || id < 0)
+      return false;
+    if (SDL_StopHapticEffect(haptic_, id))
+      return true;
+    std::fprintf(stderr, "[wheel] DFP %s effect not stopped: %s\n", effect_kind_name(kind), SDL_GetError());
     return false;
   }
   void stop_all() override {
@@ -1036,8 +1075,10 @@ public:
       SDL_StopHapticEffects(haptic_);
   }
   void set_gain(int percent) override {
-    if (haptic_ && (features_ & SDL_HAPTIC_GAIN))
-      SDL_SetHapticGain(haptic_, percent);
+    if (!haptic_ || !(features_ & SDL_HAPTIC_GAIN) || (plain_start_ && percent == 0))
+      return;
+    if (!SDL_SetHapticGain(haptic_, percent) && errors_++ < 20)
+      std::fprintf(stderr, "[wheel] force gain %d%% refused: %s\n", percent, SDL_GetError());
   }
   void release() override {
     if (!haptic_)
@@ -1058,6 +1099,8 @@ public:
 private:
   SDL_Haptic *haptic_;
   Uint32 features_;
+  bool plain_start_; // uses_plain_haptic_start
+  std::array<bool, effect_kind_count> reported_{};
   std::array<int, effect_kind_count> ids_{-1, -1, -1, -1};
   int errors_ = 0;
 };
@@ -1071,16 +1114,20 @@ std::unique_ptr<HapticSink> open_sdl_haptics(void *device) {
   }
   const Uint32 features = SDL_GetHapticFeatures(haptic);
   // Opening never enables force: the gain stays 0 until the first force starts the effects, and the device's own
-  // autocentre is off, because the game's springs (and the DFP's default spring) are played as effects.
+  // autocentre is off, because the game's own spring effects are played as effects and the DFP default spring is ignored
+  // (TASK-194, as PCSX2 does).
+  const bool plain_start = uses_plain_haptic_start(SDL_GetJoystickVendor(joystick), SDL_GetJoystickProduct(joystick));
   if (features & SDL_HAPTIC_GAIN)
-    SDL_SetHapticGain(haptic, 0);
+    SDL_SetHapticGain(haptic, plain_start ? 100 : 0);
   if (features & SDL_HAPTIC_AUTOCENTER)
     SDL_SetHapticAutocenter(haptic, 0);
   std::fprintf(stderr, "[wheel] force feedback device: constant=%s spring=%s damper=%s friction=%s gain=%s autocenter=%s\n",
                (features & SDL_HAPTIC_CONSTANT) ? "yes" : "no", (features & SDL_HAPTIC_SPRING) ? "yes" : "no",
                (features & SDL_HAPTIC_DAMPER) ? "yes" : "no", (features & SDL_HAPTIC_FRICTION) ? "yes" : "no",
                (features & SDL_HAPTIC_GAIN) ? "yes" : "no", (features & SDL_HAPTIC_AUTOCENTER) ? "yes" : "no");
-  return std::make_unique<SdlHapticSink>(haptic, features);
+  if (plain_start)
+    std::fprintf(stderr, "[wheel] this wheel gets its forces the way the launcher's force test sends them\n");
+  return std::make_unique<SdlHapticSink>(haptic, features, plain_start);
 }
 
 // The haptics of the running game, for the exit hook: std::exit() skips the local WheelInput's destructor.
@@ -1149,7 +1196,8 @@ std::string WheelInput::force_summary() const {
       << stats.updates_sent << ", effects started " << stats.starts << ", haptic device "
       << (stats.device_open ? "open" : "none") << ", effects " << (stats.effects_supported ? "supported" : "none")
       << ", game forces played " << stats.forces_played << ", reached the wheel "
-      << (stats.forces_played > 0 ? "yes" : "no");
+      << (stats.forces_played > 0 ? "yes" : "no") << ", centering spring "
+      << (config_.ffb.centering_spring ? "game" : "off");
   return out.str();
 }
 
@@ -1260,11 +1308,26 @@ std::uint32_t WheelInput::primary_instance_id() const {
   return primary_joystick_ ? SDL_GetJoystickID(primary_joystick_) : 0;
 }
 
-void WheelInput::prepare(bool focused) {
+void WheelInput::set_force_strength(double strength) {
+  config_.ffb.strength = std::clamp(strength, 0.0, 2.0);
+  haptics_.set_strength(config_.ffb.strength);
+}
+
+void WheelInput::hide_buttons(std::uint16_t buttons) {
+  if (!config_.enabled || (last_input_.buttons & buttons) == 0)
+    return;
+  gt4::usb::DfpInput seen = last_input_;
+  seen.buttons &= static_cast<std::uint16_t>(~buttons);
+  gt4::usb::DfpBridge::shared().set_input(seen);
+}
+
+void WheelInput::prepare(bool focused, bool for_menu) {
   owned_device_ids_.clear();
   if (!config_.enabled || !sdl_initialized_)
     return;
   SDL_UpdateJoysticks();
+  // Nothing reads SDL's event queue here: without this it fills with wheel movements up to its limit of 65,535.
+  SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
   const std::uint64_t now_ms = SDL_GetTicks();
   if (now_ms >= next_scan_ms_ || devices_.empty()) {
     next_scan_ms_ = now_ms + 2000;
@@ -1280,8 +1343,14 @@ void WheelInput::prepare(bool focused) {
     reading.name = device.name;
     reading.is_wheel = device.is_wheel;
     reading.is_gamepad = device.is_gamepad;
-    for (int i = 0; i < SDL_GetNumJoystickAxes(device.joystick); ++i)
-      reading.axes.push_back(SDL_GetJoystickAxis(device.joystick, i));
+    // SDL answers 0 for an axis the wheel has not reported yet, which is half travel on most pedals: until the first report
+    // the axis reads as at rest (issue #242, from luanantony's PR #256).
+    for (int i = 0; i < SDL_GetNumJoystickAxes(device.joystick); ++i) {
+      Sint16 initial = 0;
+      const bool reported = SDL_GetJoystickAxisInitialState(device.joystick, i, &initial);
+      reading.axes.push_back(reported ? SDL_GetJoystickAxis(device.joystick, i)
+                                      : resting_axis_value(config_, static_cast<std::size_t>(i)));
+    }
     for (int i = 0; i < SDL_GetNumJoystickButtons(device.joystick); ++i)
       reading.buttons.push_back(SDL_GetJoystickButton(device.joystick, i));
     for (int i = 0; i < SDL_GetNumJoystickHats(device.joystick); ++i)
@@ -1295,18 +1364,20 @@ void WheelInput::prepare(bool focused) {
     if (device.instance_id == selected_id)
       resolved = device.joystick;
   set_primary(resolved, focused);
-  // Ownership: the gamepad path never reads the wheel or a device bound by GUID (when that GUID is unique).
+  // Ownership: the gamepad path never reads the wheel, its second node (same GUID) or a device bound by GUID (when that GUID
+  // is unique).
+  const std::string selected_guid = selected < 0 ? std::string() : readings[static_cast<std::size_t>(selected)].guid;
   for (const auto &device : readings)
-    if (device.instance_id == selected_id ||
+    if (device.instance_id == selected_id || (!selected_guid.empty() && device.guid == selected_guid) ||
         (references_device(device.guid) &&
          std::count_if(readings.begin(), readings.end(),
                        [&device](const DeviceReading &candidate) { return candidate.guid == device.guid; }) == 1))
       owned_device_ids_.push_back(device.instance_id);
 
   gt4::usb::DfpBridge &bridge = gt4::usb::DfpBridge::shared();
-  bridge.set_input(focused ? map_dfp_input(config_, readings, selected, bridge.forces().range_degrees)
-                           : gt4::usb::DfpInput{});
-  haptics_.set_active(focused);
+  last_input_ = focused ? map_dfp_input(config_, readings, selected, bridge.forces().range_degrees) : gt4::usb::DfpInput{};
+  bridge.set_input(for_menu ? gt4::usb::DfpInput{} : last_input_);
+  haptics_.set_active(focused && !for_menu);
 }
 
 void WheelInput::stop() {

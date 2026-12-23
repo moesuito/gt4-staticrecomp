@@ -20,7 +20,9 @@
 #include "coregs3/hw_coregs3_present.hpp"
 #include "coregs3_present.hpp"
 #include "coregs3_live_world.hpp"
+#include "../overlay_surface.hpp"
 #include "hud/hw_hud_layer.hpp"
+#include "hud/hw_shape_layer.hpp"
 #include "writeback/hw_gs_vulkan_device_table.hpp"
 #include "writeback/hw_gs_present_scheduler.hpp"
 #include "writeback/hw_gs_writeback.hpp"
@@ -349,9 +351,64 @@ struct Backend::Impl {
   }
 
   // TASK-135, TASK-175: the performance HUD (GT4_HW_HUD=1 the full panel, GT4_HW_HUD=fps the frame rate alone); null when off.
-  const gt4::hw::hud::Mode hud_mode = gt4::hw::hud::mode_from_setting(std::getenv("GT4_HW_HUD"));
-  const bool hud_wanted = hud_mode != gt4::hw::hud::Mode::off;
+  // TASK-218: the menu can change it while the game runs (overlay_surface.hpp).
+  gt4::hw::hud::Mode hud_mode = gt4::hw::hud::mode_from_setting(std::getenv("GT4_HW_HUD"));
   std::unique_ptr<gt4::hw::hud::Layer> hud_layer;
+  std::mutex hud_present_mutex;  // hud_layer against note_present() of the presentation thread, when the menu replaces the layer
+  // TASK-218: our own menu, over everything.
+  gt4::overlay::Surface::Frame menu_frame;
+  std::unique_ptr<gt4::hw::hud::ShapeLayer> menu_layer;
+  bool menu_failed = false;
+
+  void make_hud_layer() {
+    const std::string scale = renderer != nullptr ? std::to_string(renderer->Scale()) : std::string();
+    auto layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale, hud_mode);
+    const std::lock_guard<std::mutex> lock(hud_present_mutex);
+    hud_layer = std::move(layer);
+  }
+
+  // Before a picture is recorded: what the player changed in the menu. Replacing Vulkan objects waits for the device, which only
+  // happens when the performance display changes or the menu opens at another size.
+  void prepare_overlays() {
+    const int asked = gt4::overlay::performance_display_request().load(std::memory_order_relaxed);
+    if (asked != gt4::overlay::kFromStart) {
+      const gt4::hw::hud::Mode wanted = asked == gt4::overlay::kHudFull  ? gt4::hw::hud::Mode::full
+                                        : asked == gt4::overlay::kHudFps ? gt4::hw::hud::Mode::fps_only
+                                                                         : gt4::hw::hud::Mode::off;
+      if (wanted != hud_mode) {
+        pacer_drain();
+        device_wait_idle();
+        hud_mode = wanted;
+        if (wanted == gt4::hw::hud::Mode::off) {
+          const std::lock_guard<std::mutex> lock(hud_present_mutex);
+          hud_layer.reset();
+        } else {
+          make_hud_layer();
+        }
+      }
+    }
+    gt4::overlay::menu_surface().update(menu_frame);
+    if (!menu_frame.visible || menu_failed || !swapchain) return;
+    if (!menu_layer) menu_layer = std::make_unique<gt4::hw::hud::ShapeLayer>(physical, device, frame_slots);
+    if (menu_layer->must_wait(swapchain_format, extent)) {
+      pacer_drain();
+      device_wait_idle();
+    }
+    if (!menu_layer->prepare(swapchain_format, extent)) fail_menu();
+  }
+
+  void fail_menu() {
+    menu_failed = true;
+    std::fprintf(stderr, "[menu] the menu could not be drawn; it stays hidden\n");
+  }
+
+  void record_overlays(VkCommandBuffer cmd, std::uint32_t index, const gt4::hw::hud::ShapeLayer::Picture &picture) {
+    if (!present_transform.upright()) return;
+    const std::uint32_t slot = static_cast<std::uint32_t>(submissions % frame_slots);
+    if (hud_layer) hud_layer->record(cmd, slot, draw_images[index], swapchain_format, extent);
+    if (!menu_frame.visible || menu_failed || !menu_layer) return;
+    if (!menu_layer->record(cmd, slot, draw_images[index], menu_frame, picture)) fail_menu();
+  }
 
   // vkQueuePresentKHR with the log's id and times, counted as shown or failed (TASK-174).
   VkResult queue_present(VkQueue on, VkPresentInfoKHR &present) {
@@ -365,7 +422,10 @@ struct Backend::Impl {
   }
 
   VkResult queue_present_timed(VkQueue on, VkPresentInfoKHR &present) {
-    if (hud_layer) hud_layer->note_present();
+    {
+      const std::lock_guard<std::mutex> lock(hud_present_mutex);
+      if (hud_layer) hud_layer->note_present();
+    }
     if (!frametime_path && !present_wait_enabled) return present_locked(on, present);
     if (frametime_path && !frametime_file) {
       frametime_file = std::fopen(frametime_path, "w");
@@ -410,7 +470,8 @@ struct Backend::Impl {
   // TASK-145: why the swapchain is rebuilt (logged with each rebuild), and a VK_SUBOPTIMAL_KHR seen since the last frame
   // end. A suboptimal swapchain still presents; it is rebuilt only when the surface size changed, since every rebuild
   // makes the compositor show what lies behind the window for a frame.
-  enum class Rebuild : int { none, window_size, acquire_out_of_date, present_out_of_date, suboptimal_size };
+  enum class Rebuild : int { none, window_size, acquire_out_of_date, present_out_of_date, suboptimal_size, present_mode };
+  gt4::live::Graphics graphics;  // TASK-222: what holds now
   std::atomic<int> rebuild_reason{static_cast<int>(Rebuild::none)};
   std::atomic<bool> suboptimal_seen{false};
   std::uint64_t suboptimal_kept = 0;
@@ -577,6 +638,7 @@ struct Backend::Impl {
     device_wait_idle();
     frametime_close();
     hud_layer.reset();
+    menu_layer.reset();
     destroy_upload();
     coregs3_present.reset();  // the live layer's images, pipeline and command pool go before the device
     renderer.reset();  // GPU drawer resources are released before the device
@@ -686,6 +748,7 @@ struct Backend::Impl {
     if (!swapchain) return;
     frametime_drain();
     if (hud_layer) hud_layer->targets_gone();
+    if (menu_layer) menu_layer->targets_gone();
     for (std::uint32_t i = 0; i < image_count; ++i) {
       if (render_finished[i]) vkDestroySemaphore(device, render_finished[i], nullptr);
       render_finished[i] = VK_NULL_HANDLE;
@@ -717,7 +780,7 @@ struct Backend::Impl {
       image.samples = VK_SAMPLE_COUNT_1_BIT;
       image.tiling = VK_IMAGE_TILING_OPTIMAL;
       image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (hud_wanted ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VkImageUsageFlags{0});
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
       image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       if (gt4_hwd_vkCreateImage(device, &image, nullptr, &pictures[i]) != VK_SUCCESS) return false;
@@ -1198,10 +1261,7 @@ struct Backend::Impl {
       error = "could not create the presentation pictures";
       return false;
     }
-    if (hud_wanted && !hud_layer) {
-      const char *scale = std::getenv("GT4_HW_SCALE");
-      hud_layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale != nullptr ? scale : "", hud_mode);
-    }
+    if (hud_mode != gt4::hw::hud::Mode::off && !hud_layer) make_hud_layer();
     resize_pending = false;
     return true;
   }
@@ -1336,9 +1396,7 @@ struct Backend::Impl {
       blit.dstOffsets[1] = {destination.x1, destination.y1, 1};
       gt4_hwd_vkCmdBlitImage(cmd, upload.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, draw_images[index],
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-      if (hud_layer && present_transform.upright()) {
-        hud_layer->record(cmd, static_cast<std::uint32_t>(submissions % frame_slots), draw_images[index], swapchain_format, extent);
-      }
+      record_overlays(cmd, index, {upload.image, level, lw, lh, destination.x0, destination.y0, destination.x1, destination.y1});
     });
   }
 
@@ -1829,6 +1887,7 @@ struct Backend::Impl {
       return;
     }
     ++present_requests;
+    prepare_overlays();
     const auto step_start = std::chrono::steady_clock::now();
     present_on_path(frame, frames_left_out);
     gs_present_step_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - step_start).count();
@@ -1927,6 +1986,11 @@ static float scale_offset_normal(std::uint32_t scale) {
   return static_cast<float>(scale) + 0.1f;
 }
 
+static float scale_shift(std::uint32_t scale, HalfPixel mode) {
+  if (mode == HalfPixel::off) return 1.0f;
+  return mode == HalfPixel::normal ? scale_offset_normal(scale) : static_cast<float>(scale);
+}
+
 Backend::Backend() : impl_(std::make_unique<Impl>()) {}
 Backend::~Backend() = default;
 
@@ -1970,13 +2034,9 @@ bool Backend::init(const Options &options, std::string &error) {
                    ceiling);
       scale = ceiling;
     }
-    float shift = static_cast<float>(scale);
-    if (options.half_pixel == HalfPixel::off) {
-      shift = 1.0f;
-    } else if (options.half_pixel == HalfPixel::normal) {
-      shift = scale_offset_normal(scale);
-    }
-    s.renderer->SetScale(scale, shift);
+    s.renderer->SetScale(scale, scale_shift(scale, options.half_pixel));
+    s.graphics = gt4::live::from_environment();
+    s.graphics.scale = static_cast<int>(scale);
   }
   if (!s.renderer->Init(handles, error)) {
     s.shutdown();
@@ -2069,8 +2129,53 @@ void Backend::set_stream_event_handler(StreamEventHandler handler, void *context
   impl_->stream_context = context;
 }
 
-bool Backend::prepare_shaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error) {
-  return impl_->renderer->PrepareCore2Shaders(progress, error);
+bool Backend::prepare_shaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
+                              std::size_t *recorded, std::size_t *added) {
+  return impl_->renderer->PrepareCore2Shaders(progress, error, recorded, added);
+}
+
+void Backend::prepare_scale(int scale, gt4::live::ShaderWork &work) {
+  std::string error;
+  const bool ready = impl_->renderer->PrepareCore2Shaders(
+      [&work](std::size_t done, std::size_t total) {
+        work.total = static_cast<int>(total);
+        work.done = static_cast<int>(done);
+      },
+      error, nullptr, nullptr, static_cast<std::uint32_t>(scale), &work.stop);
+  if (!ready) std::fprintf(stderr, "[hw] shaders of scale %d not prepared: %s\n", scale, error.c_str());
+}
+
+gt4::live::Graphics Backend::apply_graphics(const gt4::live::Graphics &wanted) {
+  Impl &s = *impl_;
+  gt4::live::Graphics next = wanted;
+  next.scale = std::clamp(wanted.scale, 1, static_cast<int>(std::max<std::uint32_t>(1u, s.report.max_image_dimension_2d / 1280u)));
+  if (!s.renderer || next == s.graphics) return s.graphics;
+  // Nothing on the way to the screen may still use an image that goes.
+  s.pacer_drain();
+  s.device_wait_idle();
+  if (next.vsync != s.graphics.vsync) {
+    s.present_mode = next.vsync ? gt4::pacing::PresentMode::fifo : gt4::pacing::PresentMode::immediate;
+    if (s.swapchain) s.request_rebuild(Impl::Rebuild::present_mode);
+  }
+  const std::uint32_t scale = static_cast<std::uint32_t>(next.scale);
+  s.renderer->ApplyGraphics(next, scale_shift(scale, s.options.half_pixel));
+  next.scale = static_cast<int>(s.renderer->Scale());
+  const bool rescaled = next.scale != s.graphics.scale;
+  s.graphics = next;
+  if (rescaled && s.hud_layer) s.make_hud_layer();  // it names the scale
+  hwgs::writeback::GpuFrame composed;
+  if (s.window && s.shownFrame.valid && s.renderer->ComposeFrameGpu(composed)) {
+    s.gpuImage = reinterpret_cast<VkImage>(composed.image);
+    s.shownFrame.width = composed.width;
+    s.shownFrame.height = composed.height;
+    s.shownOnGpu = true;
+  } else if (rescaled && s.shownOnGpu) {
+    s.shownFrame.valid = false;  // its image is gone
+    s.gpuImage = VK_NULL_HANDLE;
+  }
+  std::fprintf(stderr, "[hw] graphics changed: scale %d, flares %d, road sheen %d, full effect targets %d, fxaa %d, sharpening %d, textures %d, vsync %d\n",
+               next.scale, next.flares, next.road_sheen, next.full_effect_targets, next.fxaa, next.sharpening, next.textures, next.vsync);
+  return next;
 }
 
 bool Backend::gif_transfer(int path, const std::uint8_t *bytes, std::size_t byte_count) {
@@ -2291,10 +2396,10 @@ void Backend::present(PresentPhase phase) {
   }
 }
 
-bool Backend::end_frame(PresentPhase phase) {
+// The swapchain for the window as it is now; false when nothing can be shown.
+bool Backend::swapchain_ready() {
   Impl &s = *impl_;
-  s.stats.presents++;
-  if (!s.window) return false; // headless: counted, nothing displayed
+  if (!s.window) return false;
   // TASK-145: a suboptimal swapchain is rebuilt only when the surface size differs from it.
   if (!s.resize_pending && s.swapchain && s.suboptimal_seen.exchange(false)) {
     VkSurfaceCapabilitiesKHR caps{};
@@ -2311,10 +2416,10 @@ bool Backend::end_frame(PresentPhase phase) {
   if (s.resize_pending || !s.swapchain) {
     static constexpr const char *kReasons[] = {"first or after a minimised window", "window size changed",
                                                "acquire out of date", "present out of date",
-                                               "suboptimal at a new surface size"};
+                                               "suboptimal at a new surface size", "vsync changed in the menu"};
     const int reason = s.rebuild_reason.exchange(static_cast<int>(Impl::Rebuild::none));
     if (s.swapchain) {
-      std::fprintf(stderr, "[hw] swapchain rebuilt: %s (was %ux%u)\n", kReasons[std::clamp(reason, 0, 4)], s.extent.width,
+      std::fprintf(stderr, "[hw] swapchain rebuilt: %s (was %ux%u)\n", kReasons[std::clamp(reason, 0, 5)], s.extent.width,
                    s.extent.height);
     }
     std::string error;
@@ -2323,7 +2428,20 @@ bool Backend::end_frame(PresentPhase phase) {
       return false;
     }
   }
-  if (!s.swapchain || !s.renderer) return false;
+  return s.swapchain != VK_NULL_HANDLE && s.renderer != nullptr;
+}
+
+void Backend::repaint() {
+  Impl &s = *impl_;
+  if (!swapchain_ready()) return;
+  s.present_frame(s.shownFrame.valid ? &s.shownFrame : nullptr);
+}
+
+bool Backend::end_frame(PresentPhase phase) {
+  Impl &s = *impl_;
+  s.stats.presents++;
+  if (!s.window) return false; // headless: counted, nothing displayed
+  if (!swapchain_ready()) return false;
 
   // Frame end (chapter 12.5) with the present decision separated from it (M6 interface, IN-331): compose
   // the presentation image once into the reusable buffer and hand its stamp to the scheduler.

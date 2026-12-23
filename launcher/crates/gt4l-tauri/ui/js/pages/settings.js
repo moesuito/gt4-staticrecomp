@@ -337,7 +337,8 @@
 
   // The option control (owner, 2026-11-02), as the version switch on the home page: the value between two arrows, in an endless loop,
   // and the new value slides in from the side of the arrow used. It is one focus stop: left and right on the keyboard or the pad step
-  // it, A or a click on the value goes to the next one. Options that cannot be chosen are left out of the loop.
+  // it, A goes to the next one, and with a mouse or a finger only the arrows change it, left arrow back and right arrow forward
+  // (TASK-193, owner 2026-11-06). Options that cannot be chosen are left out of the loop.
   // spec = {id, label, options: [{value, text, disabled?}], current, disabled, onChange(value)}
   function optionSelector(spec) {
     var loop = spec.options.filter(function (option) {
@@ -418,6 +419,7 @@
         class: "selector-arrow",
         on: {
           click: function (event) {
+            // Only the arrow steps, and only in its own direction (TASK-193).
             event.stopPropagation();
             step(direction);
           }
@@ -426,7 +428,16 @@
     }
 
     var root = h("div", attributes, [arrow(-1), valueWindow, arrow(1)]);
-    root.addEventListener("click", function () { step(1); });
+    // TASK-193 (owner, 2026-11-06): a tap or a click on the row's label or value no longer changes the value; only the two
+    // arrows do (their hit areas are the invisible padding in css/app.css). The keyboard, the pad and assistive technology
+    // still step forward: nav.js activate() clicks the focused row, and that click has no click count, while a mouse, finger
+    // or pen click carries one.
+    root.addEventListener("click", function (event) {
+      if (!GT4.input.stepsFromActivation(event.detail)) {
+        return;
+      }
+      step(1);
+    });
     root.addEventListener("gt4-adjust", function (event) { step(event.detail.delta > 0 ? 1 : -1); });
     return root;
   }
@@ -598,6 +609,11 @@
       current: row.current,
       disabled: !!row.disabled,
       onChange: function (value) {
+        if (row.onChange) {
+          // A row drawn for another page (the Controls page's controller picker) that does not write a setting.
+          row.onChange(value);
+          return;
+        }
         if (row.id === "renderer" && value === "pcsx2") {
           chooseGsdx(ctx);
           return;
@@ -1044,6 +1060,7 @@
   GT4.tabPages.general = function (content, host) {
     return settingsTab(content, host, {
       title: GT4.t("settings.general_title"),
+      note: GT4.t("settings.note_general"),
       // TASK-118 (owner, 2026-10-26): the launcher GPU acceleration sits at the very bottom, under Version.
       filter: function (row) {
         return row.group === "general" && row.id !== "launcher_gpu";
@@ -1273,7 +1290,8 @@
       // everyone with a merged or open pull request on GitHub, by GitHub name. Add a key to both locales for a new one.
       var contributorLines = [h("p", { text: GT4.t("about.contributors") })];
       ["about.contributor_kaezzey", "about.contributor_gustavocanepa", "about.contributor_julioheroz",
-        "about.contributor_luanantony"].forEach(function (key) {
+        "about.contributor_luanantony", "about.contributor_pabloortiz", "about.contributor_mrbean56",
+        "about.contributor_zensura6427"].forEach(function (key) {
         contributorLines.push(h("p", { class: "note", text: GT4.t(key) }));
       });
       content.appendChild(h("div", { class: "about-notice about-credits" }, contributorLines));

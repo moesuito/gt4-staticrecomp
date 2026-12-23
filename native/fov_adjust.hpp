@@ -31,10 +31,15 @@ namespace gt4::fov_adjust {
 
 inline constexpr const char *kSwitch = "GT4_FOV_ADJUST";
 inline constexpr const char *kIniKey = "fov_adjust";
+// TASK-221: the zoom the game starts with, in percent ("50".."200"; unset, "" and "100" are the game's own camera). The launcher
+// passes the saved one; game.ini has it as camera_zoom.
+inline constexpr const char *kZoomVariable = "GT4_CAMERA_ZOOM";
 
 // GT4_FOV_ADJUST: nullptr (unset), "" or "1" = on (the default, owner 2026-11-04); "0" = off. Any other value throws
 // std::invalid_argument naming the variable.
 bool parse_switch(const char *value);
+// GT4_CAMERA_ZOOM in steps; throws std::invalid_argument for anything but a whole number from 50 to 200.
+std::int32_t parse_zoom(const char *value);
 
 // The DualShock 2 button bits of the halfword (the game's order; the halfword is active low).
 inline constexpr std::uint16_t kL3 = 1u << 1;
@@ -45,6 +50,16 @@ inline constexpr std::uint16_t kDown = 1u << 6;
 inline constexpr std::int32_t kStepsPerUnit = 128;  // k = 1 + steps / 128
 inline constexpr std::int32_t kMinSteps = -64;      // k = 0.5
 inline constexpr std::int32_t kMaxSteps = 128;      // k = 2.0
+
+// The zoom as a percentage, to the nearest step and back. Every multiple of 5 comes back as itself; 100 is 0 steps.
+constexpr std::int32_t steps_from_percent(int percent) {
+  const int above = (percent - 100) * kStepsPerUnit;
+  return (above + (above < 0 ? -50 : 50)) / 100;
+}
+constexpr int percent_from_steps(std::int32_t steps) {
+  const int above = steps * 100;
+  return 100 + (above + (above < 0 ? -kStepsPerUnit / 2 : kStepsPerUnit / 2)) / kStepsPerUnit;
+}
 
 // One guest VBlank: the steps after the pad's buttons (`pressed` = the bits held, i.e. the inverted halfword).
 constexpr std::int32_t next_steps(std::int32_t steps, std::uint16_t pressed) {
@@ -68,11 +83,12 @@ struct Addresses {
 };
 Addresses active_addresses();
 
-// Reads GT4_FOV_ADJUST once and prints one line; an invalid value prints the refusal and exits with status 1.
+// Reads GT4_FOV_ADJUST and GT4_CAMERA_ZOOM once and prints one line; an invalid value prints the refusal and exits with status 1.
 void configure_from_environment();
 bool enabled();
 // The current steps (0 = k 1.0); for the logs and the hook.
 std::int32_t current_steps();
+void set_steps(std::int32_t steps);  // TASK-218: the menu's slider; clamped to kMinSteps..kMaxSteps
 
 // Guest VBlank (mtvu_runtime.cpp vblank_sync): reads the button halfword and steps k. Does nothing when off.
 void at_guest_vblank(const std::uint8_t *ram, std::uint32_t ram_size);

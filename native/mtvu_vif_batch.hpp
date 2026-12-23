@@ -18,16 +18,21 @@
 namespace gt4::mtvu {
 
 inline constexpr std::size_t kVifBatchHeaderBytes = 4;
+// A VIF1 DMA packet is at most 65,535 qwords, so the top byte of a packet's count word is free: it carries the packet's class
+// (TASK-090, coregs3_routing.hpp), 0 when nothing classifies.
+inline constexpr std::uint32_t kVifBatchQwcMask = 0x00FFFFFFu;
 
 class VifBatch {
  public:
   VifBatch() { bytes_.resize(kVifBatchHeaderBytes); }
 
-  void append(const std::uint8_t *data, std::uint32_t qwc) {
+  void append(const std::uint8_t *data, std::uint32_t qwc, std::uint8_t packet_class = 0) {
+    if (qwc > kVifBatchQwcMask) throw std::logic_error("VIF1 batch packet is too long");
+    const std::uint32_t word = qwc | (static_cast<std::uint32_t>(packet_class) << 24);
     const std::size_t at = bytes_.size();
     const std::size_t packet_bytes = static_cast<std::size_t>(qwc) * 16;
     bytes_.resize(at + 4 + packet_bytes);
-    std::memcpy(bytes_.data() + at, &qwc, 4);
+    std::memcpy(bytes_.data() + at, &word, 4);
     if (packet_bytes != 0) std::memcpy(bytes_.data() + at + 4, data, packet_bytes);
     ++packets_;
   }
@@ -50,7 +55,7 @@ class VifBatch {
   std::uint32_t packets_ = 0;
 };
 
-// Visits every packet of a batch payload in order. Throws std::logic_error on a truncated or over-long record; the
+// Visits every packet of a batch payload in order, with its class. Throws std::logic_error on a truncated or over-long record; the
 // worker captures it and rethrows it on the EE at the next drain.
 template <typename Visit>
 void walk_vif_batch(const std::uint8_t *payload, std::size_t bytes, Visit &&visit) {
@@ -60,12 +65,13 @@ void walk_vif_batch(const std::uint8_t *payload, std::size_t bytes, Visit &&visi
   std::size_t at = kVifBatchHeaderBytes;
   for (std::uint32_t index = 0; index < packets; ++index) {
     if (at + 4 > bytes) throw std::logic_error("VIF1 batch packet header is truncated");
-    std::uint32_t qwc = 0;
-    std::memcpy(&qwc, payload + at, 4);
+    std::uint32_t word = 0;
+    std::memcpy(&word, payload + at, 4);
+    const std::uint32_t qwc = word & kVifBatchQwcMask;
     at += 4;
     const std::size_t packet_bytes = static_cast<std::size_t>(qwc) * 16;
     if (at + packet_bytes > bytes) throw std::logic_error("VIF1 batch packet is truncated");
-    visit(payload + at, qwc);
+    visit(payload + at, qwc, word >> 24);
     at += packet_bytes;
   }
   if (at != bytes) throw std::logic_error("VIF1 batch record has trailing bytes");

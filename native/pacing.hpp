@@ -226,6 +226,8 @@ public:
   void format(std::FILE *output, Mode mode, const Counters &interval,
               const Counters &session) const;
   void reset();
+  // TASK-218: the menu held the game: the next release starts a new interval instead of ending one that long.
+  void forget_last_release() { has_last_release_ = false; }
 
 private:
   IntervalHistogram intervals_;

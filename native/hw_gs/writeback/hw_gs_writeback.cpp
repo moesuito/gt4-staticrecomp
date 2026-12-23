@@ -3850,12 +3850,15 @@ void Renderer::SetCpuSmallSprites(bool enabled) { impl_->cpuSmallSprites_ = enab
 
 const core2::Core2Counters* Renderer::Core2Stats() const { return core2_ ? &core2_->Core2Stats() : nullptr; }
 
-bool Renderer::PrepareCore2Shaders(const std::function<void(std::size_t, std::size_t)>& progress, std::string& error) {
+bool Renderer::ApplyGraphics(const gt4::live::Graphics& wanted, float shift) { return core2_ && core2_->ApplyGraphics(wanted, shift); }
+
+bool Renderer::PrepareCore2Shaders(const std::function<void(std::size_t, std::size_t)>& progress, std::string& error,
+                                  std::size_t* recorded, std::size_t* added, std::uint32_t atScale, const std::atomic<bool>* stop) {
     if (!core2_) {
         error = "the shader cache belongs to CORE2 (GT4_HW_CORE=2)";
         return false;
     }
-    return core2_->PrepareShaders(progress, error);
+    return core2_->PrepareShaders(progress, error, recorded, added, atScale, stop);
 }
 
 const Counters& Renderer::GetCounters() const { return core2_ ? core2_->GetCounters() : impl_->counters; }

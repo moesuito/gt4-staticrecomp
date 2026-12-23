@@ -83,7 +83,7 @@ foreach(hw_writeback_test IN ITEMS hw_flat_provoking hw_sprite_corners hw_presen
         hw_gpu_equivalence_scissor hw_gpu_raster_blend hw_gpu_raster_pabe hw_gpu_raster_atest
         hw_gpu_raster_date hw_gpu_raster_frame hw_gpu_gouraud_report
         hw_gpu_writeback_aliased_depth hw_readback_pending_draw hw_replay_parity_double_buffer
-        hw_presentation_field_phase hw_cache_equals_writeback hw_scale_exact hw_postfx_fxaa hw_scale_display_shadow hw_scale_fullscreen_passes hw_scale_interlaced_present hw_core2_interlaced_present hw_core2_cpu_sprites hw_core2_gpu_clut hw_core2_palette_segments hw_core2_tone_early_drop hw_core2_drawn_page_test hw_core2_width_grace hw_core2_glm_memo hw_core2_patch_bits hw_core2_patch_blocks hw_core2_over_target_memo hw_core2_mipmaps hw_core2_present_scale hw_core2_forced_bilinear hw_core2_specialised hw_core2_upload_memo hw_core2_depth_clear hw_core2_scanmsk hw_core2_display_memory hw_core2_shader_cache hw_core2_prepare_shaders hw_core2_shader_guard hw_core2_whole_clears hw_core2_rop hw_core2_road_sheen hw_core2_delayed_downloads hw_core2_compute_fills hw_core2_self_texture hw_core2_texture_replacement hw_core2_overlap_order hw_core2_point_quads
+        hw_presentation_field_phase hw_cache_equals_writeback hw_scale_exact hw_postfx_fxaa hw_scale_display_shadow hw_scale_fullscreen_passes hw_scale_interlaced_present hw_core2_interlaced_present hw_core2_cpu_sprites hw_core2_gpu_clut hw_core2_palette_segments hw_core2_tone_early_drop hw_core2_drawn_page_test hw_core2_width_grace hw_core2_glm_memo hw_core2_patch_bits hw_core2_patch_blocks hw_core2_over_target_memo hw_core2_mipmaps hw_core2_present_scale hw_core2_forced_bilinear hw_core2_specialised hw_core2_upload_memo hw_core2_depth_clear hw_core2_scanmsk hw_core2_display_memory hw_core2_shader_cache hw_core2_no_ingame_compile hw_core2_prepare_shaders hw_core2_prepare_scale hw_core2_shader_guard hw_core2_whole_clears hw_core2_rop hw_core2_road_sheen hw_core2_delayed_downloads hw_core2_compute_fills hw_core2_self_texture hw_core2_texture_replacement hw_core2_overlap_order hw_core2_point_quads hw_core2_effect_toggles hw_core2_live_graphics hw_core2_self_copy_draw hw_core2_sync_trace hw_core2_post_field_compose
         hw_scale_target_extent
         hw_tone_hle_exact
         hw_glm_decode hw_glm_swizzle hw_glm_clut hw_glm_unswizzle hw_glm_upload_merge
@@ -110,7 +110,7 @@ target_link_libraries(hw_hud_fixture PRIVATE gt4_hw_hud)
 target_compile_options(hw_hud_fixture PRIVATE /W4)
 add_test(NAME hw_hud COMMAND hw_hud_fixture)
 
-add_library(gt4_hw_backend STATIC hw_gs_backend.cpp hw_gs_dispatch.cpp hud/hw_hud_layer.cpp
+add_library(gt4_hw_backend STATIC hw_gs_backend.cpp hw_gs_dispatch.cpp hud/hw_hud_layer.cpp hud/hw_shape_layer.cpp
     coregs3/hw_coregs3_present.cpp)
 target_include_directories(gt4_hw_backend PRIVATE "${GT4_HW_VULKAN_SDK}/Include")
 # TASK-090 M4: the live `present` layer reads the CoreGS 3.0 frame ring and rebuilds the captured meshes (gt4_coregs3,
@@ -119,6 +119,15 @@ target_link_libraries(gt4_hw_backend PUBLIC gt4_hw_hud gt4_hw_options gt4_pacing
     gt4_coregs3 "${GT4_HW_VULKAN_SDK}/Lib/vulkan-1.lib")
 target_compile_options(gt4_hw_backend PRIVATE /W4)
 target_compile_definitions(gt4_hw_backend PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+# TASK-218: the menu over the game, drawn by the card without a window and compared with the same shapes painted on the processor.
+add_executable(hw_shape_layer_fixture hud/hw_shape_layer_fixture.cpp ${GT4_MENU_FONTS})
+target_include_directories(hw_shape_layer_fixture PRIVATE "${GT4_HW_VULKAN_SDK}/Include")
+target_link_libraries(hw_shape_layer_fixture PRIVATE gt4_hw_backend gt4_overlay_menu_host)
+target_compile_options(hw_shape_layer_fixture PRIVATE /W4)
+target_compile_definitions(hw_shape_layer_fixture PRIVATE _CRT_SECURE_NO_WARNINGS)
+add_test(NAME hw_shape_layer COMMAND hw_shape_layer_fixture)
+set_tests_properties(hw_shape_layer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_executable(hw_options_fixture hw_options_fixture.cpp)
 target_link_libraries(hw_options_fixture PRIVATE gt4_hw_options)

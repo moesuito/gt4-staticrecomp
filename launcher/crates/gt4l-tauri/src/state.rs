@@ -89,6 +89,9 @@ pub struct AppState {
     pub wheel_load: LoadState,
     /// True when `wheel.toml` was written by a newer launcher: it is kept as it is (never overwritten).
     pub wheel_locked: bool,
+    /// TASK-189: the shipped preset the launcher applied by itself (its name), so the page can say so plainly. Cleared by
+    /// a reset or by loading another preset.
+    pub wheel_applied_preset: Option<String>,
     /// The connected wheels for `system.txt`, kept up to date by the pad service.
     pub wheel_facts: Vec<WheelFact>,
     /// Discord Rich Presence manager for the current launcher session.
@@ -289,11 +292,14 @@ impl AppState {
             controls_locked,
             ra_revision: 0,
             wheel_locked: matches!(wheel_load, LoadState::Newer(_)),
+            wheel_applied_preset: None,
             wheel: wheel_config,
             wheel_load,
             wheel_facts: Vec::new(),
             discord: Arc::new(DiscordPresence::new_default()),
         };
+        // TASK-218: a direct start of the game, or a launcher closed before the game, left its changes for now.
+        state.take_game_changes();
         // TASK-118: the RC settings must not survive into a final build: an RC install can leave the release report or
         // the VU check on, and the final build does not ship their rows. Force the factory values and save.
         if !gt4l_core::LAUNCHER_VERSION.contains("-rc") {
@@ -312,6 +318,54 @@ impl AppState {
         let installed = state.installed_games();
         state.selected = games::initial_selection(state.config.selected_game.as_deref(), &installed);
         Ok(state)
+    }
+
+    /// TASK-218: takes what the player changed in the game's own menu (`game-changes.toml`) into the settings and
+    /// `wheel.toml`. The game is the only writer of that file; the launcher stays the only writer of its own.
+    pub fn take_game_changes(&mut self) {
+        let path = gt4l_core::game_changes::path(self.user_dirs.config_dir());
+        let merge = gt4l_core::game_changes::merge_file(&path, &mut self.config.settings);
+        for warning in &merge.warnings {
+            log_warn(&self.dirs, &format!("settings from the game: {warning}"));
+        }
+        for (id, value) in &merge.changes {
+            log(&self.dirs, &format!("settings from the game: {id} = {value}"));
+        }
+        if !merge.changes.is_empty() {
+            self.save_config();
+        }
+        if !merge.analog.is_empty() && !self.controls_locked {
+            self.store_analog(&merge.analog);
+        }
+        let Some(strength) = merge.wheel_force.filter(|_| !self.wheel_locked && self.wheel_path().exists()) else {
+            return;
+        };
+        let mut wheel = self.wheel.clone();
+        let saved = wheel
+            .set_setting("ffb.strength", &serde_json::json!(strength))
+            .and_then(|()| wheel.save_atomic(&self.wheel_path()));
+        match saved {
+            Ok(()) => {
+                self.wheel = wheel;
+                log(&self.dirs, &format!("wheel from the game: force feedback strength = {strength}"));
+            }
+            Err(error) => log_error(&self.dirs, &format!("wheel from the game: strength not saved: {error}")),
+        }
+    }
+
+    /// TASK-220, TASK-222: the dead zones and curves chosen in the game's own menu, into `controls.toml`.
+    fn store_analog(&mut self, changes: &[(String, String)]) {
+        let mut controls = self.controls.clone();
+        for (id, value) in changes {
+            match crate::model::set_analog(&mut controls, id, &serde_json::json!(value)) {
+                Ok(()) => log(&self.dirs, &format!("controls from the game: {id} = {value}")),
+                Err(error) => log_warn(&self.dirs, &format!("controls from the game: {error}; ignored")),
+            }
+        }
+        match gt4controls::save(&self.controls_path(), &controls) {
+            Ok(()) => self.controls = controls,
+            Err(error) => log_error(&self.dirs, &format!("controls from the game: not saved: {error}")),
+        }
     }
 
     /// The data folders of one game (the shared parts are the same for every game).
@@ -395,9 +449,9 @@ impl AppState {
         let game_ini = config_dir.join(launch::STANDALONE_CONFIG_FILE);
         let mut text = launch::standalone_config_text(settings, display.as_ref());
         if settings.get("renderer") == gt4l_core::settings::CORE_GS_20 {
-            let integrated = gt4l_platform::gpu::integrated_gpu_name(settings.get("graphics_card")).is_some();
-            text.push_str(&launch::coregs20_section(settings, display.as_ref(), integrated, &self.texture_location().0));
+            text.push_str(&launch::coregs20_section(settings, display.as_ref(), &self.texture_location().0));
         }
+        text.push_str(&launch::menu_language_line(language_of_settings(stored)));
         // TASK-181: a direct start finds the racing wheel file through game.ini (only when the file exists).
         let wheel_path = self.wheel_path();
         if wheel_path.exists() {
@@ -410,8 +464,7 @@ impl AppState {
         let renderer_root = self.dirs.renderer_root();
         if let Some(installed) = gs_release::installed(&renderer_root) {
             let paths = launch::Pcsx2Paths::for_session(&installed, &self.dirs.renderer_install_root(), &config_dir, &self.texture_location().0.folder);
-            let integrated = gt4l_platform::gpu::integrated_gpu_name(settings.get("graphics_card")).is_some();
-            match launch::gs_config_text(settings, &paths, display.as_ref(), integrated) {
+            match launch::gs_config_text(settings, &paths, display.as_ref()) {
                 Ok(text) => {
                     if let Err(error) = gs_table::write_ini_atomic(&paths.config, &text) {
                         log_error(&self.dirs, &format!("{} not written: {error}", paths.config.display()));

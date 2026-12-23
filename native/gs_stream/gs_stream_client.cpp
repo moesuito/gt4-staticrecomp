@@ -197,8 +197,12 @@ bool readback_local_switch(int download_mode) {
 
 // TASK-117: GT4_GS_HIDE_FLARES, the A/B switch of the no-flare traffic. Unset = `fallback` (on with the local answer);
 // 0 keeps the previous reply, so the night lights and the sun glare come back exactly as in rc6 step 1.
+// TASK-186: GT4_CORE2_PERF_FLARES is the effect toggle's own name (1 = the effect off, the same meaning it has in
+// CoreGS 2.0 and in the sink); the launcher sends GT4_GS_HIDE_FLARES, and a diagnosis build may send only the new one.
+// The older name wins when both are set, so its A/B keeps working.
 bool hide_flares_switch(bool fallback) {
   const char *value = std::getenv(kHideFlaresSwitch);
+  if (!value || !*value) value = std::getenv("GT4_CORE2_PERF_FLARES");
   if (!value || !*value) return fallback;
   if (std::strcmp(value, "1") == 0) return true;
   if (std::strcmp(value, "0") == 0) return false;
@@ -1388,16 +1392,41 @@ void post_read_fifo_nowait(std::uint32_t qwords) {
   if (Client *c = client()) c->post_queued_readback(qwords);
 }
 
+namespace {
+void (*g_after_vsync)() = nullptr;  // EE thread only
+}
+
 void on_vsync(bool odd_field) {
   // TASK-084 step 3 holds the VSYNC until the frame's VU1 output is in stream order; this applies to the in-process
   // hw sink as well (TASK-027), whose VSYNC flushes and presents the frame.
   if (g_defer_vsync) {
     g_pending_vsync = odd_field;
     g_has_pending_vsync = true;
-    return;
+  } else if (const InProcessSink *sink = hw_sink()) {
+    sink->vsync(odd_field);
+  } else if (Client *c = client()) {
+    c->vsync(odd_field);
   }
-  if (const InProcessSink *sink = hw_sink()) return sink->vsync(odd_field);
-  if (Client *c = client()) c->vsync(odd_field);
+  if (g_after_vsync) g_after_vsync();
+}
+
+void set_after_vsync(void (*hook)()) { g_after_vsync = hook; }
+
+bool can_repaint() {
+  const InProcessSink *sink = hw_sink();
+  return sink != nullptr && sink->repaint != nullptr;
+}
+
+void repaint() {
+  if (can_repaint()) hw_sink()->repaint();
+}
+
+gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted) {
+  return can_repaint() && hw_sink()->apply_graphics != nullptr ? hw_sink()->apply_graphics(wanted) : wanted;
+}
+
+void prepare_scale(int scale, gt4::live::ShaderWork &work) {
+  if (can_repaint() && hw_sink()->prepare_scale != nullptr) hw_sink()->prepare_scale(scale, work);
 }
 
 void set_vsync_deferral(bool defer) { g_defer_vsync = defer; }

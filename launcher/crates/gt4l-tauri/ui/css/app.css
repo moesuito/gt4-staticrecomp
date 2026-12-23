@@ -468,6 +468,10 @@ body.input-pad nav.side .ring-on { box-shadow: none; }
 /* option rows: 48 px, label left, one control right */
 .row { display: flex; align-items: center; min-height: 38px; border-bottom: 1px solid var(--hair); gap: 16px; }
 .row .k { flex: 1; color: var(--white); display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* TASK-193 (the TASK-189 nit): a label wraps between words only, never inside one. Its box is never narrower than its longest
+   word (no min-width: 0 on the label), so a word is never split: the control gives way instead and shortens its value with an
+   ellipsis. */
+.row .k > span:first-child { overflow-wrap: normal; hyphens: manual; }
 /* Every control column is 220 px and right-aligned, so controls in one column line up
    (spatial focus depends on it). */
 .row .ctl { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: none; width: 240px; }
@@ -499,16 +503,25 @@ body.input-pad nav.side .ring-on { box-shadow: none; }
 }
 .info::before { content: ""; position: absolute; inset: -16px; }
 .info:hover, .info:focus-visible, .info.is-open { border-color: var(--white); color: var(--white); }
+/* TASK-199 (owner, 2026-11-06): the card is drawn in one layer on the body, never inside its row. A Settings row's
+   entrance animation (.enter-item below) leaves a transform on the row, and a transform makes the row its own stacking
+   context, so a card inside it was painted under every row after it. ui.js moves the open card into .popover-layer,
+   places it from its "i" and keeps it inside the window; the card goes back under its "i" when it closes.
+   The layer sits above the page (z-index 20) and below a dialog (30), the migration bar (40) and the toast (50). */
+.popover-layer {
+  position: fixed; inset: 0; z-index: 20; pointer-events: none;
+}
 .tip {
-  display: none; position: absolute; left: 24px; top: -8px; z-index: 20; width: 300px;
+  display: none; position: fixed; left: 0; top: 0; width: 300px; max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px); overflow-y: auto; overscroll-behavior: contain;
   background: var(--paper); color: var(--paper-ink); border-radius: 3px; padding: 10px 12px;
-  font: 400 12px/17px var(--text); text-align: left; cursor: default;
+  font: 400 12px/17px var(--text); text-align: left; cursor: default; pointer-events: auto;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
 }
 .tip b { display: block; font: 500 11px var(--label); letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 4px; }
-/* Tap opens (is-open); a second tap or a tap outside closes it (ui.js). Focus shows it for keys and pad only. */
-.info.is-open .tip { display: block; }
-body.input-keys .info:focus .tip,
-body.input-pad .info:focus .tip { display: block; }
+/* Tap opens (is-open); a second tap or a tap outside closes it. Focus shows it for keys and pad only. ui.js keeps
+   .is-shown in step with both rules, so the CSS no longer reaches into the row for the open state. */
+.tip.is-shown { display: block; }
 
 /* dropdown: a button that shows the value; A opens the list, left/right cycle */
 .select {
@@ -527,16 +540,29 @@ body.input-pad .info:focus .tip { display: block; }
 .row .ctl.wide .select { width: 100%; }
 
 /* The option control (owner, 2026-11-02), as the version switch on the home page: the value between two arrows, in an endless
-   loop; the new value slides in from the side of the arrow used. One focus stop: left and right step it. */
+   loop; the new value slides in from the side of the arrow used. One focus stop: left and right step it. Only the arrows change
+   it with a mouse or a finger (TASK-193). */
 .selector {
-  display: flex; align-items: center; width: 100%; height: 30px; font-size: 12.5px; color: var(--white); cursor: pointer;
+  display: flex; align-items: center; width: 100%; height: 30px; font-size: 12.5px; color: var(--white); cursor: default;
   border-radius: 3px;
 }
+/* TASK-193 (owner, 2026-11-06): the drawn arrow stays a 24 px box, but its hit area is bigger and invisible: 32 x 32 px with a
+   mouse and 44 x 44 px with a finger (the coarse rule below). The negative margin takes back the padding, so the glyph, the
+   value and the row's layout do not move, and the deeper box paints above the value's edge (z-index) for the touch area. */
 .selector-arrow {
-  flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 3px; color: var(--dim);
-  border: 1px solid transparent; transition: color 150ms ease, border-color 150ms ease;
+  --selector-arrow-hit: 32px;
+  flex: none; position: relative; z-index: 1; cursor: pointer;
+  width: var(--selector-arrow-hit); height: var(--selector-arrow-hit);
+  margin: calc((24px - var(--selector-arrow-hit)) / 2);
+  display: grid; place-items: center; color: var(--dim);
 }
-.selector-arrow:hover { color: var(--white); border-color: rgba(255, 255, 255, 0.3); }
+/* The hover ring is drawn on the 24 px box, so a bigger hit area does not change how the arrow looks. */
+.selector-arrow::after {
+  content: ""; position: absolute; inset: calc((var(--selector-arrow-hit) - 24px) / 2); border-radius: 3px;
+  border: 1px solid transparent; pointer-events: none; transition: border-color 150ms ease;
+}
+.selector-arrow:hover { color: var(--white); }
+.selector-arrow:hover::after { border-color: rgba(255, 255, 255, 0.3); }
 body.input-keys .selector:focus .selector-arrow,
 body.input-pad .selector:focus .selector-arrow { color: var(--white); }
 .selector.is-stuck { cursor: default; }
@@ -637,6 +663,18 @@ body.input-pad .selector:focus .selector-arrow { color: var(--white); }
 /* TASK-148: the controller the game reads. */
 .cx-pick-row { flex: none; margin-top: 10px; max-width: 620px; }
 .cx-pick-note { margin: 6px 0 0; color: var(--silver); font-size: 13px; }
+/* Fork (split screen): Player 1 / Player 2 for the controller shown, as radio buttons. */
+.cx-pick .row .ctl { width: min(420px, 72%); }
+.cx-seats .ctl.buttons { flex-wrap: nowrap; width: auto; }
+.cx-seat {
+  display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 14px; border: 1px solid var(--hair);
+  border-radius: 3px; background: transparent; color: var(--silver); font: 500 11px var(--label); letter-spacing: 0.12em;
+  text-transform: uppercase; white-space: nowrap; transition: background 150ms ease, border-color 150ms ease;
+}
+.cx-seat:not(:disabled):hover { background: rgba(255, 255, 255, 0.06); }
+.cx-seat.is-on { color: var(--white); border-color: rgba(255, 255, 255, 0.85); }
+.cx-seat.is-on .radio { border: 5px solid var(--paper); }
+.cx-seat:disabled { color: var(--faint); opacity: 0.6; }
 .cx-locked { flex: none; margin-top: 10px; padding: 10px 14px; border-left: 2px solid #e3b341; background: rgba(227, 179, 65, 0.08); color: var(--silver); font-size: 13px; }
 
 .cx-body {
@@ -835,6 +873,9 @@ body.input-pad .selector:focus .selector-arrow { color: var(--white); }
   display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 20px; align-items: end;
 }
 .modal.is-capture .modal-box h3 { grid-column: 1 / -1; margin-bottom: 10px; }
+/* TASK-189: the per-control capture popup is small (the wizard keeps the wide box). */
+.modal.is-capture.is-bind .modal-box { width: 560px; }
+.modal.is-capture.is-bind .cx-capture { align-items: flex-start; }
 .modal.is-capture .modal-actions { margin-top: 0; }
 .cx-capture { display: flex; align-items: center; gap: 24px; }
 .cx-capture-art { position: relative; width: 112px; height: 112px; flex: none; display: grid; place-items: center; }
@@ -896,8 +937,8 @@ body.input-pad .selector:focus .selector-arrow { color: var(--white); }
 @media (pointer: coarse) {
   .row { min-height: 56px; gap: 28px; }
   .option { height: 56px; }
-  .selector-arrow { position: relative; }
-  .selector-arrow::before { content: ""; position: absolute; inset: -12px; }
+  /* TASK-193: a finger gets a 44 x 44 px hit area around each arrow (32 x 32 with a mouse above). */
+  .selector-arrow { --selector-arrow-hit: 44px; }
   .tab { min-height: 52px; line-height: 52px; }
   .hint { min-height: 52px; }
   .btn { height: 52px; }
@@ -1172,11 +1213,15 @@ body.input-pad .selector:focus .selector-arrow { color: var(--white); }
 /* ---------- Wheel page (js/pages/wheel.js, js/wheel-svg.js; TASK-181) ----------
    The Controls page's layout (.is-controls, .cx-*): the drawing is the hero, the panel scrolls. The wheel turns at its real
    angle; the chips are the focus targets and keep their places, their leader lines fade while the wheel is turned. */
-.wh-top { flex: none; display: flex; align-items: center; gap: 18px; margin-top: 8px; max-width: 760px; }
-.wh-enabled { flex: 1; min-width: 0; }
-.wh-enabled .row { border-bottom: 0; min-height: 48px; }
-.wh-enabled .row .ctl { width: 220px; }
-.wh-setup { flex: none; }
+/* TASK-189: the row under the title holds what the launcher did for this wheel (the shipped preset) and Set up; the
+   "racing wheel in the game" switch is gone (Play decides it from the wheel connected). */
+.wh-top { flex: none; display: flex; align-items: center; gap: 18px; margin-top: 8px; min-height: 40px; }
+.wh-preset-notice {
+  flex: 1; min-width: 0; margin: 0; padding: 8px 12px; border-left: 2px solid var(--accent); color: var(--silver);
+  background: rgba(44, 107, 237, 0.09); font-size: 13px; line-height: 17px;
+}
+.wh-preset-notice[hidden] { display: none; }
+.wh-setup { flex: none; margin-left: auto; }
 .wh-pad::before { inset: 0 6% 22% 6%; background: radial-gradient(ellipse 42% 48% at 50% 46%, rgba(44, 107, 237, 0.16), rgba(44, 107, 237, 0.04) 60%, rgba(44, 107, 237, 0) 78%); }
 .wheel-svg .wh-floor { fill: rgba(0, 0, 0, 0.22); }
 .wheel-svg .wh-base { fill: url(#wh-base); stroke: #0b0d10; stroke-width: 2; }
@@ -1246,28 +1291,41 @@ body.input-pad .selector:focus .selector-arrow { color: var(--white); }
 .wh-key.aux { height: 12px; border-radius: 6px; border: 1.5px solid rgba(92, 207, 174, 0.85); }
 .wh-card-title { font: 500 11px var(--label); letter-spacing: 0.18em; text-transform: uppercase; color: var(--dim); margin-bottom: 4px; }
 .wh-card-note { font-size: 12px; color: var(--faint); margin-bottom: 8px; line-height: 16px; }
-.wh-device-name { font-size: 20px; line-height: 25px; margin-top: 4px; overflow-wrap: anywhere; }
+/* TASK-189: the "Your wheel" card is gone; only what still matters stays, compactly: the wheel the game uses when
+   several are connected, and the warnings about the wheel's mode (compatibility mode and the like). */
+.wh-facts { flex: none; display: flex; flex-direction: column; gap: 4px; }
+.wh-facts[hidden] { display: none; }
 .wh-line { font-size: 12.5px; color: var(--dim); margin-top: 4px; line-height: 17px; overflow-wrap: anywhere; }
 .wh-line.is-strong { color: var(--silver); }
-.wh-line.is-warn { color: var(--silver); padding: 8px 10px; border-left: 2px solid #e3b341; background: rgba(227, 179, 65, 0.08); margin-top: 8px; }
-.wh-line.is-tip { color: var(--silver); padding: 8px 10px; border-left: 2px solid var(--accent); background: rgba(44, 107, 237, 0.09); margin-top: 8px; }
-.wh-device-row .row { min-height: 44px; }
-.wh-panel .row .ctl { width: 58%; }
+.wh-line.is-warn { color: var(--silver); padding: 6px 10px; border-left: 2px solid #e3b341; background: rgba(227, 179, 65, 0.08); margin-top: 6px; }
+.wh-device-row .row { min-height: 44px; border-bottom: 0; }
+.wh-panel .row .ctl { width: 54%; min-width: 0; flex: 0 1 auto; }
+/* Labels stay inside the card: they wrap between words (never inside one) and never push the control out. The label gets the
+   room it needs first; the control gives way and its value ends with an ellipsis (TASK-193). */
+.wh-panel .row .k { min-width: 0; flex: 1 1 auto; font-size: 12.5px; line-height: 15px; white-space: normal; overflow-wrap: normal; hyphens: manual; }
+.wh-panel .row { align-items: center; gap: 8px; }
+/* The force feedback switches carry their value and two arrows: their labels get the room instead. */
+.wh-ffb .row .ctl { width: 48%; }
 .wh-sources { flex-wrap: wrap; justify-content: flex-end; }
 .xchip.wh-chip { width: auto; padding: 0 10px; border-radius: 13px; }
 .xchip.is-aux { border-color: rgba(92, 207, 174, 0.85); }
 .wh-meter-row { margin-top: 6px; }
 .wh-meter-row[hidden] { display: none; }
 .cx-meter .sat { left: var(--l, 100%); width: 2px; background: rgba(255, 255, 255, 0.55); }
-.wh-test-row { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
-.wh-test { flex: none; }
-.wh-test-result { font-size: 12px; color: var(--dim); line-height: 16px; min-width: 0; }
-.wh-received { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--hair); }
-.wh-received-k { color: var(--silver); font-size: 13px; }
+/* TASK-189: "Test force" and one compact result line under it, so nothing spills out of the card. */
+.wh-test-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; margin-top: 10px; }
+.wh-test { flex: none; align-self: flex-start; }
+.wh-test-result { font-size: 12px; color: var(--dim); line-height: 16px; min-width: 0; overflow-wrap: anywhere; }
+.wh-test-result.is-ok { color: #86e3ad; }
+.wh-test-result.is-warn { color: #e3b341; }
+.wh-received { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--hair); }
+.wh-received[hidden] { display: none; }
+.wh-received-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.wh-received-k { color: var(--silver); font-size: 13px; min-width: 0; }
 .wh-received-v { flex: none; font: 500 12px var(--label); letter-spacing: 0.1em; text-transform: uppercase; padding: 4px 10px; border-radius: 12px; border: 1px solid var(--hair); color: var(--dim); }
 .wh-received-v.is-yes { color: #86e3ad; border-color: rgba(47, 168, 102, 0.6); background: rgba(47, 168, 102, 0.12); }
 .wh-received-v.is-no { color: #ff9e9e; border-color: rgba(214, 69, 69, 0.6); background: rgba(214, 69, 69, 0.1); }
-.wh-received-why { font-size: 12px; color: var(--faint); margin-top: 6px; line-height: 16px; }
+.wh-received-why { font-size: 12px; color: var(--faint); margin-top: 6px; line-height: 16px; overflow-wrap: anywhere; }
 .wh-presets .cx-reset-all { margin-top: 10px; }
 .wh-preset-actions { flex-direction: column; }
 .wh-preset-actions .btn { flex: none; width: 100%; }
@@ -1301,7 +1359,6 @@ body.input-pad .selector:focus .selector-arrow { color: var(--white); }
 .wh-mini .wh-mini-base { fill: #5c626b; }
 @media (max-height: 660px) {
   .wh-top { margin-top: 2px; }
-  .wh-enabled .row { min-height: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cx-ring.is-waiting { animation: none; }

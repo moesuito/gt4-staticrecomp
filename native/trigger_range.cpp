@@ -41,7 +41,7 @@ void configure_from_environment() {
 
 bool enabled() { return g_enabled; }
 
-void set_enabled_for_tests(bool on) { g_enabled = on; }
+void set_enabled(bool on) { g_enabled = on; }
 
 std::uint32_t pedal_pressure(std::uint32_t value) {
   g_last_pressure = value;

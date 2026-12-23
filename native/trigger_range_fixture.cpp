@@ -65,13 +65,13 @@ void check_scales() {
 }
 
 void check_replacements() {
-  set_enabled_for_tests(false);
+  set_enabled(false);
   check(pedal_pressure(100) == 200 && pedal_pressure(200) == 400, "off: the doubling, as the original sll");
   check(pedal_divisor(35) == 35 && pedal_divisor(65) == 65 && pedal_divisor(20) == 20, "off: the game's divisor");
-  set_enabled_for_tests(true);
+  set_enabled(true);
   check(pedal_pressure(100) == 100 && pedal_pressure(255) == 255, "on: the pressure itself");
   check(pedal_divisor(35) == kFullRangeDivisor && pedal_divisor(65) == kFullRangeDivisor, "on: the full range divisor");
-  set_enabled_for_tests(false);
+  set_enabled(false);
 }
 
 }  // namespace

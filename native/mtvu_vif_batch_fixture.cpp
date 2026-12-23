@@ -40,7 +40,7 @@ void check_empty_batch() {
   std::memcpy(&count, payload, 4);
   require(count == 0, "an empty batch writes a zero packet count");
   int visited = 0;
-  gt4::mtvu::walk_vif_batch(payload, batch.size(), [&visited](const std::uint8_t *, std::uint32_t) { ++visited; });
+  gt4::mtvu::walk_vif_batch(payload, batch.size(), [&visited](const std::uint8_t *, std::uint32_t, std::uint32_t) { ++visited; });
   require(visited == 0, "an empty batch visits no packet");
 }
 
@@ -55,7 +55,7 @@ void check_round_trip(std::uint64_t seed) {
     packet.qwc = qwc;
     packet.bytes.resize(static_cast<std::size_t>(qwc) * 16);
     for (std::uint8_t &byte : packet.bytes) byte = static_cast<std::uint8_t>(rng());
-    batch.append(packet.bytes.data(), qwc);
+    batch.append(packet.bytes.data(), qwc, static_cast<std::uint8_t>(qwc % 17));
     expected.push_back(std::move(packet));
   }
   require(!batch.empty(), "a filled batch is not empty");
@@ -66,7 +66,8 @@ void check_round_trip(std::uint64_t seed) {
 
   const std::uint8_t *payload = batch.payload();
   std::size_t index = 0;
-  gt4::mtvu::walk_vif_batch(payload, batch.size(), [&](const std::uint8_t *data, std::uint32_t qwc) {
+  gt4::mtvu::walk_vif_batch(payload, batch.size(), [&](const std::uint8_t *data, std::uint32_t qwc, std::uint32_t packet_class) {
+    if (packet_class != qwc % 17) throw std::runtime_error("the packet class changed on the way");
     require(index < expected.size(), "the walk visits no extra packet");
     if (index >= expected.size()) return;
     require(qwc == expected[index].qwc, "packet qwc round-trips");
@@ -102,7 +103,7 @@ void check_size_bound() {
 void expect_rejected(const std::vector<std::uint8_t> &payload, const char *what) {
   bool rejected = false;
   try {
-    gt4::mtvu::walk_vif_batch(payload.data(), payload.size(), [](const std::uint8_t *, std::uint32_t) {});
+    gt4::mtvu::walk_vif_batch(payload.data(), payload.size(), [](const std::uint8_t *, std::uint32_t, std::uint32_t) {});
   } catch (const std::logic_error &) {
     rejected = true;
   }

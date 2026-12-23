@@ -88,6 +88,10 @@ extern const std::uint32_t hw_hud_vertex_words[];
 extern const std::size_t hw_hud_vertex_word_count;
 extern const std::uint32_t hw_hud_fragment_words[];
 extern const std::size_t hw_hud_fragment_word_count;
+extern const std::uint32_t menu_shapes_vertex_words[];
+extern const std::size_t menu_shapes_vertex_word_count;
+extern const std::uint32_t menu_shapes_fragment_words[];
+extern const std::size_t menu_shapes_fragment_word_count;
 extern const std::uint32_t core2_fill_words[];
 extern const std::size_t core2_fill_word_count;
 extern const std::uint32_t hw_pixel_uber_core2_words[];
@@ -102,6 +106,11 @@ extern const std::uint32_t core2_clut_target_words[];
 extern const std::size_t core2_clut_target_word_count;
 extern const std::uint32_t core2_materialize_words[];
 extern const std::size_t core2_materialize_word_count;
+// TASK-182 R1: the self copy of a self-sampling batch, drawn inside the open render pass.
+extern const std::uint32_t core2_self_copy_vertex_words[];
+extern const std::size_t core2_self_copy_vertex_word_count;
+extern const std::uint32_t core2_self_copy_words[];
+extern const std::size_t core2_self_copy_word_count;
 
 // TASK-090 M4: the CoreGS 3.0 live `present` layer (docs/COREGS3-HOOKS.md §10.3).
 extern const std::uint32_t coregs3_present_vertex_words[];

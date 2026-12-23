@@ -33,6 +33,7 @@ use crate::saves::{self, Item};
 use gt4saves::Library;
 use crate::state::{self, lock, AppState, SetupOutcome, Shared};
 use crate::webview_guard;
+use crate::wheel_page;
 
 /// `app_state()` (ui/dev/README.md):
 /// `{setup: {state, step, progress, bytes_done, bytes_total, renderer_step, disc_name, problem, note}, game_running,
@@ -255,10 +256,19 @@ pub fn get_settings_table_of(shared: &Shared) -> Result<Value, String> {
 
 pub fn get_settings_table_with_monitors(shared: &Shared, monitors: &[display_rules::Monitor]) -> Result<Value, String> {
     let state = lock(shared);
-    // TASK-114 rc5: one card list, read from the cache (no probe here), serves both the rows and the integrated check.
+    // TASK-114 rc5: one card list, read from the cache (no probe here), serves the rows and the graphics card choice.
     let cards = gt4l_platform::gpu::cached_gpus();
-    let integrated_gpu = gt4l_platform::gpu::integrated_gpu_name_of(state.config.settings.get("graphics_card"), &cards).is_some();
-    let mut table = model::settings_table_with_monitors(&state.config.settings, &state.controls, monitors, &cards, integrated_gpu);
+    // TASK-200: the fractional scales and OpenGL exist only in gt4-gs 1.3.0 or newer (its allow-list). The version in use
+    // comes from `current.txt`, a cheap read; an install made without it keeps today's lists.
+    let fractional_scales = gt4l_core::textures::renderer_version_in_use(&state.dirs.renderer_root())
+        .is_some_and(|version| version >= gt4l_core::releases::RENDERER_FRACTIONAL_MINIMUM);
+    let mut table = model::settings_table_with_monitors(
+        &state.config.settings,
+        &state.controls,
+        monitors,
+        &cards,
+        fractional_scales,
+    );
     // TASK-091: the launcher's own row (Graphics > Advanced), not a game setting.
     let safe_mode = webview_guard::safe_mode_on(state.user_dirs.root());
     if let Some(rows) = table.get_mut("rows").and_then(Value::as_array_mut) {
@@ -315,31 +325,8 @@ pub fn set_setting_of(id: String, value: Value, shared: &Shared) -> Result<(), S
                 }
             }
         }
-    } else if let Some((trigger, field)) = id.split_once('_').filter(|(name, _)| ["l2", "r2"].contains(name)) {
-        let current = state.controls.trigger_tuning(trigger);
-        let (deadzone, curve) = match field {
-            "deadzone" => (
-                value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))? as f32,
-                current.curve.as_str().to_string(),
-            ),
-            "curve" => (
-                current.deadzone * 100.0,
-                value.as_str().ok_or_else(|| format!("'{id}' needs a curve name"))?.to_string(),
-            ),
-            _ => return Err(format!("unknown setting '{id}'")),
-        };
-        let tuning = model::trigger_tuning(deadzone, &curve)?;
-        return change_controls(&mut state, |controls| {
-            controls.set_trigger_tuning(trigger, tuning).map_err(|error| error.to_string())
-        });
-    } else if let Some(stick) = model::stick_setting(&id) {
-        let percent = value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))?;
-        if !(0.0..=100.0).contains(&percent) {
-            return Err("the deadzone must be between 0 and 100 percent".into());
-        }
-        return change_controls(&mut state, |controls| {
-            controls.set_stick_deadzone(stick, percent as f32 / 100.0).map_err(|error| error.to_string())
-        });
+    } else if model::is_analog(&id) {
+        return change_controls(&mut state, |controls| model::set_analog(controls, &id, &value));
     } else if let Some(row) = model::pcsx2_table_rows().into_iter().find(|row| row.id == id) {
         let text = model::gs_value_text(row, &value).ok_or_else(|| format!("'{id}' needs a plain value"))?;
         state.config.settings.set_gs(&id, &text).map_err(|error| error.to_string())?;
@@ -393,9 +380,10 @@ pub struct PlayInputs {
     pub api: String,
 }
 
-/// The checks of Play before anything starts. `program_dir` is the folder of `GT4Recomp.exe`.
-pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, String> {
-    let state = lock(shared);
+/// The checks of Play before anything starts. `program_dir` is the folder of `GT4Recomp.exe`. `wheel` is the pad
+/// service's last `wheel-status` payload: it decides whether the virtual Driving Force Pro is in the game (TASK-189).
+pub fn prepare_play(shared: &Shared, program_dir: &Path, wheel: &Value) -> Result<PlayInputs, String> {
+    let mut state = lock(shared);
     let language = state::language_of(&state);
     if state.game_child.is_some() {
         return Err(messages::text("game.already_running", language).into());
@@ -422,11 +410,20 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
         return Err(messages::render("game.program_missing", language, &[("game", game.display_name)]));
     }
     let mut extra: Vec<(String, String)> = Vec::new();
+    // TASK-218: the game's own menu: its language, and the file where it leaves what the player changed there.
+    extra.push(("GT4_MENU_LANGUAGE".into(), language.tag().into()));
+    extra.push((
+        gt4l_core::game_changes::VARIABLE.into(),
+        gt4l_core::game_changes::path(state.user_dirs.config_dir()).display().to_string(),
+    ));
     let controls_path = state.user_dirs.controls_file();
     if controls_path.exists() {
         extra.push(("GT4_CONTROLS_FILE".into(), controls_path.display().to_string()));
     }
-    // TASK-181: the racing wheel file (the game's virtual Driving Force Pro), only when it exists.
+    // TASK-181, TASK-189: the racing wheel file (the game's virtual Driving Force Pro). Play writes what the wheel
+    // detected now means (the shipped preset for it, and whether the virtual wheel is plugged in), then passes the file
+    // when it exists.
+    wheel_page::prepare_for_play(&mut state, wheel);
     let wheel_path = state.wheel_path();
     if wheel_path.exists() {
         extra.push(("GT4_WHEEL_FILE".into(), wheel_path.display().to_string()));
@@ -434,6 +431,9 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
     // TASK-148: the controller chosen on the Controls page, and the player's SDL gamepad mappings when there are any.
     if let Some(choice) = launch::controller_environment(&state.config.settings) {
         extra.push(("GT4_PAD".into(), choice));
+    }
+    if let Some(choice) = launch::second_controller_environment(&state.config.settings) {
+        extra.push(("GT4_PAD2".into(), choice));
     }
     let mappings = state.user_dirs.config_dir().join(launch::GAMEPAD_MAPPINGS_FILE);
     if mappings.exists() {
@@ -488,16 +488,22 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
             );
         }
     }
-    // Issue #89: on an integrated GPU the untouched default scale plays at 1x (the GPU the system check reports).
-    let integrated_gpu = gt4l_platform::gpu::integrated_gpu_name_of(settings.get("graphics_card"), &cards);
-    let plan = launch::session_plan(&settings, display.as_ref(), integrated_gpu.is_some());
+    // TASK-200: the fractional Render scale steps are GSdx's (gt4-gs 1.3.0 or newer); CoreGS 2.0 keeps whole numbers.
+    let caps = if coregs20 {
+        display_rules::CORE_GS_CAPS
+    } else if pcsx2.as_ref().is_some_and(|installed| installed.version >= gt4l_core::releases::RENDERER_FRACTIONAL_MINIMUM) {
+        display_rules::PCSX2_GS_FRACTIONAL_CAPS
+    } else {
+        display_rules::PCSX2_GS_CAPS
+    };
+    let plan = launch::session_plan(&settings, display.as_ref(), caps);
     state::log(
         &dirs,
         &format!(
             "display: {} output {} -> {}x internal {}x{} (k {}, render scale {}%, aspect {:.4}{})",
             display.as_ref().map(|target| target.device.as_str()).unwrap_or("unknown monitor"),
             display.as_ref().map(|target| target.output.text()).unwrap_or_else(|| "unknown".into()),
-            plan.multiplier,
+            display_rules::multiplier_text(plan.multiplier),
             plan.internal_width,
             plan.internal_height,
             plan.base_multiplier,
@@ -506,9 +512,6 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
             if plan.ultrawide_on { ", aspect path on" } else { "" }
         ),
     );
-    if let (true, Some(name)) = (plan.integrated_default, integrated_gpu.as_deref()) {
-        state::log(&dirs, &format!("display: integrated GPU {name}: default internal {}x", plan.multiplier));
-    }
     Ok(PlayInputs {
         display,
         game,
@@ -525,11 +528,21 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path) -> Result<PlayInputs, S
     })
 }
 
-/// Starts the game with the chosen settings. Returns once the process is running; the page hears
-/// about the end through the `game-state` event.
-#[tauri::command]
-pub fn play(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
-    let shared: Shared = shared.inner().clone();
+/// How a Play was started (TASK-211): the button, or a direct launch from a front end (`--skip-launcher`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayMode {
+    /// The Play button: the window hides to the tray and comes back when the game ends.
+    Windowed,
+    /// A direct launch: the window stays hidden, and the launcher ends with the game so the front end gets it back.
+    Direct,
+}
+
+/// The Play path the Play button and the direct launch share: the processor check, [`prepare_play`], the card, the
+/// textures, the pads, `game::start` and the thread that ends the session. Returns once the game process is running;
+/// the end arrives through the `game-state` event ([`PlayMode::Windowed`]) or with the launcher's exit
+/// ([`PlayMode::Direct`]). `program_dir` is the folder of `GT4Recomp.exe`.
+pub fn start_play(app: &AppHandle, shared: &Shared, program_dir: &Path, mode: PlayMode) -> Result<(), String> {
+    let shared: Shared = shared.clone();
     // TASK-081: the processor check before the game starts (`gt4l_core::system_check`). Vulkan is checked per run in
     // `prepare_play`, and only when Vulkan is the chosen Graphics API (TASK-108).
     let language = state::language_of(&lock(&shared));
@@ -539,7 +552,9 @@ pub fn play(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
         state.home_message = problem.clone();
         return Err(problem);
     }
-    let inputs = prepare_play(&shared, &program_directory()).inspect_err(|message| {
+    // TASK-189: the wheels connected now, before the launcher closes its SDL handles for the game.
+    let wheel_status = app.try_state::<pad_service::Handle>().map(|pads| pads.inner().wheel_status()).unwrap_or_default();
+    let inputs = prepare_play(&shared, program_dir, &wheel_status).inspect_err(|message| {
         lock(&shared).home_message = message.clone();
     })?;
     let PlayInputs { game, dirs, disc, elf, executable, settings, pcsx2, display, extra, graphics_notice, api } = inputs;
@@ -606,8 +621,9 @@ pub fn play(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
         "game-state",
         json!({ "running": true, "message": graphics_notice.clone().unwrap_or_default(), "notice": graphics_notice.is_some() }),
     );
-    crate::tray::handle(&app, crate::tray::Event::GameStarted);
+    crate::tray::handle(app, crate::tray::Event::GameStarted);
 
+    let app = app.clone();
     std::thread::spawn(move || {
         let outcome = game::wait_for_exit(&running);
         // GSdx failed and the player chose CoreGS 2.0 in the game's message (`use_coregs20_after_gsdx_failure`).
@@ -622,6 +638,8 @@ pub fn play(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
             Ok(report) => state::log(&dirs, &format!("card harvested: {report:?}")),
             Err(error) => state::log_error(&dirs, &format!("card not harvested: {error}")),
         }
+        // TASK-218: what the player changed in the game's own menu.
+        lock(&shared).take_game_changes();
         let log_path = running.log_path.clone();
         drop(running);
         lock(&shared).discord.on_game_end();
@@ -682,9 +700,24 @@ pub fn play(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
         if offer_logs {
             let _ = app.emit("logs-offer", json!({ "reason": message.clone() }));
         }
-        crate::tray::handle(&app, crate::tray::Event::GameEnded { message });
+        match mode {
+            PlayMode::Windowed => crate::tray::handle(&app, crate::tray::Event::GameEnded { message }),
+            PlayMode::Direct => {
+                // TASK-211: the launcher is the process Steam started; it ends with the game so Steam gets the process
+                // back (Big Picture returns to the game list).
+                state::log(&dirs, "direct launch: the game ended; the launcher closes");
+                app.exit(0);
+            }
+        }
     });
     Ok(())
+}
+
+/// Starts the game with the chosen settings. Returns once the process is running; the page hears
+/// about the end through the `game-state` event.
+#[tauri::command]
+pub fn play(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
+    start_play(&app, shared.inner(), &program_directory(), PlayMode::Windowed)
 }
 
 /// Reads a finished session's log, waiting for the game's last line: the runtime writes `[ee] stopped after ...` while
@@ -733,8 +766,9 @@ pub fn use_coregs20_for_play(shared: &Shared, card_has_vulkan: bool) -> Result<(
 }
 
 /// Before Play (IN-507): under CoreGS 2.0 the game program compiles what the shader cache lacks, and `shaders-progress` opens
-/// the window only when there is work. Another renderer, or a problem here, goes straight to Play: the game then compiles
-/// on its own as it plays. False: the player cancelled, so no game starts.
+/// the window only when there is work. Another renderer, or a problem here, goes straight to Play: TASK-204 makes the game
+/// draw those variants with the uber pipeline (the same pixels) and record them for the next prepare. False: the player
+/// cancelled, so no game starts.
 #[tauri::command(async)]
 pub fn prepare_shaders(app: AppHandle, shared: State<'_, Shared>) -> Result<bool, String> {
     let shared: Shared = shared.inner().clone();
@@ -759,22 +793,53 @@ pub fn prepare_shaders(app: AppHandle, shared: State<'_, Shared>) -> Result<bool
     let display = display_rules::resolve_target(&monitors, settings.get("monitor"), settings.get("resolution"));
     let mut worked = false;
     let cancelled = { lock(&shared).shaders_cancelled.clone() };
-    let result = game::prepare_shaders(&dirs, &executable, &settings, display.as_ref(), &textures, &slot, &cancelled, &mut |progress| {
-        worked = true;
-        let _ = app.emit("shaders-progress", json!({ "done": progress.done, "total": progress.total, "attempt": progress.attempt }));
-    });
+    let recorded = std::cell::Cell::new(0u32);
+    let prepared_scale = std::cell::Cell::new(0u32);
+    let total_keys = std::cell::Cell::new(0u32);
+    let result = game::prepare_shaders(
+        &dirs,
+        &executable,
+        &settings,
+        display.as_ref(),
+        &textures,
+        &slot,
+        &cancelled,
+        &recorded,
+        &prepared_scale,
+        &mut |progress| {
+            worked = true;
+            total_keys.set(progress.total);
+            let _ = app.emit("shaders-progress", json!({ "done": progress.done, "total": progress.total, "attempt": progress.attempt }));
+        },
+    );
     let state = lock(&shared);
     if state.shaders_cancelled.load(Ordering::SeqCst) {
         state::log(&state.dirs, &format!("shaders: compile of {} cancelled", game.display_name));
         return Ok(false);
     }
-    log_prepare_outcome(&state.dirs, &result, worked);
+    log_prepare_outcome(&state.dirs, &result, worked, recorded.get(), prepared_scale.get(), total_keys.get());
     Ok(true)
 }
 
 /// What the log says about a prepare (TASK-170b): a finished one, a retried one, or the reason the game starts without it
-/// (it then compiles as it plays).
-fn log_prepare_outcome(dirs: &gt4l_core::paths::DataDirs, result: &Result<PrepareOutcome, String>, worked: bool) {
+/// (it then draws the missing variants with the uber pipeline and records them for the next prepare). TASK-204: it names
+/// how many of the compiled variants the sessions recorded. TASK-206: it names the render scale the list was expanded for
+/// and how many keys the cache holds.
+fn log_prepare_outcome(
+    dirs: &gt4l_core::paths::DataDirs,
+    result: &Result<PrepareOutcome, String>,
+    worked: bool,
+    recorded: u32,
+    scale: u32,
+    total: u32,
+) {
+    let at_scale = if scale == 0 { String::new() } else { format!(" at {scale}x") };
+    if worked {
+        state::log(dirs, &format!("shaders: {total} keys prepared{at_scale}"));
+    }
+    if recorded != 0 {
+        state::log(dirs, &format!("shaders: {recorded} recorded keys compiled"));
+    }
     match result {
         Ok(PrepareOutcome::Finished { attempts }) if *attempts > 1 => {
             state::log(dirs, &format!("shaders: compiled after {attempts} attempts (logs\\shaders.log)"));
@@ -786,7 +851,7 @@ fn log_prepare_outcome(dirs: &gt4l_core::paths::DataDirs, result: &Result<Prepar
                 GaveUp::NoProgress => "the last attempt got no further",
                 GaveUp::LimitReached => "the attempt limit was reached",
             };
-            state::log_error(dirs, &format!("shaders: the compile did not finish after {attempts} attempts, {reason}; the game compiles as it plays (logs\\shaders.log)"));
+            state::log_error(dirs, &format!("shaders: the compile did not finish after {attempts} attempts, {reason}; the game draws those variants with the uber pipeline and the next Play compiles them (logs\\shaders.log)"));
         }
         Ok(PrepareOutcome::Failed { message, .. }) | Err(message) => state::log_error(dirs, &format!("shaders: {message}")),
     }
@@ -941,6 +1006,37 @@ pub fn cancel_capture(shared: State<'_, Shared>, pads: State<'_, pad_service::Ha
 #[tauri::command]
 pub fn pad_status(pads: State<'_, pad_service::Handle>) -> Result<Value, String> {
     Ok(pads.inner().status())
+}
+
+/// Fork (split screen): `pad_view({id})`: the Controls page shows the pad with this SDL id (`null`: player 1's). The live
+/// view, navigation and rebinding follow it; who plays with which pad does not change.
+#[tauri::command]
+pub fn pad_view(id: Option<u32>, pads: State<'_, pad_service::Handle>) -> Result<(), String> {
+    pads.inner().set_view(id);
+    Ok(())
+}
+
+/// Fork (split screen): `pad_assign({id, player})`: makes the connected pad `id` player `player` (1 or 2), moving the
+/// other player's pad as `gt4l_core::controller::assign` says, and stores both `controller` settings.
+#[tauri::command]
+pub fn pad_assign(id: u32, player: u8, shared: State<'_, Shared>, pads: State<'_, pad_service::Handle>) -> Result<(), String> {
+    let status = pads.inner().status();
+    let list = status["pads"].as_array().cloned().unwrap_or_default();
+    let seats: Vec<gt4l_core::controller::Seat> = list
+        .iter()
+        .map(|pad| gt4l_core::controller::Seat {
+            key: pad["key"].as_str().unwrap_or_default().to_string(),
+            player: pad["player"].as_u64().and_then(|n| u8::try_from(n).ok()),
+        })
+        .collect();
+    let target = list.iter().position(|pad| pad["id"].as_u64() == Some(u64::from(id))).ok_or("that controller is not connected")?;
+    let (first, second) = gt4l_core::controller::assign(&seats, target, player)?;
+    let mut state = lock(shared.inner());
+    state.config.settings.set_by_user("controller", &first).map_err(|error| error.to_string())?;
+    state.config.settings.set_by_user("controller_2", &second).map_err(|error| error.to_string())?;
+    state.save_config();
+    state::log(&state.dirs, &format!("controller input: player 1 {first}, player 2 {second}"));
+    Ok(())
 }
 
 /// `assign_binding({control, source, swap})`: binds `source` (`xinput:RB`, `key:Q`) to the button `control`, in place
@@ -1833,6 +1929,48 @@ mod settings_table_probe_tests {
         let state = AppState::load_with(dirs, Pins::embedded().expect("embedded pins"), user, None, root.to_path_buf())
             .expect("state loads");
         Arc::new(Mutex::new(state))
+    }
+
+    /// TASK-220: the steering response goes to controls.toml, from the page and from the game's own menu; a wrong name
+    /// changes nothing. TASK-221: the zoom of the game's menu goes to settings.toml.
+    #[test]
+    fn the_steering_response_and_the_zoom_are_stored() {
+        use controls_file::{Curve, Stick};
+        let root = std::env::temp_dir().join(format!("gt4l-steering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let shared = shared_in(&root);
+        let on_disk = |shared: &Shared| {
+            let path = lock(shared).controls_path();
+            controls_file::load(&path).unwrap().unwrap().stick_curve(Stick::Left)
+        };
+        set_setting_of("lstick_curve".into(), json!("quadratic"), &shared).unwrap();
+        assert_eq!(on_disk(&shared), Curve::Quadratic);
+        assert!(set_setting_of("lstick_curve".into(), json!("steep"), &shared).is_err());
+        assert_eq!(on_disk(&shared), Curve::Quadratic);
+
+        let changes = |text: &str| {
+            let mut state = lock(&shared);
+            let path = gt4l_core::game_changes::path(state.user_dirs.config_dir());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("version = 1\n\n[changes]\n{text}")).unwrap();
+            state.take_game_changes();
+            assert!(!path.exists());
+        };
+        changes("camera_zoom = \"125\"\nlstick_curve = \"cubic\"\nr2_deadzone = \"7\"\n");
+        assert!((lock(&shared).controls.trigger_tuning("r2").deadzone - 0.07).abs() < 1e-4);
+        assert_eq!(on_disk(&shared), Curve::Cubic);
+        assert_eq!(lock(&shared).controls.stick_curve(Stick::Left), Curve::Cubic);
+        assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
+        changes("camera_zoom = \"500\"\nlstick_curve = \"steep\"\nr2_deadzone = \"wide\"\n");
+        assert!((lock(&shared).controls.trigger_tuning("r2").deadzone - 0.07).abs() < 1e-4);
+        assert_eq!(on_disk(&shared), Curve::Cubic);
+        assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
+        lock(&shared).controls_locked = true;
+        changes("lstick_curve = \"linear\"\n");
+        assert_eq!(on_disk(&shared), Curve::Cubic, "a file this launcher cannot write stays as it is");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// TASK-114 rc5: with the cards cached, opening the Settings table probes nothing (the old path probed twice).

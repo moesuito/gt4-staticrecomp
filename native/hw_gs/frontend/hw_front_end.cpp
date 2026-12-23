@@ -642,30 +642,30 @@ bool FrontEnd::BuildCandidate(PrimType type, Candidate& candidate) const {
         case PrimType::Point:
             if (n < 1) return false;
             candidate.count = 1;
-            candidate.vertices[0] = queue_[n - 1];
+            candidate.vertices[0] = &queue_[n - 1];
             return true;
         case PrimType::Line:
         case PrimType::LineStrip:
         case PrimType::Sprite:
             if (n < 2) return false;
             candidate.count = 2;
-            candidate.vertices[0] = queue_[n - 2];
-            candidate.vertices[1] = queue_[n - 1];
+            candidate.vertices[0] = &queue_[n - 2];
+            candidate.vertices[1] = &queue_[n - 1];
             return true;
         case PrimType::Triangle:
         case PrimType::TriangleStrip:
             if (n < 3) return false;
             candidate.count = 3;
-            candidate.vertices[0] = queue_[n - 3];
-            candidate.vertices[1] = queue_[n - 2];
-            candidate.vertices[2] = queue_[n - 1];
+            candidate.vertices[0] = &queue_[n - 3];
+            candidate.vertices[1] = &queue_[n - 2];
+            candidate.vertices[2] = &queue_[n - 1];
             return true;
         case PrimType::TriangleFan:
             if (n < 3) return false;
             candidate.count = 3;
-            candidate.vertices[0] = queue_[0];
-            candidate.vertices[1] = queue_[n - 2];
-            candidate.vertices[2] = queue_[n - 1];
+            candidate.vertices[0] = &queue_[0];
+            candidate.vertices[1] = &queue_[n - 2];
+            candidate.vertices[2] = &queue_[n - 1];
             return true;
         default:
             return false;
@@ -693,51 +693,58 @@ bool FrontEnd::ShouldDraw(const Candidate& candidate, PrimType type, uint32_t co
         return false;  // cull rectangle is "nothing" until SCISSOR is written
     }
     const uint64_t scissor = registers_.Context(contextIndex).scissor;
-    PixelRect scissorRect;
-    scissorRect.x0 = static_cast<int32_t>(BitRange(scissor, 0, 10));
-    scissorRect.x1 = static_cast<int32_t>(BitRange(scissor, 16, 26));
-    scissorRect.y0 = static_cast<int32_t>(BitRange(scissor, 32, 42));
-    scissorRect.y1 = static_cast<int32_t>(BitRange(scissor, 48, 58));
-    if (scissorRect.x1 < scissorRect.x0 || scissorRect.y1 < scissorRect.y0) {
+    // TASK-171: the scissor rectangle and its 12.4 cull bounds depend only on the SCISSOR register, so they are decoded once per
+    // register change instead of once per primitive (the license B-1 sends 26-27k primitives per VBlank). Exact: the same four bit
+    // ranges and the same arithmetic as before.
+    ScissorView& view = scissorView_[contextIndex & 1u];
+    if (view.raw != scissor) {
+        view.raw = scissor;
+        view.rect.x0 = static_cast<int32_t>(BitRange(scissor, 0, 10));
+        view.rect.x1 = static_cast<int32_t>(BitRange(scissor, 16, 26));
+        view.rect.y0 = static_cast<int32_t>(BitRange(scissor, 32, 42));
+        view.rect.y1 = static_cast<int32_t>(BitRange(scissor, 48, 58));
+        view.usable = !(view.rect.x1 < view.rect.x0 || view.rect.y1 < view.rect.y0);
+        // Cull rectangle: scissor with half a pixel of slack (12.4 units).
+        view.cullX0 = view.rect.x0 * 16 - 8;
+        view.cullX1 = view.rect.x1 * 16 + 8;
+        view.cullY0 = view.rect.y0 * 16 - 8;
+        view.cullY1 = view.rect.y1 * 16 + 8;
+    }
+    if (!view.usable) {
         return false;
     }
 
-    int32_t minX = candidate.vertices[0].x4;
+    int32_t minX = candidate.vertices[0]->x4;
     int32_t maxX = minX;
-    int32_t minY = candidate.vertices[0].y4;
+    int32_t minY = candidate.vertices[0]->y4;
     int32_t maxY = minY;
     for (uint32_t k = 1; k < candidate.count; ++k) {
-        minX = std::min(minX, candidate.vertices[k].x4);
-        maxX = std::max(maxX, candidate.vertices[k].x4);
-        minY = std::min(minY, candidate.vertices[k].y4);
-        maxY = std::max(maxY, candidate.vertices[k].y4);
+        minX = std::min(minX, candidate.vertices[k]->x4);
+        maxX = std::max(maxX, candidate.vertices[k]->x4);
+        minY = std::min(minY, candidate.vertices[k]->y4);
+        maxY = std::max(maxY, candidate.vertices[k]->y4);
     }
 
     const PrimClass cls = ClassOfType(static_cast<uint32_t>(type));
     if (cls == PrimClass::Triangle) {
         for (uint32_t i = 0; i < candidate.count; ++i) {
             for (uint32_t j = i + 1u; j < candidate.count; ++j) {
-                if (candidate.vertices[i].x4 == candidate.vertices[j].x4 &&
-                    candidate.vertices[i].y4 == candidate.vertices[j].y4) {
+                if (candidate.vertices[i]->x4 == candidate.vertices[j]->x4 &&
+                    candidate.vertices[i]->y4 == candidate.vertices[j]->y4) {
                     return false;  // degenerate triangle
                 }
             }
         }
     }
 
-    // Cull rectangle: scissor with half a pixel of slack (12.4 units).
-    const int32_t cullX0 = scissorRect.x0 * 16 - 8;
-    const int32_t cullX1 = scissorRect.x1 * 16 + 8;
-    const int32_t cullY0 = scissorRect.y0 * 16 - 8;
-    const int32_t cullY1 = scissorRect.y1 * 16 + 8;
-    if (maxX < cullX0 || minX > cullX1 || maxY < cullY0 || minY > cullY1) {
+    if (maxX < view.cullX0 || minX > view.cullX1 || maxY < view.cullY0 || minY > view.cullY1) {
         return false;
     }
 
     PixelRect raw;
     if (cls == PrimClass::Point) {
-        const int32_t px = (candidate.vertices[0].x4 + 8) >> 4;  // nearest pixel (Hypothesis, V-01-6)
-        const int32_t py = (candidate.vertices[0].y4 + 8) >> 4;
+        const int32_t px = (candidate.vertices[0]->x4 + 8) >> 4;  // nearest pixel (Hypothesis, V-01-6)
+        const int32_t py = (candidate.vertices[0]->y4 + 8) >> 4;
         raw = PixelRect{px, py, px, py};
     } else if (cls == PrimClass::Line) {
         raw = PixelRect{minX >> 4, minY >> 4, maxX >> 4, maxY >> 4};
@@ -761,7 +768,7 @@ bool FrontEnd::ShouldDraw(const Candidate& candidate, PrimType type, uint32_t co
         }
     }
 
-    rect = IntersectRects(raw, scissorRect);
+    rect = IntersectRects(raw, view.rect);
     return !rect.Empty();
 }
 
@@ -782,7 +789,11 @@ void FrontEnd::AppendPrimitive(const Candidate& candidate, PrimType type, const 
     record.count = candidate.count;
     record.rect = rect;
 
-    Vertex vertices[3] = {candidate.vertices[0], candidate.vertices[1], candidate.vertices[2]};
+    // TASK-215: only `count` pointers are valid (a point names one, a line or sprite two), so copy only those.
+    Vertex vertices[3];
+    for (uint32_t k = 0; k < candidate.count; ++k) {
+        vertices[k] = *candidate.vertices[k];
+    }
     // Sprites with FST = 0 take the first vertex's Q from the second.
     if (type == PrimType::Sprite && !Fst(batch_.state.effectivePrim)) {
         vertices[0].q = vertices[1].q;
@@ -956,7 +967,7 @@ FrontEnd::TexelRect FrontEnd::ComputeTexelRect(const Candidate& candidate) const
     int32_t minV = minU;
     int32_t maxV = maxU;
     for (uint32_t k = 0; k < candidate.count; ++k) {
-        const Vertex& vertex = candidate.vertices[k];
+        const Vertex& vertex = *candidate.vertices[k];
         int32_t u = 0;
         int32_t v = 0;
         if (fst) {

@@ -141,6 +141,18 @@ pub const SETTINGS: &[SettingDef] = &[
         default: crate::controller::AUTO_CONTROLLER,
         connected: true,
     },
+    // Fork (split screen): player 2's controller (PS2 port 2), chosen on the Controls page next to player 1's.
+    SettingDef {
+        id: "controller_2",
+        page: Page::General,
+        group: "Controls",
+        title: "Player 2 controller",
+        info: "The controller of player 2 in the game's two-player mode. Automatic: the first connected controller that is \
+               not player 1's.",
+        kind: Kind::Controller,
+        default: crate::controller::AUTO_CONTROLLER,
+        connected: true,
+    },
     SettingDef {
         id: "trigger_full_range",
         page: Page::General,
@@ -152,6 +164,27 @@ pub const SETTINGS: &[SettingDef] = &[
         kind: TOGGLE,
         // On by default since the owner's rc14 test (2026-11-04).
         default: "on",
+        connected: true,
+    },
+    SettingDef {
+        id: "camera_360",
+        page: Page::General,
+        group: "Controls",
+        title: "Right stick: 360 camera",
+        info: "On, the right stick turns the camera around the car (TASK-159). Off, the right stick is throttle and brake, as in the original game.",
+        kind: TOGGLE,
+        // On by default, as the game itself (GT4_CAMERA_360 unset is on).
+        default: "on",
+        connected: true,
+    },
+    SettingDef {
+        id: "camera_zoom",
+        page: Page::General,
+        group: "Controls",
+        title: "Camera zoom",
+        info: "How close the race cameras are. 1.00x is the game's own; more brings the road closer, less shows more of it. In the game, R3 + D-pad up or down changes it (L3 + R3 goes back to 1.00x), and what you set there is kept.",
+        kind: Kind::Steps { min: 50, max: 200, step: 1 },
+        default: "100",
         connected: true,
     },
     SettingDef {
@@ -190,7 +223,7 @@ pub const SETTINGS: &[SettingDef] = &[
         page: Page::Graphics,
         group: "Image",
         title: "Render scale",
-        info: "How sharp the picture is drawn. 100% draws it at least at your resolution (taken from the Resolution                setting on the Display page); 50% is faster and softer, 200% is sharper and needs a much faster GPU.                The number next to the slider is the resulting internal resolution.",
+        info: "How sharp the picture is drawn, as a percentage of the automatic scale for your resolution. 100% draws                the game at least at your resolution (taken from the Resolution setting in the Display section above); below that                it is faster and softer, above it sharper and heavier on the graphics card. The number next to the slider                is the resulting internal resolution.",
         kind: Kind::Steps {
             min: crate::display::RENDER_SCALE_MIN,
             max: crate::display::RENDER_SCALE_MAX,
@@ -234,7 +267,7 @@ pub const SETTINGS: &[SettingDef] = &[
         page: Page::Graphics,
         group: "Image",
         title: "Graphics card",
-        info: "The graphics card that draws the game. Automatic picks a dedicated card over integrated graphics, then the one with the most video memory.",
+        info: "The graphics card that draws the game. The best card is used until you pick another one: a dedicated card over integrated graphics, then the one with the most video memory.",
         kind: Kind::Gpu,
         default: "auto",
         connected: true,
@@ -536,6 +569,11 @@ impl Settings {
         definition(id).map(|definition| definition.connected).unwrap_or(false)
     }
 
+    /// Whether a GS table toggle is on (TASK-186: the effect toggles read `[gs] effect_<name> = true`).
+    pub fn gs_is_on(&self, id: &str) -> bool {
+        self.gs_value(id) == "true"
+    }
+
     /// A PCSX2 GS table value (`gs_table`), or its table default when the user has not set it.
     pub fn gs_value(&self, id: &str) -> String {
         match self.gs.get(id) {
@@ -550,6 +588,15 @@ impl Settings {
             return Err(format!("{id} is set by the launcher: {reason}"));
         }
         let normalized = crate::gs_table::check_user_value(id, value)?;
+        // TASK-186: the gt4-gs the launcher runs ignores a Readbacks value it does not accept, so such a value is refused
+        // here (the config load then keeps the default and logs it) instead of being written into the INI for nothing.
+        if id == "hw_download_mode" && !crate::gs_table::gt4gs_accepts_hw_download_mode(&normalized) {
+            return Err(format!(
+                "gt4-gs {} accepts {} for {id}, not '{normalized}'",
+                crate::gs_release::MINIMUM_VERSION.text(),
+                crate::gs_table::GT4GS_HW_DOWNLOAD_MODES.join(", ")
+            ));
+        }
         self.gs.insert(id.to_string(), normalized);
         Ok(())
     }

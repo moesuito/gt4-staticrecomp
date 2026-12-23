@@ -66,21 +66,58 @@ GS_STREAM_HOOKS = [
 ]
 
 
-def apply_gs_stream_hooks(source):
-    """Splices the TASK-035 GS stream seam into the derived gs.cpp; checks that removing it restores the input."""
+# TASK-058/TASK-059 entry point of an installed game, for the derived host main.cpp (--installed-game). The first port that
+# had it (slice200) was edited by hand and its text is lost; this is the reproducible form (slice425):
+#   - `--portable-check` prints the paths an installed game uses and exits (native/install_paths.hpp);
+#   - a headless run writes a pending memory card save when it ends, as the window path does (native/window.cpp).
+# Same rule as the GS stream hooks: each anchor occurs exactly once and removing the replacements restores the input.
+INSTALLED_GAME_HOOKS = [
+    ('#include "ps2/system.hpp"\n', '#include "ps2/system.hpp"\n#include "install_paths.hpp"\n'),
+    ('void register_generated_vu();\n',
+     'void register_generated_vu();\n'
+     '#ifdef GT4_MEMCARD_FLUSH_OVERLAY\n'
+     'namespace ps2::iop::sio2 {\n'
+     'void flush_cards_now(); // memcard capsule sio2.cpp (scripts/prepare_memcard_flush.py)\n'
+     '}\n'
+     '#endif\n'),
+    ('    if (argc < 2) return usage();\n',
+     '    if (argc < 2) return usage();\n'
+     '    if (std::strcmp(argv[1], "--portable-check") == 0)\n'
+     '        return gt4::install::run_portable_check(GT4_VULKAN_SHADER_DIR);\n'),
+    ('    return emulate();\n}\n',
+     '    const int headless_result = emulate();\n'
+     '#ifdef GT4_MEMCARD_FLUSH_OVERLAY\n'
+     '    ps2::iop::sio2::flush_cards_now();\n'
+     '#endif\n'
+     '    return headless_result;\n}\n'),
+]
+
+
+def apply_hooks(source, hooks, description):
+    """Splices (anchor, replacement) pairs into a derived donor text; checks that removing them restores the input."""
     result = source
-    for anchor, replacement in GS_STREAM_HOOKS:
+    for anchor, replacement in hooks:
         if result.count(anchor) != 1:
-            raise ValueError(f'GS stream anchor changed in donor gs.cpp: {anchor[:60]!r}')
+            raise ValueError(f'{description} anchor changed in the donor source: {anchor[:60]!r}')
         result = result.replace(anchor, replacement)
     inverse = result
-    for anchor, replacement in reversed(GS_STREAM_HOOKS):
+    for anchor, replacement in reversed(hooks):
         if inverse.count(replacement) != 1:
-            raise ValueError('Unexpected GS stream hook reversal')
+            raise ValueError(f'Unexpected {description} hook reversal')
         inverse = inverse.replace(replacement, anchor)
     if inverse != source:
-        raise ValueError('GS stream hooks do not reverse to the input')
+        raise ValueError(f'{description} hooks do not reverse to the input')
     return result
+
+
+def apply_gs_stream_hooks(source):
+    """Splices the TASK-035 GS stream seam into the derived gs.cpp."""
+    return apply_hooks(source, GS_STREAM_HOOKS, 'GS stream')
+
+
+def apply_installed_game_hooks(source):
+    """Splices the installed-game entry point into the derived main.cpp."""
+    return apply_hooks(source, INSTALLED_GAME_HOOKS, 'installed game')
 
 
 def replace_section(source, start, end, replacement):
@@ -89,7 +126,7 @@ def replace_section(source, start, end, replacement):
     return source[:first] + replacement + '\n\n' + source[last:]
 
 
-def prepare(output, assets_root=None, gs_stream=False):
+def prepare(output, assets_root=None, gs_stream=False, installed_game=False):
     output = output.resolve()
     assets_root = Path(assets_root or ROOT).resolve()
     # A worktree has no private/ of its own: the derived port may live in the assets checkout's private/.
@@ -159,6 +196,8 @@ std::uint32_t g_decoded_used = 0;'''
     # Preserve the donor's CLI while refusing a silent CPU raster fallback.
     host_source = host_source.replace('    register_generated_code();',
         '    _putenv_s("PS2_GS", "gpu");\n    register_generated_code();')
+    if installed_game:
+        host_source = apply_installed_game_hooks(host_source)
     (output / 'main.cpp').write_text(host_source, encoding='utf-8')
 
 
@@ -168,5 +207,7 @@ if __name__ == '__main__':
     parser.add_argument('--assets-root', type=Path)
     parser.add_argument('--gs-stream-hooks', action='store_true',
                         help='Splice the TASK-035 GS stream seam into gs.cpp (GT4_RENDERER=pcsx2; slice191)')
+    parser.add_argument('--installed-game', action='store_true',
+                        help='Splice --portable-check and the headless card flush into main.cpp (slice425)')
     options = parser.parse_args()
-    prepare(options.output, options.assets_root, options.gs_stream_hooks)
+    prepare(options.output, options.assets_root, options.gs_stream_hooks, options.installed_game)

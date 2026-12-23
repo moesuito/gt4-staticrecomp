@@ -105,26 +105,6 @@ int deadzone_raw(const Binding &binding, int full) {
   return static_cast<int>(std::lround(binding.deadzone * full));
 }
 
-double shape(double value, Curve curve) {
-  switch (curve) {
-  case Curve::quadratic:
-    return value * value;
-  case Curve::cubic:
-    return value * value * value;
-  case Curve::s_curve:
-    return value * value * (3.0 - 2.0 * value);
-  case Curve::smooth_power:
-    return value * std::sqrt(value);
-  case Curve::sublinear:
-    return std::sqrt(value);
-  case Curve::logarithmic:
-    return std::log(1.0 + 9.0 * value) / std::log(10.0);
-  case Curve::linear:
-  default:
-    return value;
-  }
-}
-
 // The default shape (linear, scale 1) uses integer arithmetic, which reproduces the
 // slice 157 mapping bit for bit. Other shapes use doubles.
 bool is_default_shape(const Binding &binding) {
@@ -302,23 +282,10 @@ Binding parse_source(std::string_view text, const InputInfo &input, const std::s
         fail(source, line, "scale must be between 0 and 2");
       binding.scale = scale;
     } else if (option == "curve") {
-      const std::string curve = lower(value);
-      if (curve == "linear")
-        binding.curve = Curve::linear;
-      else if (curve == "quadratic")
-        binding.curve = Curve::quadratic;
-      else if (curve == "cubic")
-        binding.curve = Curve::cubic;
-      else if (curve == "s_curve" || curve == "scurve" || curve == "s-curve")
-        binding.curve = Curve::s_curve;
-      else if (curve == "smooth_power" || curve == "smooth")
-        binding.curve = Curve::smooth_power;
-      else if (curve == "sublinear" || curve == "root")
-        binding.curve = Curve::sublinear;
-      else if (curve == "logarithmic" || curve == "log")
-        binding.curve = Curve::logarithmic;
-      else
+      const std::optional<Curve> curve = curve_from_name(lower(value));
+      if (!curve)
         fail(source, line, "curve must be linear, quadratic, cubic, s_curve, smooth_power, sublinear or logarithmic");
+      binding.curve = *curve;
     } else if (option == "range") {
       if (binding.kind != SourceKind::xinput_trigger)
         fail(source, line, "range applies to triggers only");
@@ -439,6 +406,97 @@ std::string_view strip_comment(std::string_view line) {
 }
 
 } // namespace
+
+const char *curve_name(Curve curve) {
+  switch (curve) {
+  case Curve::quadratic:
+    return "quadratic";
+  case Curve::cubic:
+    return "cubic";
+  case Curve::s_curve:
+    return "s_curve";
+  case Curve::smooth_power:
+    return "smooth_power";
+  case Curve::sublinear:
+    return "sublinear";
+  case Curve::logarithmic:
+    return "logarithmic";
+  case Curve::linear:
+  default:
+    return "linear";
+  }
+}
+
+std::optional<Curve> curve_from_name(std::string_view name) {
+  for (const Curve curve : curves)
+    if (name == curve_name(curve))
+      return curve;
+  if (name == "scurve" || name == "s-curve")
+    return Curve::s_curve;
+  if (name == "smooth")
+    return Curve::smooth_power;
+  if (name == "root")
+    return Curve::sublinear;
+  if (name == "log")
+    return Curve::logarithmic;
+  return std::nullopt;
+}
+
+namespace {
+// The bindings a stick or a trigger reads from the controller.
+template <typename Map, typename Visit> void visit_analog(Map &map, std::string_view input, Visit visit) {
+  for (std::size_t index = 0; index < inputs.size(); ++index) {
+    const std::string_view name = inputs[index].name;
+    const bool stick = inputs[index].axis && name.substr(0, name.size() - 2) == input;  // lstick_x, lstick_y
+    if (!stick && (inputs[index].axis || name != input)) continue;
+    for (auto &binding : map.bindings[index])
+      if (binding.kind == (stick ? SourceKind::xinput_axis : SourceKind::xinput_trigger)) visit(binding);
+  }
+}
+} // namespace
+
+AnalogTuning analog_tuning(const ControlMap &map, std::string_view input) {
+  AnalogTuning tuning;
+  bool found = false;
+  visit_analog(map, input, [&](const Binding &binding) {
+    if (!found) tuning = {binding.deadzone, binding.curve};
+    found = true;
+  });
+  return tuning;
+}
+
+bool set_analog(ControlMap &map, std::string_view id, std::string_view value) {
+  const std::size_t split = id.rfind('_');
+  if (split == std::string_view::npos) return false;
+  const std::string_view input = id.substr(0, split), field = id.substr(split + 1);
+  if (input != "lstick" && input != "rstick" && input != "l2" && input != "r2") return false;
+  if (field == "curve") {
+    const std::optional<Curve> curve = curve_from_name(value);
+    if (curve) visit_analog(map, input, [&](Binding &binding) { binding.curve = *curve; });
+    return curve.has_value();
+  }
+  if (field != "deadzone" || value.empty() || value.size() > 2) return false;
+  int percent = 0;
+  for (const char digit : value) {
+    if (digit < '0' || digit > '9') return false;
+    percent = percent * 10 + (digit - '0');
+  }
+  if (percent > 95) return false;
+  visit_analog(map, input, [&](Binding &binding) { binding.deadzone = percent / 100.0; });
+  return true;
+}
+
+bool set_analogs(ControlMap &map, std::string_view list) {
+  bool accepted = true;
+  while (!list.empty()) {
+    const std::size_t end = std::min(list.find(';'), list.size());
+    const std::string_view entry = list.substr(0, end);
+    list.remove_prefix(std::min(end + 1, list.size()));
+    const std::size_t equals = entry.find('=');
+    accepted &= equals != std::string_view::npos && set_analog(map, entry.substr(0, equals), entry.substr(equals + 1));
+  }
+  return accepted;
+}
 
 const ControlMap &default_controls() {
   static const ControlMap defaults = [] {
@@ -599,7 +657,7 @@ TriggerReading read_trigger(const Binding &binding, std::uint8_t raw, PressureSc
     pressure = distance * trigger_full / range;
   } else {
     const double fraction = std::min(1.0, static_cast<double>(distance) / range);
-    const double shaped = std::min(1.0, shape(fraction, binding.curve) * binding.scale);
+    const double shaped = std::min(1.0, shape_curve(fraction, binding.curve) * binding.scale);
     if (full == trigger_full) {
       pressure = static_cast<int>(std::floor(shaped * trigger_full));
     } else {
@@ -626,7 +684,7 @@ std::uint8_t read_axis(const Binding &binding, std::int16_t raw) {
     steps = negative ? distance * 128 / range : distance * 127 / range;
   } else {
     const double fraction = std::min(1.0, static_cast<double>(distance) / range);
-    const double shaped = std::min(1.0, shape(fraction, binding.curve) * binding.scale);
+    const double shaped = std::min(1.0, shape_curve(fraction, binding.curve) * binding.scale);
     steps = static_cast<int>(std::floor(shaped * (negative ? 128.0 : 127.0)));
   }
   if (binding.skip_game_deadzone)

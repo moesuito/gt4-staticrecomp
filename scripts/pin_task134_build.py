@@ -8,7 +8,9 @@ The output file must not exist: a new slice always gets a new pin file (docs/inp
 
 usage: pin_task134_build.py <slice> --base <slice> --target gt4|spec2 --exe <path under assets> --library <path under assets>
        [--vu1-dir <path under assets>] [--vu0-dir <path under assets>] [--spu2-capsule <path under assets>]
-       [--usb-capsule <path under assets>]
+       [--usb-capsule <path under assets>] [--iop-libs-capsule <path under assets>] [--memcard-capsule <path under assets>]
+       [--port-capsule <path under assets>]
+       [--branch <name>] [--commit <hash>]
        --classification <text> --status <text> [--purpose <text>] [--assets-root <folder>] [--date 2026-11-03]
 """
 
@@ -36,6 +38,11 @@ def main():
     parser.add_argument('--vu0-dir')
     parser.add_argument('--spu2-capsule', help='the SPU2 capsule of TASK-125 (scripts/prepare_spu2_runtime.py)')
     parser.add_argument('--usb-capsule', help='the USB capsule of the native DFP wheel, TASK-181 (scripts/prepare_usb_runtime.py)')
+    parser.add_argument('--iop-libs-capsule', help='the IOP library capsule of issue #264 (scripts/prepare_iop_libs_runtime.py)')
+    parser.add_argument('--memcard-capsule', help='the memory card capsule with the second controller, TASK-219 (scripts/prepare_memcard_flush.py --second-pad)')
+    parser.add_argument('--port-capsule', help='the native adapter, when it is not the one of the base pin (slice425-port)')
+    parser.add_argument('--branch', default='task/134-game-code-optimization-study')
+    parser.add_argument('--commit', help='the source commit of the build')
     parser.add_argument('--classification', required=True)
     parser.add_argument('--status', required=True)
     parser.add_argument('--purpose', default='TASK-134: the CPU optimisation, second round.')
@@ -79,9 +86,21 @@ def main():
         # The same for the USB capsule (docs/inputs/slice409-usb-runtime.json): runtime.json pins the derived iop/hw.cpp.
         pin['usb_capsule'] = options.usb_capsule
         pin['usb_capsule_sha256'] = identity(assets / options.usb_capsule / 'runtime.json')[1]
+    if options.iop_libs_capsule:
+        # The same for the IOP library capsule (docs/inputs/slice426-iop-libs-runtime.json) and its derived iop/libs.cpp.
+        pin['iop_libs_capsule'] = options.iop_libs_capsule
+        pin['iop_libs_capsule_sha256'] = identity(assets / options.iop_libs_capsule / 'runtime.json')[1]
+    if options.memcard_capsule:
+        # The same for the memory card capsule and its derived iop/sio2.cpp.
+        pin['memcard_capsule'] = options.memcard_capsule
+        pin['memcard_capsule_sha256'] = identity(assets / options.memcard_capsule / 'runtime.json')[1]
+    if options.port_capsule:
+        pin['port_capsule'] = options.port_capsule
+    if options.commit:
+        pin['commit'] = options.commit
     pin['slice'] = options.slice
     pin['date'] = options.date
-    pin['branch'] = 'task/134-game-code-optimization-study'
+    pin['branch'] = options.branch
     pin['baseline_commit'] = f'slice{options.base}-{name}'
     pin['classification'] = options.classification
     pin['purpose'] = options.purpose

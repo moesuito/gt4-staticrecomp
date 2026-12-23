@@ -9,6 +9,7 @@
 // GT4_HW_CORE=2.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -18,6 +19,7 @@
 
 #include "../../coregs3/coregs3_vram.hpp"
 #include "../coregs3/hw_coregs3_post.hpp"
+#include "../../live_graphics.hpp"
 #include "../writeback/hw_gs_writeback.hpp"
 
 namespace hwgs::core2 {
@@ -62,8 +64,19 @@ struct Core2Counters {
     std::uint64_t textureBytes = 0;            // IN-431: 1x texels in the texture cache now
     std::uint64_t dirtyMerged = 0;
     std::uint64_t specialisedBatches = 0;      // IN-437: batches drawn with a pipeline specialised to their state
+    std::uint64_t uberBatches = 0;             // IN-437: triangle batches drawn with the uber pipeline instead
+    // TASK-204: variants created in this session, variants recorded for the next prepare instead of compiled, and the
+    // uber batches those deferrals caused.
+    std::uint64_t specPipelines = 0;
+    std::uint64_t specDeferred = 0;
+    std::uint64_t specDeferredBatches = 0;
     std::uint64_t computeFills = 0;            // IN-442: batches drawn as compute fills
     std::uint64_t selfCopies = 0;              // spec 8.8: batches that sampled a copy of the target they draw into
+    std::uint64_t selfCopyDraws = 0;           // TASK-182 R1: those copies drawn inside the open pass (GT4_CORE2_SELF_COPY_DRAW)
+    // TASK-182 R8 (GT4_CORE2_DEINT_FIELD_COMPOSE=1), from the GPU's counters: display merges written into the
+    // deinterlace field's history image, and full-display copies the deinterlace recorded.
+    std::uint64_t postFieldComposes = 0;
+    std::uint64_t postCopies = 0;
     // IN-470: texture replacement (chapter 11.7).
     std::uint64_t replacementFiles = 0;        // names registered from the pack folder
     std::uint64_t replacementKeys = 0;         // Format P keys computed (new content)
@@ -159,7 +172,12 @@ public:
     void SetScale(std::uint32_t scale, float shift);
     std::uint32_t Scale() const;
     bool Init(const gpu::VulkanHandles &handles, std::string &error);
-    bool PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error);  // IN-507
+    bool PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
+                        std::size_t *recorded = nullptr, std::size_t *added = nullptr, std::uint32_t atScale = 0,
+                        const std::atomic<bool> *stop = nullptr);  // IN-507; TASK-204 `recorded`, TASK-206 `added`, TASK-222 the rest
+    // TASK-222: the player changed the graphics settings in the menu, with the game held between two frames. `shift` is SetScale's for
+    // the wanted scale. False: the scale did not fit and the old one stays (Scale()), or the renderer failed.
+    bool ApplyGraphics(const gt4::live::Graphics &wanted, float shift);
 
     bool GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::size_t byteCount);
     bool GifBusy(std::uint32_t path) const;

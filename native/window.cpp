@@ -10,6 +10,7 @@
 #include "native_vulkan.hpp"
 #include "ps2/system.hpp"
 #include "perf_probe.hpp"
+#include "fov_adjust.hpp"
 #include "frame_clock.hpp"
 #include "frame_skip.hpp"
 #ifdef GT4_COREGS3_HOOKS
@@ -22,6 +23,12 @@
 #include "cursor_autohide.hpp"
 #include "achievements.hpp"
 #include "input_recording.hpp"
+#ifdef GT4_MTVU_RUNTIME
+#include "mtvu_runtime.hpp"
+#endif
+#include "overlay_menu_host.hpp"
+#include "overlay_menu_rows.hpp"
+#include "overlay_surface.hpp"
 #ifdef GT4_GS_STREAM_CLIENT
 #include "gs_stream/gs_stream_client.hpp"
 #endif
@@ -36,14 +43,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -340,6 +352,79 @@ void apply_pad(const PadState &pad) {
     ps2::set_pad_pressure(button, pad.pressures[button]);
 }
 
+// TASK-218: our own menu over the game (docs/tasks/RC18-OVERLAY-MENU.md). Null when this session has none.
+std::unique_ptr<gt4::overlay_menu::Host> menu_host;
+gt4::overlay_menu::TestScript menu_test;
+bool menu_key_free = true;  // F1 opens the menu unless the player bound it to the game
+
+#ifdef GT4_SECOND_PAD
+} // namespace
+// Fork (split screen): the second controller port of the memcard capsule (scripts/prepare_memcard_flush.py --second-pad).
+namespace ps2::iop::sio2 {
+void set_connected(int pad, bool connected);
+void set_buttons(int pad, std::uint16_t pressed_mask);
+void set_axis(int pad, int axis, std::uint8_t value);
+void set_pressure(int pad, int button, std::uint8_t value);
+std::uint16_t rumble(int pad);
+} // namespace ps2::iop::sio2
+namespace {
+
+// Player 2's controller (run_window owns it). GT4_SECOND_PAD=0 at run time leaves port 2 empty, as before.
+ControllerInput *second_controller = nullptr;
+bool second_port_connected = false;
+
+const bool second_pad_wanted = [] {
+  const char *text = std::getenv("GT4_SECOND_PAD");
+  return text == nullptr || std::strcmp(text, "0") != 0;
+}();
+
+void apply_second_pad(const PadState &pad) {
+  ps2::iop::sio2::set_buttons(1, pad.buttons);
+  for (int axis = 0; axis < 4; ++axis)
+    ps2::iop::sio2::set_axis(1, axis, pad.axes[axis]);
+  for (int button = 0; button < 16; ++button)
+    ps2::iop::sio2::set_pressure(1, button, pad.pressures[button]);
+}
+
+// Port 2 is plugged in while a second controller is open: a controller that is not player 1's (nor the wheel's). Player 1
+// always comes first: while player 1 has no controller, player 2 hands its own back, so a single pad is always player 1's.
+void poll_second_player(bool focused) {
+  if (!second_controller)
+    return;
+  std::vector<std::uint32_t> taken;
+  if (wheel_controller)
+    taken = wheel_controller->owned_device_ids();
+  const std::uint32_t first = controller->open_device();
+  const bool player_one_ready = first != 0 || !taken.empty();
+  PadState pad;
+  if (player_one_ready) {
+    if (first != 0)
+      taken.push_back(first);
+    second_controller->set_excluded_devices(std::move(taken));
+    // The keyboard stays player 1's.
+    pad = second_controller->poll(focused, 0);
+  } else {
+    second_controller->release();
+  }
+  const bool connected = second_controller->open_device() != 0;
+  if (connected != second_port_connected) {
+    std::fprintf(stderr, "[input] controller port 2 %s\n", connected ? "plugged in (player 2)" : "unplugged");
+    second_port_connected = connected;
+  }
+  ps2::iop::sio2::set_connected(1, connected);
+  apply_second_pad(pad);
+  if (focused && connected)
+    second_controller->rumble(ps2::iop::sio2::rumble(1));
+}
+#endif
+
+// Player 2's motors: the window lost the focus, or our menu holds the game.
+void stop_second_player() {
+#ifdef GT4_SECOND_PAD
+  if (second_controller) second_controller->stop();
+#endif
+}
+
 gt4::pacing::Counters pacing_counters() {
   gt4::pacing::Counters counters;
   if (frame_pacer)
@@ -477,6 +562,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM first,
   }
   if (message == WM_KILLFOCUS && controller) {
     controller->stop();
+    stop_second_player();
     if (wheel_controller)
       wheel_controller->stop();
     if (ps2::g_options.presses.empty() && !input_player)
@@ -681,6 +767,7 @@ void on_vblank() {
   if (capture)
     capture->service();
 #endif
+  if (menu_host && menu_test.active() && input_vblank == menu_test.vblank()) menu_host->request_open();
   std::uint16_t buttons = 0;
   const bool focused = GetForegroundWindow() == game_window;
   if (focused) {
@@ -702,15 +789,29 @@ void on_vblank() {
       wheel_controller->prepare(focused);
       controller->set_excluded_devices(wheel_controller->owned_device_ids());
     }
-    const PadState pad = controller->poll(focused, buttons);
+    PadState pad = controller->poll(focused, buttons);
+    if (menu_host) {
+      const std::uint16_t wheel_buttons = wheel_controller ? wheel_controller->last_input().buttons : std::uint16_t{0};
+      pad = menu_host->filter(pad, wheel_buttons, focused && menu_key_free && (GetAsyncKeyState(VK_F1) & 0x8000) != 0);
+      if (wheel_controller)
+        wheel_controller->hide_buttons(menu_host->hidden_wheel_buttons());
+    }
     apply_pad(pad);
     input_recorder.vblank(input_vblank, pad);
     if (focused)
       controller->rumble(ps2::pad_rumble());
+#ifdef GT4_SECOND_PAD
+    poll_second_player(focused);
+#endif
   }
   if (audio_output) {
     // Paced mode: move ring data to the device without waiting.
     audio_output->pump();
+    // The blocking audio path lost its device: the frame clock paces the game from here (as TASK-129 does at the start).
+    if (audio_output->silent() && pacing_mode == gt4::pacing::Mode::audio) {
+      pacing_mode = gt4::pacing::Mode::paced;
+      std::fprintf(stderr, "[pacing] mode=paced: no audio output to pace on\n");
+    }
     pacing_diagnostics.record_queue_frames(audio_output->queued_frames());
     if (audio_output->mode() == gt4::pacing::Mode::paced)
       pacing_diagnostics.record_ratio(audio_output->resampler_ratio());
@@ -718,6 +819,304 @@ void on_vblank() {
   gt4::achievements::on_vblank(game_window, ps2::g_ram, ps2::kRamSize, ps2::g_spr, ps2::kScratchpadSize);
   ps2::gs::present();
 }
+
+#ifdef GT4_GS_STREAM_CLIENT
+// ---- TASK-218: the menu's ports: what overlay_menu_host.hpp asks of the window, the devices and the renderer ----
+
+gt4::overlay_menu::Inputs read_menu_inputs() {
+  using gt4::overlay_menu::Key;
+  gt4::overlay_menu::Inputs inputs;
+  if (menu_test.active()) {
+    // The script is over: F1, which closes the menu (nothing happens when it closed itself).
+    inputs.toggle_key = !menu_test.next(inputs);
+    return inputs;
+  }
+  const bool focused = GetForegroundWindow() == game_window;
+  const auto any_key = [&] { return std::find(inputs.keys.begin(), inputs.keys.end(), true) != inputs.keys.end(); };
+  if (wheel_controller) {
+    wheel_controller->prepare(focused, true);
+    controller->set_excluded_devices(wheel_controller->owned_device_ids());
+    const gt4::usb::DfpInput &wheel = wheel_controller->last_input();
+    gt4::overlay_menu::add_wheel_keys(wheel.buttons, wheel.hat, inputs);
+  }
+  gt4::overlay_menu::add_pad_keys(controller->poll(focused, 0), inputs);
+  // The wheel's buttons are named as the game's pad has them.
+  if (any_key()) inputs.buttons = controller->is_xbox_pad() ? gt4::overlay_menu::Buttons::xbox : gt4::overlay_menu::Buttons::playstation;
+  const auto down = [](int virtual_key) { return (GetAsyncKeyState(virtual_key) & 0x8000) != 0; };
+  constexpr struct { int virtual_key; Key key; } fixed_keys[] = {
+      {VK_UP, Key::up},       {VK_DOWN, Key::down},   {VK_LEFT, Key::left},   {VK_RIGHT, Key::right},
+      {VK_RETURN, Key::accept}, {VK_SPACE, Key::accept}, {VK_ESCAPE, Key::back}, {VK_BACK, Key::back},
+      {'Q', Key::previous_page}, {VK_PRIOR, Key::previous_page}, {'E', Key::next_page}, {VK_NEXT, Key::next_page}, {VK_TAB, Key::next_page}};
+  // The keys the player bound to the pad work too, except the ones that already mean something here.
+  PadState bound;
+  if (focused) {
+    const bool alt_held = down(VK_MENU);
+    const bool before = any_key();
+    for (const auto &fixed : fixed_keys)
+      if (down(fixed.virtual_key) && !(alt_held && (fixed.virtual_key == VK_RETURN || fixed.virtual_key == VK_TAB)))
+        inputs.keys[static_cast<std::size_t>(fixed.key)] = true;
+    for (const auto &binding : keyboard_keys) {
+      const bool taken = std::any_of(std::begin(fixed_keys), std::end(fixed_keys),
+                                     [&](const auto &fixed) { return fixed.virtual_key == binding.virtual_key; });
+      if (!taken && down(binding.virtual_key)) bound.buttons |= binding.button_mask;
+    }
+    gt4::overlay_menu::add_pad_keys(bound, inputs);
+    if (!before && any_key()) inputs.buttons = gt4::overlay_menu::Buttons::keyboard;
+    inputs.toggle_key = menu_key_free && down(VK_F1);
+    inputs.mouse_button = down(VK_LBUTTON);
+  }
+  POINT point{};
+  if (GetCursorPos(&point) && ScreenToClient(game_window, &point)) {
+    inputs.mouse_x = point.x;
+    inputs.mouse_y = point.y;
+  }
+  return inputs;
+}
+
+// game-changes.toml (menu_changes.hpp); empty when nothing asked for it: a bench, or an older launcher.
+std::filesystem::path menu_changes_file() {
+  const wchar_t *path = _wgetenv(L"GT4_SETTINGS_FEEDBACK");
+  return path != nullptr ? std::filesystem::path(path) : std::filesystem::path();
+}
+
+gt4::menu_changes::Changes saved_menu_changes() {
+  std::ifstream file(menu_changes_file(), std::ios::binary);
+  if (!file) return {};
+  return gt4::menu_changes::from_text(std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()));
+}
+
+// A new file put in place whole.
+bool save_menu_changes(const std::string &text) {
+  const std::filesystem::path target = menu_changes_file();
+  if (target.empty()) return true;
+  const std::filesystem::path fresh(target.native() + L".new");
+  {
+    std::ofstream file(fresh, std::ios::binary | std::ios::trunc);
+    file << text;
+    file.close();
+    if (!file) return false;
+  }
+  return MoveFileExW(fresh.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+void hold_game(bool held) {
+  if (held) {
+    controller->stop();
+    stop_second_player();
+    menu_host->menu().set_value(gt4::overlay_menu::kFullscreenRow, fullscreen_state.fullscreen() ? 1 : 0);  // Alt+Enter
+    menu_host->menu().set_value(gt4::overlay_menu::kZoomRow, gt4::overlay_menu::zoom_percent());            // R3 + D-pad
+    std::fprintf(stderr, "[menu] open at VBlank %llu\n", static_cast<unsigned long long>(input_vblank));
+    return;
+  }
+  // The time spent here never happened for the pacing: no lateness to pay back.
+  last_release = 0;
+  if (frame_pacer) frame_pacer->anchor(frame_clock->now());
+  pacing_diagnostics.forget_last_release();
+  std::fprintf(stderr, "[menu] closed at VBlank %llu\n", static_cast<unsigned long long>(input_vblank));
+}
+
+// One step of the held game: 60 a second, on a grid, so the menu moves evenly. The seconds since the last step.
+float wait_menu_frame() {
+  static std::int64_t next = 0, last = 0;
+  const std::int64_t frequency = static_cast<std::int64_t>(frame_clock->frequency()), period = frequency / 60, now = frame_clock->now();
+  next = next + period < now || next > now + period ? now + period : next + period;
+  frame_clock->wait_until(next);
+  const std::int64_t arrived = frame_clock->now();
+  const float seconds = static_cast<float>(std::min(arrived - last, frequency)) / static_cast<float>(frequency);
+  last = arrived;
+  update_cursor();
+  if (audio_output) audio_output->pump();  // what the game had already handed over
+  gt4::achievements::while_held(game_window);
+  return seconds;
+}
+
+// TASK-222: the graphics settings the menu changes. Everything acts at once, on the picture behind the menu too, except the scale: the
+// menu closes first, its shaders are compiled on a thread while the game is still held, and then the renderer takes it.
+class LiveGraphics {
+public:
+  void start(gt4::overlay_menu::GameControls &controls) {
+    wanted_ = now_ = gt4::live::from_environment();
+    controls.graphics = now_;
+    controls.scales = gt4::overlay_menu::parse_render_scales(std::getenv("GT4_MENU_RENDER_SCALES"));
+    controls.set_graphics = [this](const gt4::live::Graphics &wanted) { set(wanted); };
+    const char *textures = std::getenv("GT4_MENU_TEXTURES");
+    controls.has_textures = textures != nullptr && *textures != '\0';
+    scales_ = gt4::overlay_menu::scale_choices(controls);
+  }
+
+  std::optional<gt4::overlay_menu::Ports::Work> finish() {
+    if (wanted_.scale == now_.scale) return std::nullopt;
+    if (!work_) {
+      work_ = std::make_unique<gt4::live::ShaderWork>();
+      over_ = false;
+      thread_ = std::thread([this, scale = wanted_.scale] {
+        gt4::gs_stream::prepare_scale(scale, *work_);
+        over_ = true;
+      });
+    }
+    if (!over_) return gt4::overlay_menu::Ports::Work{work_->done, work_->total};
+    stop();
+    now_ = gt4::gs_stream::apply_graphics(wanted_);
+    if (now_.scale != wanted_.scale) {  // it did not fit the card: the menu says what holds
+      wanted_.scale = now_.scale;
+      for (std::size_t index = 0; index < scales_.size(); ++index) {
+        if (scales_[index].multiplier != now_.scale) continue;
+        menu_host->menu().set_value(gt4::overlay_menu::kScaleRow, static_cast<int>(index));
+        if (scales_[index].percent > 0) menu_host->remember(gt4::overlay_menu::kScaleRow, std::to_string(scales_[index].percent));
+      }
+    }
+    return std::nullopt;
+  }
+  void skip() {
+    if (work_) work_->stop = true;
+  }
+  // The window closes while shaders are compiled.
+  void stop() {
+    skip();
+    if (thread_.joinable()) thread_.join();
+    work_.reset();
+  }
+
+private:
+  void set(const gt4::live::Graphics &wanted) {
+    wanted_ = wanted;
+    gt4::live::Graphics at_once = wanted;
+    at_once.scale = now_.scale;
+    if (at_once != now_) now_ = gt4::gs_stream::apply_graphics(at_once);
+  }
+
+  gt4::live::Graphics now_, wanted_;
+  std::vector<gt4::overlay_menu::RenderScale> scales_;
+  std::unique_ptr<gt4::live::ShaderWork> work_;
+  std::thread thread_;
+  std::atomic<bool> over_{false};
+};
+LiveGraphics live_graphics;
+
+int starting_performance_display() {
+  const char *asked = std::getenv("GT4_HW_HUD");
+  if (asked == nullptr) return gt4::overlay::kHudOff;
+  return std::strcmp(asked, "1") == 0 ? gt4::overlay::kHudFull : std::strcmp(asked, "fps") == 0 ? gt4::overlay::kHudFps : gt4::overlay::kHudOff;
+}
+
+// A bench without a window (GT4_MENU_TEST): the same hold, the same scene and the same renderer calls, with nobody to wait for. It
+// shows that the game goes on as if the menu had never been there.
+void use_ports_without_window(gt4::overlay_menu::Ports &ports) {
+  ports.pump = [] { return !ps2::halted(); };
+  ports.window_size = [](int &width, int &height) {
+    width = 1280;
+    height = 720;
+  };
+  ports.read = [] {
+    gt4::overlay_menu::Inputs inputs;
+    inputs.toggle_key = !menu_test.next(inputs);
+    return inputs;
+  };
+  ports.wait = [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));  // shaders may be compiling meanwhile
+    return 1.0f / 60.0f;
+  };
+  ports.held = [](bool held) {
+    std::fprintf(stderr, "[menu] %s at VBlank %llu\n", held ? "open" : "closed", static_cast<unsigned long long>(input_vblank));
+  };
+  ports.may_open = {};
+}
+
+void start_menu(bool with_window = true) {
+  namespace menu = gt4::overlay_menu;
+  const char *test = std::getenv("GT4_MENU_TEST");
+  if (test != nullptr && !menu_test.parse(test)) std::fprintf(stderr, "[menu] GT4_MENU_TEST=%s is not <vblank>:<keys u d l r a b p n .>, ignored\n", test);
+  if ((input_player || !ps2::g_options.presses.empty()) && !menu_test.active()) return;  // the input comes from a script
+  if (!gt4::gs_stream::can_repaint()) {
+    std::fprintf(stderr, "[menu] not available with this renderer (CoreGS 2.0 only)\n");
+    return;
+  }
+  menu_key_free = std::none_of(keyboard_keys.begin(), keyboard_keys.end(), [](const auto &binding) { return binding.virtual_key == VK_F1; });
+
+  menu::GameControls controls;
+  controls.resume = [] { menu_host->menu().close(); };
+  controls.remember = [](const std::string &id, const std::string &value) { menu_host->remember(id, value); };
+  controls.fullscreen = [] { return fullscreen_state.fullscreen(); };
+  controls.set_fullscreen = [](bool on) { set_fullscreen(on); };
+  controls.analog = active_controls;
+  controls.set_analog = [](const std::string &id, const std::string &value) {
+    if (controller) controller->set_analog(id, value);
+#ifdef GT4_SECOND_PAD
+    if (second_controller) second_controller->set_analog(id, value);
+#endif
+  };
+  live_graphics.start(controls);
+  if (gt4::frame_skip::g_enabled) {
+    controls.frame_rate = gt4::frame_skip::controller().force_pattern() >= 2 ? 30 : 60;
+    controls.set_frame_rate = [](int rate) { gt4::frame_skip::controller().set_mode(rate == 30 ? 2 : 0, rate != 30); };
+  }
+  if (wheel_controller && wheel_controller->enabled()) {
+    controls.force_strength = [] { return wheel_controller->force_strength(); };
+    controls.set_force_strength = [](double strength) { wheel_controller->set_force_strength(strength); };
+  }
+  controls.quit = [] { PostMessageW(game_window, WM_CLOSE, 0, 0); };
+  controls.performance_display = starting_performance_display();
+  if (!with_window) {
+    controls.quit = [] { ps2::halt("quit from the menu"); };
+    controls.set_fullscreen = [](bool) {};
+  }
+  const bool windows_portuguese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
+  const menu::Language language = menu::menu_language(std::getenv("GT4_MENU_LANGUAGE"), windows_portuguese);
+  controls.language = [language] { return language; };
+  controls.set_language = [](menu::Language chosen) { menu_host->menu().set_language(chosen); };
+
+  menu::Ports ports;
+  ports.pump = pump_messages;
+  ports.read = read_menu_inputs;
+  ports.window_size = [](int &width, int &height) {
+    RECT client{};
+    GetClientRect(game_window, &client);
+    width = client.right;
+    height = client.bottom;
+  };
+  ports.settle = [] {
+#ifdef GT4_MTVU_RUNTIME
+    gt4::mtvu::sync("menu");
+#endif
+  };
+  ports.show = [](const menu::Scene &scene) { gt4::overlay::menu_surface().show(scene.shapes(), scene.atlas()); };
+  ports.hide = [] { gt4::overlay::menu_surface().hide(); };
+  ports.repaint = gt4::gs_stream::repaint;
+  ports.wait = wait_menu_frame;
+  ports.held = hold_game;
+  ports.finish = [] { return live_graphics.finish(); };
+  ports.skip = [] { live_graphics.skip(); };
+  ports.may_open = gt4::achievements::may_hold;
+  ports.save = save_menu_changes;
+  if (!with_window) use_ports_without_window(ports);
+  menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), language, std::move(ports), menu::game_pages());
+  menu_host->keep(saved_menu_changes());
+  gt4::gs_stream::set_after_vsync([] { menu_host->after_frame(); });
+  std::fprintf(stderr, "[menu] ready: Select + Start for a second%s\n", menu_key_free ? ", or F1" : " (F1 is bound to the game)");
+}
+
+void stop_menu() {
+  gt4::gs_stream::set_after_vsync(nullptr);
+  live_graphics.stop();
+  menu_host.reset();
+}
+
+// TASK-221: the zoom set with R3 + D-pad is kept for the next time too, with or without the menu (GSdx).
+void keep_camera_zoom() {
+  const int at_start = gt4::fov_adjust::percent_from_steps(gt4::fov_adjust::parse_zoom(std::getenv(gt4::fov_adjust::kZoomVariable)));
+  if (!gt4::fov_adjust::enabled() || input_player) return;
+  const int now = gt4::fov_adjust::percent_from_steps(gt4::fov_adjust::current_steps());
+  gt4::menu_changes::Changes changes = saved_menu_changes();
+  const auto stored = changes.find(gt4::overlay_menu::kZoomRow);
+  if (std::to_string(now) == (stored != changes.end() ? stored->second : std::to_string(at_start))) return;
+  changes[gt4::overlay_menu::kZoomRow] = std::to_string(now);
+  if (!save_menu_changes(gt4::menu_changes::to_text(changes))) std::fprintf(stderr, "[menu] the camera zoom could not be saved\n");
+}
+#else
+void start_menu(bool = true) {}
+void stop_menu() {}
+void keep_camera_zoom() {}
+#endif
 } // namespace
 
 // IN-520: the recording and replay files; false stops the start, since a bench must not run with half its input.
@@ -746,19 +1145,28 @@ bool open_input_files() {
   return true;
 }
 
+// The menu's test on a run without a window.
+void menu_test_step() {
+  if (!menu_test.active()) return;
+  if (!menu_host && input_vblank + 1 >= menu_test.vblank()) start_menu(false);  // the renderer is up by now
+  if (menu_host && input_vblank == menu_test.vblank()) menu_host->request_open();
+}
+
 bool install_input_replay_without_window() {
   if (std::getenv("GT4_INPUT_RECORD") != nullptr) {
     std::fprintf(stderr, "[input] GT4_INPUT_RECORD needs --window, game not started\n");
     return false;
   }
+  const bool menu_wanted = menu_test.parse(std::getenv("GT4_MENU_TEST"));
   if (std::getenv("GT4_INPUT_REPLAY") == nullptr) {
-    if (gt4::frame_skip::g_enabled) {
+    if (gt4::frame_skip::g_enabled || menu_wanted) {
       ps2::g_options.on_vblank = [] {
         ++input_vblank;
         note_frame_skip_vblank();
 #ifdef GT4_COREGS3_HOOKS
         gt4::coregs3::at_vblank(input_vblank);  // TASK-090: the guest VBlank of a headless capture
 #endif
+        menu_test_step();
       };
     } else {
 #ifdef GT4_COREGS3_HOOKS
@@ -779,6 +1187,7 @@ bool install_input_replay_without_window() {
 #ifdef GT4_COREGS3_HOOKS
     gt4::coregs3::at_vblank(input_vblank);  // TASK-090: the guest VBlank of a headless capture
 #endif
+    menu_test_step();
   };
   return true;
 }
@@ -801,6 +1210,9 @@ bool open_window(bool fullscreen) {
                  error.what());
     return false;
   }
+  // TASK-220, TASK-222: changes made in the menu that the launcher has not stored yet (a direct start, standalone.cpp).
+  if (const char *changes = std::getenv("GT4_ANALOG"); changes != nullptr && !gt4::controls::set_analogs(active_controls, changes))
+    std::fprintf(stderr, "[controls] GT4_ANALOG=%s: what is not a dead zone or a curve was ignored\n", changes);
   keyboard_keys = gt4::controls::keyboard_bindings(active_controls);
   // A wheel file the parser refuses never stops the game: the error is logged and the game runs without the wheel.
   const gt4::wheel::WheelFileResult wheel_file = gt4::wheel::load_wheel_from_environment();
@@ -920,8 +1332,17 @@ int run_window(const std::function<int()> &emulate) {
   gt4::wheel::WheelInput wheel_input(active_wheel);
   wheel_controller = &wheel_input;
   controller = &input;
+#ifdef GT4_SECOND_PAD
+  // Fork (split screen): player 2 reads a second controller with player 1's mapping.
+  std::optional<ControllerInput> second_input;
+  if (second_pad_wanted)
+    second_input.emplace(active_controls, input_backend, 2);
+  second_controller = second_input ? &*second_input : nullptr;
+#endif
   const auto cleanup = [&]() {
     stop_window_watch();
+    stop_menu();
+    keep_camera_zoom();
     input_recorder.finish(input_vblank);
     gt4::achievements::shutdown();
 #ifdef GT4_PERF_PROBE
@@ -941,6 +1362,11 @@ int run_window(const std::function<int()> &emulate) {
     ps2::g_options.on_vblank = {};
     input.stop();
     wheel_input.stop();
+#ifdef GT4_SECOND_PAD
+    if (second_input)
+      second_input->stop();
+    second_controller = nullptr;
+#endif
     wheel_controller = nullptr;
     controller = nullptr;
     surface_attached = false;
@@ -1021,6 +1447,7 @@ int run_window(const std::function<int()> &emulate) {
       std::fprintf(stderr, "[pacing] mode=paced: no audio output to pace on\n");
     }
     audio_output = &audio;
+    start_menu();
 #ifdef GT4_PERF_PROBE
     gt4::perf::Probe::shared().set_report_section([](std::FILE *output) {
       // F8 report: counter differences since the last F7 or report, then totals.

@@ -160,6 +160,9 @@ def assemble(output, assets_root, exe, runtime_manifest, shaders_dir, crt_dir, a
         'licenses/LICENSE-GT4Recomp.txt': ROOT / 'LICENSE',
         'licenses/LICENSE-ps2-web-recomp.txt': assets_root / 'private/references/ps2-web-recomp/LICENSE',
         'licenses/THIRD_PARTY.md': ROOT / 'native/THIRD_PARTY.md',
+        # TASK-218: the faces of the menu, inside the executable.
+        'licenses/LICENSE-Roboto.txt': ROOT / 'native/third_party/fonts/LICENSE-Roboto.txt',
+        'licenses/OFL-Michroma.txt': ROOT / 'launcher/crates/gt4l-tauri/ui/assets/OFL-Michroma.txt',
     }
     for relative, source in licenses.items():
         if not source.exists():

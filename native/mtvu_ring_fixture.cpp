@@ -16,6 +16,13 @@ namespace {
 
 using namespace gt4::mtvu;
 
+// A delay of really `microseconds`. sleep_for rounds up to the Windows timer (15.6 ms by default since Windows 10 2004), which
+// made these thousands of tiny pauses take minutes and changed what the test exercises.
+void pause_us(std::uint64_t microseconds) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
+  while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
+}
+
 void require(bool value, const char *message) {
   if (!value) throw std::runtime_error(message);
 }
@@ -185,7 +192,7 @@ void check_threaded_order(std::size_t capacity, std::uint64_t seed, std::uint64_
       const auto expected = make_payload(h.bytes, h.job);
       require(out == expected, "threaded payload content");
       ++expected_job;
-      if (rng() % 32 == 0) std::this_thread::sleep_for(std::chrono::microseconds(rng() % 20));
+      if (rng() % 32 == 0) pause_us(rng() % 20);
       continue;
     }
     bool slept = false;

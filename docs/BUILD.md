@@ -3312,6 +3312,7 @@ images and entry lists as before:
 - **Configure:** `scripts/coregs2_bench/game/configure.cmd` now defaults to these three folders (`VU1GEN` and `VU0GEN` override them).
 - **Game build:** `scripts/coregs2_bench/pgo-all.sh` as for rc9, training with a warm shader cache (`GT4_HW_SHADER_CACHE=<folder>` as an extra argument), outputs `build/t134-cand/f3-spec2` and `f3-v200` in the worktree.
 - **Bench:** `ab.sh`, `quiet_cpu.ps1` and `laptop/lap.ps1` give each executable its own shader cache; without one a headless lap compiles CoreGS 2.0's pipelines while it runs.
+- **A quiet PC (2026-12-23):** `with-quiet.sh <log> <command>` waits until no compiler (Rust, C++, CUDA, Android/Gradle, shaders) runs, watches the timing run and repeats one that was disturbed; `quiet_watch.ps1` is the watcher alone.
 - **Pins:** `scripts/pin_task134_build.py` (from the slice392 pins: executable, EE library and both VU tables).
 - **Published as `v1.3.0-rc9`** (2026-11-03): distribution `private/slice395-dist-t134r2`; launchers with `-Label rc9` from
   `39320b99` (`CARGO_TARGET_DIR=<worktree>\build\cargo-release`, `-Portable` adds `-portable`); makensis `/DVERSION=1.3.0

@@ -25,6 +25,7 @@
 #include "coregs3_gsstream.hpp"
 #include "coregs3_live_world.hpp"
 #include "coregs3_present.hpp"
+#include "coregs3_routing.hpp"
 #include "coregs3_tap.hpp"
 #include "coregs3_texwin.hpp"
 #include "coregs3_vram.hpp"
@@ -477,6 +478,7 @@ void configure_from_environment() {
     }
   }
   configure_tap_from_environment();
+  routing::configure_from_environment();
   // TASK-090 S1: the `.gt4gs` PATH2/PATH3 stream is a separate sidecar with its own switch and bounds; it is configured
   // only here, so the writer is one branch in builds without the hooks. `GT4_COREGS3=off` never reaches this point.
   configure_gsstream_from_environment();
@@ -540,6 +542,7 @@ void at_vblank(std::uint64_t vblank) noexcept {
   g.frame_open = true;
   g.vblank = vblank;
   tap_at_vblank(vblank);
+  if (routing::active()) routing::next_frame();
   gsstream_frame(vblank);
   if (vblank != 0 && vblank % 600 == 0) print_report(stderr);
 }
@@ -693,6 +696,17 @@ void before_shape_call(ps2::Cpu &cpu, std::uint32_t call_site) noexcept {
   else if (call_site == kCallSiteBillboard && pass == kPassUnknown)
     pass = kPassBillboards;
   if (pass >= kPassCount) pass = kPassUnknown;
+  // The pass travels with the call's packets to the VU1 worker, for every call, stored or not (coregs3_routing.hpp).
+  if (routing::active()) {
+    const std::uint32_t shape = cpu.r[4].w[0];
+    std::uint16_t items = 0;
+    if (shape != 0 && read_u16(shape + kCmdCount, items)) {
+      for (std::uint32_t index = 0; index < items && index < kMaxItemsPerDraw; ++index) {
+        std::uint32_t address = 0;
+        if (read_u32(shape + kCmdItems + index * kCmdItemBytes, address)) routing::note_item(address & 0x0FFFFFFFu, pass);
+      }
+    }
+  }
   // TASK-090 live world: `present` needs the car pass plus the world passes (sky, far underlay, course; the reflection
   // pass joins when it is drawn), not every shape call of a menu: an unmarked call is one of ~26 per menu frame and a
   // stored CapturedDraw is ~50 KB, so storing everything costs the guest thread without helping the picture.

@@ -9,9 +9,9 @@ No JIT, no emulator window, full speed.
 ![Windows](https://img.shields.io/badge/Windows%20x64-Vulkan-2ea44f?style=for-the-badge)
 ![MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=for-the-badge)
 ![Release](https://img.shields.io/badge/release-1.2.5-2ea44f?style=for-the-badge)
-![Beta](https://img.shields.io/badge/beta-1.3.0--rc14-d29922?style=for-the-badge)
+![Beta](https://img.shields.io/badge/beta-1.3.0--rc18-d29922?style=for-the-badge)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/moesuito)
-[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/kHfGk4qJt)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/7P8b996BDV)
 
 ![Code](https://img.shields.io/badge/code-EE%20%C2%B7%20VU0%20%C2%B7%20VU1%20100%25%20AOT%20%C2%B7%20IOP%20libraries%20native-2ea44f)
 ![GS](https://img.shields.io/badge/GS-CoreGS%202.0%20%2B%20GSdx-1f6feb)
@@ -46,6 +46,8 @@ reproduced in software, and graphics run on **Vulkan**. Nothing generates code w
   remapping, update channels (Stable and Beta), English and Brazilian Portuguese.
 - **Any controller through SDL3** (Xbox, DualShock 4, DualSense, Switch Pro...), configurable racing wheels, the full
   trigger range for throttle and brake, a 360-degree chase camera and camera zoom in races.
+- **Our own menu over the game** (Select + Start held, or F1; CoreGS 2.0): settings change in the middle of a race.
+- **Two-player split screen** with a second controller.
 - **Crash-safe memory card:** saves survive a crash or a forced close.
 
 ## Where we are
@@ -53,7 +55,7 @@ reproduced in software, and graphics run on **Vulkan**. Nothing generates code w
 | Channel | Version | Renderer | |
 |---|---|---|---|
 | **Stable** | 1.2.5 | GSdx | The latest final release |
-| **Beta** | 1.3.0-rc14 | **CoreGS 2.0** (default) · GSdx | Release candidate: Spec II, CoreGS 2.0, new launcher |
+| **Beta** | 1.3.0-rc18 | **CoreGS 2.0** (default) · GSdx | Release candidate: Spec II, CoreGS 2.0, new launcher |
 
 Choose the channel in the launcher (Settings > General > Channel). Every piece of work is a numbered task in
 [TASKS.md](TASKS.md), tested in game before it is released.
@@ -63,6 +65,8 @@ Choose the channel in the launcher (Settings > General > Channel). Every piece o
 - **Busy driving views on laptop processors (CoreGS 2.0):** the player's view with the HUD and the rear-view mirror can
   drop below 60 FPS on mid-range laptops (the first license, some city tracks). The cause is known (palette changes split
   the drawing into too many batches) and the fix is planned for the next release candidate.
+- **Logitech G920 and Xbox G923:** some players feel no force feedback in the game. 1.3.0-rc17 starts it another way; it still
+  needs confirmation on the wheel ([#298](https://github.com/moesuito/gt4-staticrecomp/issues/298)).
 - **Photo mode on slower graphics cards (CoreGS 2.0):** frame times can be uneven.
 - **Some AMD Radeon RX 5000/6000 drivers closed the game while CoreGS 2.0 prepared its shaders.** 1.3.0-rc14 guards
   against it; GSdx works on those PCs.
@@ -94,6 +98,9 @@ or full PS2 fidelity. Details: [Architecture](docs/ARCHITECTURE.md).
 
 - **Windows 10 or 11, 64-bit**, and a **processor with SSE4.1** (Intel Core i3/i5/i7, AMD FX or newer).
 - **A graphics card with Vulkan 1.2** and current drivers for CoreGS 2.0 (GSdx can also use Direct3D 11 on older cards).
+- **The Microsoft Edge WebView2 Runtime** for the launcher's window. Windows 11 ships it and most Windows 10 PCs have
+  it, but it is not guaranteed: the installer installs it when missing, the portable copy needs it already present
+  ([details](docs/PORTABLE.md), [Microsoft's page](https://developer.microsoft.com/microsoft-edge/webview2/consumer/)).
 - **Your own disc image** of Gran Turismo 4 USA v2.00 (SCUS-97328), and of Spec II 1.10 for the mod, as a plain `.iso`.
   The launcher reads the image where you keep it; it is not copied.
 
@@ -101,7 +108,7 @@ The launcher checks the processor and the graphics card before setup and before 
 
 ## Install
 
-1. Download the installer (**`GT4Recomp-Setup-<version>.exe`**) or the portable zip from
+1. Download the installer (**`GT4Recomp-Setup-<version>.exe`**) or the [portable zip](docs/PORTABLE.md) from
    [Releases](https://github.com/moesuito/gt4-staticrecomp/releases): the latest release for Stable, or the newest
    pre-release for Beta.
 2. Start **GT4Recomp** and choose your disc image. The launcher checks it, prepares the game and its shaders.
@@ -137,7 +144,7 @@ can be remapped in the launcher (Settings > Controls). The keyboard has a fixed 
 - **Contribute:** read [CONTRIBUTING.md](CONTRIBUTING.md), then pick a task from [TASKS.md](TASKS.md) or an
   [issue](https://github.com/moesuito/gt4-staticrecomp/issues).
 - **Report bugs:** open an issue with the log bundle (Settings > About > Export logs).
-- **Talk with us:** join the [GT4Recomp Discord server](https://discord.gg/kHfGk4qJt).
+- **Talk with us:** join the [GT4Recomp Discord server](https://discord.gg/7P8b996BDV).
 
 ## Credits
 
@@ -145,7 +152,10 @@ can be remapped in the launcher (Settings > Controls). The keyboard has a fixed 
 game's function names and a check on GS settings; Julio Vitor Rufino ([JulioHeroZ](https://github.com/JulioHeroZ)), for
 racing wheel support, RetroAchievements and the renderer choice kept on updates; Luan Antony
 ([luanantony](https://github.com/luanantony)), for the racing wheel integration, DualSense trigger curves and many fixes
-and studies; the launcher's Wheel page is built on their 1.2.5 wheel page. Thank you!
+and studies; the launcher's Wheel page is built on their 1.2.5 wheel page; Pablo Ortiz López
+([Pablo-Ortiz-Lopez](https://github.com/Pablo-Ortiz-Lopez)), for two-player split screen and the 360 camera switch;
+[mrbean56](https://github.com/mrbean56), for the save, control and text fixes of the launcher;
+[Zensura6427](https://github.com/Zensura6427), for the steering response. Thank you!
 
 | Project | Author | What it gives this project |
 |---|---|---|
@@ -178,8 +188,8 @@ Exact revisions and licenses: [THIRD_PARTY.md](native/THIRD_PARTY.md).
 ## Documentation
 
 [TASKS](TASKS.md) · [CONTRIBUTING](CONTRIBUTING.md) · [STATUS](docs/STATUS.md) · [BUILD](docs/BUILD.md) ·
-[ARCHITECTURE](docs/ARCHITECTURE.md) · [Renderers](docs/GS-RENDERER-OPTIONS.md) · [Decisions](docs/decisions/) ·
-[Journal](docs/journal/)
+[ARCHITECTURE](docs/ARCHITECTURE.md) · [Renderers](docs/GS-RENDERER-OPTIONS.md) · [Portable copy](docs/PORTABLE.md) ·
+[Decisions](docs/decisions/) · [Journal](docs/journal/)
 
 ## Star history
 

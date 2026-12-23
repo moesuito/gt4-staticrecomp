@@ -5,8 +5,10 @@
 // test the mapping on any host.
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -71,6 +73,34 @@ enum class Curve : std::uint8_t {
   logarithmic,
 };
 
+inline constexpr std::array<Curve, 7> curves{Curve::linear, Curve::quadratic, Curve::cubic, Curve::s_curve,
+                                             Curve::smooth_power, Curve::sublinear, Curve::logarithmic};
+
+// The curve's name in controls.toml ("linear", "s_curve", ...), and back; the file's short forms are read too.
+const char *curve_name(Curve curve);
+std::optional<Curve> curve_from_name(std::string_view name);
+
+// The output of a curve for a travel, both 0..1.
+inline double shape_curve(double value, Curve curve) {
+  switch (curve) {
+  case Curve::quadratic:
+    return value * value;
+  case Curve::cubic:
+    return value * value * value;
+  case Curve::s_curve:
+    return value * value * (3.0 - 2.0 * value);
+  case Curve::smooth_power:
+    return value * std::sqrt(value);
+  case Curve::sublinear:
+    return std::sqrt(value);
+  case Curve::logarithmic:
+    return std::log(1.0 + 9.0 * value) / std::log(10.0);
+  case Curve::linear:
+  default:
+    return value;
+  }
+}
+
 struct Binding {
   SourceKind kind = SourceKind::keyboard;
   std::uint16_t button_mask = 0; // xinput_button: xinput::* bit
@@ -107,6 +137,20 @@ class ConfigError : public std::runtime_error {
 public:
   using std::runtime_error::runtime_error;
 };
+
+// TASK-220, TASK-222: the analog settings that change while the game runs, by the ids of the launcher's Controls page:
+// lstick_curve, l2_curve, r2_curve (a curve's name) and lstick_deadzone, rstick_deadzone, l2_deadzone, r2_deadzone (whole percent,
+// 0 to 95). They hold for every controller source bound to that stick or trigger; the other options of a binding stay.
+struct AnalogTuning {
+  double deadzone = 0.0;  // a fraction of the travel
+  Curve curve = Curve::linear;
+};
+// `input`: "lstick", "rstick", "l2" or "r2". What its first controller source has.
+AnalogTuning analog_tuning(const ControlMap &map, std::string_view input);
+// False for an unknown id or a wrong value: nothing changes.
+bool set_analog(ControlMap &map, std::string_view id, std::string_view value);
+// "id=value;id=value" (GT4_ANALOG): a direct start with changes the launcher has not stored yet. False when one was refused.
+bool set_analogs(ControlMap &map, std::string_view list);
 
 // Built-in bindings: the XInput map and the keyboard map of slice 157 and earlier.
 const ControlMap &default_controls();

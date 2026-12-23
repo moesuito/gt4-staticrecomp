@@ -31,6 +31,7 @@
 #include <string>
 
 #include "gs_stream/gs_stream_protocol.h"
+#include "live_graphics.hpp"
 
 namespace gt4::mtvu {
 class SpscByteRing;
@@ -107,6 +108,15 @@ void post_read_fifo_nowait(std::uint32_t qwords);
 // The donor toggles the field together with INTC VBLANK_S, before the game's VBLANK_S handler runs, so this is also
 // the display field of the frame that ends here (protocol 1.1 VSYNC.field; docs/GS-STREAM-PROTOCOL.md 6.1).
 void on_vsync(bool odd_field);
+// TASK-218: called on the EE thread at the end of every on_vsync(): the guest's frame has been handed over, and the next guest
+// instruction has not run. The menu holds the game here. Null removes it.
+void set_after_vsync(void (*hook)());
+// Shows the last picture again with the overlays as they are now (CoreGS 2.0 only: false for the other renderers).
+bool can_repaint();
+void repaint();
+// TASK-222: the in-process renderer's live settings (gs_stream_sink.hpp). Only when can_repaint().
+gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted);
+void prepare_scale(int scale, gt4::live::ShaderWork &work);
 // TASK-084 step 3 (slice263): VBlank as an MTVU journal entry. With deferral on, on_vsync() holds the field instead
 // of posting; post_pending_vsync() (called from the journal drain, EE thread) posts it after the frame's GIF output,
 // so the GS process sees the frame complete before its VSYNC. Without deferral both calls behave as before.

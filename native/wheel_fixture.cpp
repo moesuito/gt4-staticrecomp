@@ -58,6 +58,22 @@ void test_mode_and_legacy_keys() {
                                                 "legacy");
   require(legacy.enabled && legacy.steering.rotation_degrees == 900, "1.2.x file loads");
   require(std::abs(legacy.ffb.strength - 0.8) < 1e-9, "1.2.x force strength kept");
+  require(legacy.ffb.centering_spring, "a 1.2.x centering_spring amount still parses: nonzero means game");
+  require(!parse_wheel_config("[wheel]\nversion = 1\n[ffb]\ncentering_spring = \"off\"\n", "spring-off")
+               .ffb.centering_spring,
+          "centering_spring off");
+  require(parse_wheel_config("[wheel]\nversion = 1\n[ffb]\ncentering_spring = \"game\"\n", "spring-game")
+              .ffb.centering_spring,
+          "centering_spring game");
+  require(parse_wheel_config("[wheel]\nversion = 1\n[ffb]\ncentring_spring = \"game\"\n", "spring-uk")
+              .ffb.centering_spring,
+          "the British spelling parses too");
+  require(!parse_wheel_config("[wheel]\nversion = 1\n[ffb]\ncentering_spring = 0.0\n", "spring-zero")
+               .ffb.centering_spring,
+          "a 1.2.x zero means off");
+  require(!default_wheel_config().ffb.centering_spring, "the game's centring springs are off by default (TASK-192)");
+  require_rejects("[wheel]\nversion = 1\n[ffb]\ncentering_spring = \"maybe\"\n", "an unknown spring token is refused");
+  require_rejects("[wheel]\nversion = 1\n[ffb]\ncentering_spring = 4\n", "an out-of-range spring amount is refused");
   require(legacy.buttons[10].size() == 1 && legacy.buttons[10][0].index == 5, "shift_down alias fills the l2 slot");
   require_rejects("[wheel]\nversion = 1\nunknown = 1\n", "unknown [wheel] key refused");
   require_rejects("[wheel]\nversion = 2\n", "reject unsupported version");
@@ -83,6 +99,7 @@ void test_mode_and_legacy_keys() {
   config.clutch.source = parse_source_ref("axis:1", "x", 1);
   config.ffb.strength = 0.65;
   config.ffb.invert = true;
+  config.ffb.centering_spring = true;
   config.buttons[4] = {parse_source_ref("dev:0300000000000000000000000000beef:btn:3", "x", 1)};
   const WheelConfig again = parse_wheel_config(serialize_wheel_config(config), "roundtrip");
   require(again.enabled && again.device_guid == config.device_guid && again.device_name == config.device_name,
@@ -91,6 +108,9 @@ void test_mode_and_legacy_keys() {
               again.clutch.source == config.clutch.source && again.buttons[4] == config.buttons[4],
           "round trip keeps sources");
   require(std::abs(again.ffb.strength - 0.65) < 1e-9 && again.ffb.invert, "round trip keeps force settings");
+  require(again.ffb.centering_spring, "round trip keeps the centring spring choice");
+  require(serialize_wheel_config(config).find("centering_spring = \"game\"") != std::string::npos,
+          "the serializer writes the centring spring as a token");
   require(serialize_wheel_config(config).find("mode = \"dfp\"") != std::string::npos, "the serializer writes mode dfp");
 }
 
@@ -160,6 +180,10 @@ void test_identity() {
   require(extract_guid_vid_pid("030000006d0400009bc2000000000000", vid, pid) && vid == 0x046D && pid == 0xC29B,
           "VID:PID from an SDL GUID");
   require(!extract_guid_vid_pid("short", vid, pid), "a short GUID has no VID:PID");
+  require(uses_plain_haptic_start(0x046D, 0xC262) && uses_plain_haptic_start(0x046D, 0xC26E),
+          "the G920 and the Xbox G923 start effects as the launcher's test does");
+  require(!uses_plain_haptic_start(0x046D, 0xC29B) && !uses_plain_haptic_start(0x346E, 0xC262),
+          "the G27 and other makers keep the sequence that works on them");
 
   DeviceReading pad{};
   pad.guid = "030000005e0400008e02000000007801";
@@ -171,6 +195,32 @@ void test_identity() {
   config.device_guid = pad.guid;
   require(select_primary_device(config, {pad}) == 0, "an explicit GUID selects any device");
   require(select_primary_device(config, {pad, pad}) == -1, "a duplicate explicit GUID is ambiguous");
+  // A Logitech G920 listed twice: a gamepad node beside the wheel's own, which is the one that plays forces (issue #243).
+  DeviceReading g920;
+  g920.guid = "030000006d04000062c2000000000000";
+  g920.name = "Logitech G920 Driving Force Racing Wheel USB";
+  g920.is_wheel = true;
+  DeviceReading g920_gamepad = g920;
+  g920_gamepad.is_gamepad = true;
+  for (const std::string &chosen : {g920.guid, std::string()}) {
+    config.device_guid = chosen;
+    require(select_primary_device(config, {g920_gamepad, g920}) == 1, "the G920's own node wins over its gamepad node");
+    require(select_primary_device(config, {g920, g920_gamepad}) == 0, "the G920's own node wins in either order");
+    require(select_primary_device(config, {g920_gamepad}) == 0, "a wheel with only a gamepad node still works");
+  }
+  // A pedal the wheel has not reported yet reads as released, not half pressed (issue #242).
+  auto resting = default_wheel_config();
+  resting.enabled = true;
+  resting.throttle.source = parse_source_ref("axis:1", "fixture", 1);
+  resting.throttle.mode = PedalAxisMode::normal;
+  resting.brake.source = parse_source_ref("axis:2", "fixture", 1);
+  resting.brake.mode = PedalAxisMode::inverted;
+  DeviceReading silent = g920;
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    silent.axes.push_back(resting_axis_value(resting, axis));
+  const auto released = map_dfp_input(resting, {silent}, 0, 900);
+  require(released.throttle == 0 && released.brake == 0, "pedals not reported yet are released");
+  require(released.steering == 0x1FFF, "steering not reported yet is centred");
 }
 
 // ---------------------------------------------------------------------------------------------------- DFP input
@@ -303,6 +353,10 @@ struct FakeSink final : HapticSink {
     log.add(std::string("run ") + effect_kind_name(kind));
     return true;
   }
+  bool stop(EffectKind kind) override {
+    log.add(std::string("stop ") + effect_kind_name(kind));
+    return true;
+  }
   void stop_all() override {
     log.add("stop");
     std::lock_guard lock(log.mutex);
@@ -333,7 +387,6 @@ void require_calls(FakeSink::Log &log, const std::string &expected, const char *
 
 gt4::usb::DfpForces racing_force(double level) {
   gt4::usb::DfpForces forces;
-  forces.autocenter = false;
   forces.constant = level;
   forces.range_degrees = 900;
   return forces;
@@ -341,32 +394,76 @@ gt4::usb::DfpForces racing_force(double level) {
 
 void test_effect_plan() {
   FfbConfig config;
-  config.strength = 0.5;
-  config.damper = 0.2;
+  require(config.damper == 0.0, "the damper floor is 0 by default: PCSX2 applies none (TASK-194)");
+  require(!config.centering_spring, "the centring spring is off by default");
   gt4::usb::DfpForces forces = racing_force(1.0);
   EffectPlan plan = plan_dfp_effects(forces, config);
-  require(plan[0].level == 16384, "strength 0.5 halves the constant force");
-  config.invert = true;
-  require(plan_dfp_effects(forces, config)[0].level == -16384, "invert reverses the constant force");
-  config.invert = false;
-  require(plan[2].left_coeff == static_cast<std::int16_t>(std::lround(0.2 * 32767)), "damper floor not scaled by strength");
-  require(plan[1].left_coeff == 0, "no game spring and no default spring: spring off");
-  forces.autocenter = true;
-  forces.autocenter_strength = 0.5;
+  require(plan[0].active && plan[0].params.level == 32767, "the racing force is the constant effect");
+  require(!plan[1].active, "no game spring: the spring effect is not there at all");
+  require(!plan[2].active, "no game damper and no floor: the damper effect is not there at all");
+  require(!plan[3].active, "no game friction: the friction effect is not there at all");
+  config.strength = 0.5;
   plan = plan_dfp_effects(forces, config);
-  require(plan[1].left_coeff == static_cast<std::int16_t>(std::lround(0.25 * 32767)), "default spring at strength");
+  require(plan[0].params.level == 16384, "strength 0.5 halves the constant force");
+  config.invert = true;
+  require(plan_dfp_effects(forces, config)[0].params.level == -16384, "invert reverses the constant force");
+  config.invert = false;
+  // A game spring only plays with centering_spring = "game", and a stop clears it instead of sending zeroes.
   forces.spring = true;
-  forces.spring_left = forces.spring_right = 1.0;
+  forces.spring_left = 7.0 / 15.0;
+  forces.spring_right = 7.0 / 15.0;
   forces.spring_center = 0.5;
   forces.spring_deadband = 0.2;
-  forces.spring_saturation = 1.0;
+  forces.spring_saturation = 0.5;
   plan = plan_dfp_effects(forces, config);
-  require(plan[1].center == static_cast<std::int16_t>(std::lround(0.5 * 32767)) &&
-              plan[1].deadband == static_cast<std::uint16_t>(std::lround(0.1 * 65535)),
-          "the game's spring replaces the default spring");
+  require(!plan[1].active, "centering_spring off: the game's spring is not played");
+  config.centering_spring = true;
+  plan = plan_dfp_effects(forces, config);
+  require(plan[1].active, "centering_spring game: the game's spring plays");
+  require(plan[1].params.left_coeff == static_cast<std::int16_t>(std::lround(7.0 / 15.0 * 0.5 * 32767)),
+          "the spring coefficient follows the strength");
+  require(plan[1].params.center == static_cast<std::int16_t>(std::lround(0.5 * 32767)) &&
+              plan[1].params.deadband == static_cast<std::uint16_t>(std::lround(0.1 * 65535)),
+          "the spring keeps its centre and dead band");
+  forces.spring = false;
+  plan = plan_dfp_effects(forces, config);
+  require(!plan[1].active, "a spring stop (23 0B) stops the spring effect instead of sending a zero spring");
+  require(plan[1].params == EffectParams{}, "and the stopped spring carries no parameters");
+  // Friction uses each side's byte: GT4's "21 0E 80 FF 20" is 0.5 left, 1.0 right and a 0.125 clip.
+  forces.friction = true;
+  forces.friction_left = 0x80 / 255.0;
+  forces.friction_right = 0xFF / 255.0;
+  forces.friction_saturation = 0x20 / 255.0;
+  plan = plan_dfp_effects(forces, config);
+  require(plan[3].active, "the game's friction plays");
+  require(plan[3].params.left_coeff == static_cast<std::int16_t>(std::lround(0x80 / 255.0 * 0.5 * 32767)),
+          "the left friction coefficient is the first byte (0.5 at strength 0.5)");
+  require(plan[3].params.right_coeff == static_cast<std::int16_t>(std::lround(0xFF / 255.0 * 0.5 * 32767)),
+          "the right friction coefficient is the second byte (1.0 at strength 0.5), not the max of the two");
+  require(plan[3].params.left_sat == static_cast<std::uint16_t>(std::lround(0x20 / 255.0 * 65535)),
+          "the friction clip is the saturation");
+  forces.friction = false;
+  // The damper floor stays a setting: 0 by default, applied at full saturation when set.
+  config.damper = 0.2;
+  plan = plan_dfp_effects(forces, config);
+  require(plan[2].active && plan[2].params.left_coeff == static_cast<std::int16_t>(std::lround(0.2 * 32767)),
+          "a configured damper floor is a damper effect not scaled by strength");
+  forces.damper = true;
+  forces.damper_left = 0.1;
+  forces.damper_right = 0.3;
+  forces.damper_saturation = 0.5;
+  plan = plan_dfp_effects(forces, config);
+  require(plan[2].params.left_coeff == static_cast<std::int16_t>(std::lround(0.2 * 32767)),
+          "the floor lifts a weaker game damper");
+  config.damper = 0.0;
+  plan = plan_dfp_effects(forces, config);
+  require(plan[2].params.left_coeff == static_cast<std::int16_t>(std::lround(0.1 * 32767)) &&
+              plan[2].params.right_coeff == static_cast<std::int16_t>(std::lround(0.3 * 32767)),
+          "without a floor the game's own damper is used as it comes");
   config.strength = 0.0;
+  forces.damper = false;
   plan = plan_dfp_effects(forces, config);
-  require(plan[0].level == 0 && plan[2].left_coeff == 0, "zero strength: no force and no damping floor");
+  require(plan[0].params.level == 0 && !plan[2].active, "zero strength: no force and no damping floor");
 }
 
 void test_player_lifecycle() {
@@ -377,18 +474,39 @@ void test_player_lifecycle() {
   const auto plan = [&](double level) { return plan_dfp_effects(racing_force(level), config); };
 
   player.apply(plan(0.1), true);
-  require_calls(log, "create constant, create spring, create damper, gain 100, run constant, run spring, run damper",
-                "first force creates the supported effects with their values and starts them once");
-  require(!player.supported(EffectKind::friction), "an effect the device lacks is not supported");
+  require_calls(log, "create constant, gain 100, run constant",
+                "the first force creates and starts the one effect the game asks for");
+  require(!player.supported(EffectKind::spring) && !player.supported(EffectKind::damper) &&
+              !player.supported(EffectKind::friction),
+          "nothing is created for an effect the game has not asked for");
   player.apply(plan(0.2), true);
   require_calls(log, "update constant", "a new force level updates only the constant force");
   player.apply(plan(0.2), true);
   require_calls(log, "", "the same forces send nothing");
+  // The game's spring, with the setting on: created on its first use, and a spring stop stops it.
+  config.centering_spring = true;
   gt4::usb::DfpForces menu = racing_force(0.2);
-  menu.friction = true;
-  menu.friction_coefficient = 0.5;
-  menu.friction_saturation = 1.0;
+  menu.spring = true;
+  menu.spring_left = menu.spring_right = 7.0 / 15.0;
+  menu.spring_saturation = 0.5;
   player.apply(plan_dfp_effects(menu, config), true);
+  require_calls(log, "create spring, run spring", "the game's spring starts when it arrives");
+  menu.spring = false;
+  player.apply(plan_dfp_effects(menu, config), true);
+  require_calls(log, "stop spring", "a spring stop stops the SDL spring effect instead of sending zeroes");
+  menu.spring = true;
+  player.apply(plan_dfp_effects(menu, config), true);
+  require_calls(log, "run spring", "the same spring again starts the created effect again, with no update");
+  menu.spring = false;
+  player.apply(plan_dfp_effects(menu, config), true);
+  require_calls(log, "stop spring", "and its stop stops it again");
+  // Friction on a device without it: never sent, and the other effects keep working.
+  gt4::usb::DfpForces friction = racing_force(0.2);
+  friction.friction = true;
+  friction.friction_left = 0x80 / 255.0;
+  friction.friction_right = 0xFF / 255.0;
+  friction.friction_saturation = 0x20 / 255.0;
+  player.apply(plan_dfp_effects(friction, config), true);
   require_calls(log, "", "friction is never sent to a device without it");
   player.apply(plan(0.2), false);
   require_calls(log, "stop, gain 0", "focus loss stops once");
@@ -396,9 +514,9 @@ void test_player_lifecycle() {
   player.stop();
   require_calls(log, "", "further focus loss and stop calls send nothing");
   player.apply(plan(0.3), true);
-  require_calls(log, "update constant, gain 100, run constant, run spring, run damper",
-                "focus regained: the changed force, then the effects start again");
-  require(player.updates_sent() == 2 && player.starts() == 2, "update and start counters");
+  require_calls(log, "update constant, gain 100, run constant",
+                "focus regained: the changed force, then the effect starts again");
+  require(player.updates_sent() == 2 && player.starts() == 4, "update and start counters");
   player.release();
   require_calls(log, "stop, gain 0, release", "release stops and closes");
   player.apply(plan(0.4), true);
@@ -438,11 +556,11 @@ void test_haptic_thread(bool threaded) {
     const DfpHapticThread::Stats stats = haptics.stats();
     require(stats.force_sets == 200, "every force set counted");
     require(stats.forces_played >= 1 && stats.forces_played <= 200, "game forces reached the wheel");
-    // Every level differs, and the first one also turns the default spring off: at most 201 updates; the thread drops
-    // the levels it has not reached yet.
-    require(stats.updates_sent <= 201, "never more updates than changes");
+    // Every level differs: at most 200 updates. The first force set no longer changes the spring either, which is off by
+    // default since TASK-192; the thread drops the levels it has not reached yet.
+    require(stats.updates_sent <= 200, "never more updates than changes");
     if (!threaded)
-      require(stats.updates_sent == 201, "without the thread every change is one update");
+      require(stats.updates_sent == 200, "without the thread every change is one update");
     haptics.set_active(false);
     haptics.set_active(false);
     haptics.wait_idle();
@@ -543,6 +661,8 @@ void test_wheel_input_on_virtual_wheel() {
     }
     require(input.haptic_stats().forces_played >= 1, "the summary counts the force as played");
     require(input.force_summary().find("reached the wheel yes") != std::string::npos, "summary line says yes");
+    require(input.force_summary().find("centering spring off") != std::string::npos,
+            "summary line names the centring spring setting");
 
     // Focus loss: neutral input; the forces stop once however often VBlank and the window call it.
     input.prepare(false);

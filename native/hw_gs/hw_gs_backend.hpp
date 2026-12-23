@@ -7,6 +7,7 @@
 // implement the backend include Vulkan headers.
 #pragma once
 
+#include "../live_graphics.hpp"
 #include "hw_gs_options.hpp"
 #include "../coregs3/coregs3_vram.hpp"
 
@@ -182,7 +183,15 @@ public:
   bool init(const Options &options, std::string &error);
 
   // IN-507: compiles what the CoreGS 2.0 shader cache lacks (`progress` gets done and total, only when there is work).
-  bool prepare_shaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error);
+  // TASK-204: `recorded` receives how many of those variants the sessions recorded (variants.bin). TASK-206: the list is
+  // expanded over the session's scale (GT4_HW_SCALE) and `added` receives how many keys that added beyond the 1x shapes.
+  bool prepare_shaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
+                       std::size_t *recorded = nullptr, std::size_t *added = nullptr);
+  // TASK-222: the same for the scale the player chose in a running game, on a thread of its own while the menu is open.
+  void prepare_scale(int scale, gt4::live::ShaderWork &work);
+  // TASK-222: the graphics settings of a running game, between two frames. The picture on screen is composed again with them. Returns
+  // what holds now: a scale that does not fit the card stays as it was.
+  gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted);
 
   void set_stream_event_handler(StreamEventHandler handler, void *context);
 
@@ -248,6 +257,9 @@ public:
   // clock faster than the guest calls present_slot() more often; it must run on the thread owning the queue.
   bool end_frame(PresentPhase phase);
   void present_slot();
+  // TASK-218: shows the last picture again, with what the overlays hold now. No guest frame is composed or counted, so nothing the
+  // game or the renderer's caches can see changes. For the menu, which holds the game still.
+  void repaint();
 
   // True while a window (swapchain) is attached; headless runs advance frames themselves.
   bool has_window() const;
@@ -258,6 +270,8 @@ public:
   RenderCounters render_counters() const;
 
 private:
+  bool swapchain_ready();
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

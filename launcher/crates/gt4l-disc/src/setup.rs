@@ -304,7 +304,9 @@ pub fn precheck(disc: &Path, pins: &Pins) -> Result<DiscSummary, SetupError> {
         return Err(SetupError::Unsupported(classify_other(&config.serial, &volume_identifier)));
     }
     let qualified_version = config.version == pins.version;
-    if length_bytes < iso.volume_space_bytes() {
+    // Issue #249: a v1.01 image cut in the middle of the second layer was accepted, and the game then waited for ever for the
+    // opening movie (a black screen). The exact size below is only known for the qualified version.
+    if length_bytes < iso.required_bytes() {
         return Err(SetupError::IncompleteOrModified);
     }
     let core_entry = iso.find("CORE.GT4;1").map_err(|_| SetupError::IncompleteOrModified)?;
