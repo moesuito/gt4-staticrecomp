@@ -223,6 +223,13 @@ void test_refusals() {
   Qword column = get(memory, kTop + 0xC1);
   column[2] = 0x7F800000u;
   check(with(kTop + 0xC1, column) == CourseRefusal::numbers, "an infinite matrix");
+  Qword scale = get(memory, kTop + 0xC5);
+  scale[2] = 0x80000000u;
+  check(with(kTop + 0xC5, scale) == CourseRefusal::one_depth, "a textured item without a depth range");
+  Memory plain = memory;
+  put(plain, kTop + 0xC5, scale);
+  put(plain, kTop + 0xC0, {tag[0], tag[1] & ~(0x10u << 15), tag[2], 0});
+  check(read_course_item(plain.data(), kTop, item.stub, item.constants, read) == CourseRefusal::none, "the same without a texture is taken");
 }
 
 }  // namespace

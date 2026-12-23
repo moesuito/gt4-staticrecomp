@@ -401,6 +401,7 @@ const char *course_refusal_name(CourseRefusal refusal) noexcept {
   case CourseRefusal::clipper: return "may reach the clipper";
   case CourseRefusal::behind_eye: return "reaches the eye plane";
   case CourseRefusal::window: return "leaves the window";
+  case CourseRefusal::one_depth: return "one depth";
   }
   return "?";
 }
@@ -448,6 +449,8 @@ CourseRefusal read_frame(const std::uint8_t *memory, std::uint32_t top, const Co
   }
   if (!finite(record.constants)) return CourseRefusal::numbers;
   if (!usual_fog(record.constants)) return CourseRefusal::fog;
+  // S, T and Q of a batch whose Z are all equal are rounded by the front end (chapter 02.4), which needs the vertices for it.
+  if ((prim & 0x10u) != 0 && (record.constants.scale[2] & 0x7FFFFFFFu) == 0) return CourseRefusal::one_depth;
   record.prim = prim;
   record.vertex_count = count;
   record.output = static_cast<std::uint32_t>(stub.output);

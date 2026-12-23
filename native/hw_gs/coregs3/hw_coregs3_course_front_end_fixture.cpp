@@ -141,7 +141,8 @@ bool MakeItem(uint32_t number, std::mt19937& random, bool flatDepth, course::Cou
     course::RandomCourseItem item = course::random_course_item(number, random);
     if (item.vertices.size() < 3) return false;
     item.constants.offset[0] = 0x45000000u, item.constants.offset[1] = 0x45000000u;  // 2048, 2048: GT4's window centre
-    if (flatDepth) item.constants.scale[2] = 0;                                      // every Z is the offset's
+    // Every Z is the offset's, by a matrix that gives none: the reader itself keeps items without a depth scale.
+    if (flatDepth) for (course::Qword& column : item.constants.column) column[2] = 0;
     std::vector<uint8_t> memory(16384);
     const auto put = [&](uint32_t at, const course::Qword& q) { std::memcpy(memory.data() + at * 16u, q.data(), 16); };
     for (uint32_t v = 0; v < item.vertices.size(); ++v) {

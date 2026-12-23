@@ -1,4 +1,4 @@
-// TASK-090 CoreGS 3.0, course cutover step 3: what stands in the VU1 program table for the 24 track stubs (48 entries).
+// TASK-090 CoreGS 3.0, course cutover steps 3 and 4: what stands in the VU1 program table for its 24 output stubs (48 entries).
 //
 // scripts/coregs3_course_stubs.py renames those entries of the generated table to the functions below. With the switch off,
 // or for an item the graphics card may not do, they call the recompiled microcode. Otherwise the item leaves as one course
