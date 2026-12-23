@@ -847,7 +847,27 @@ int starting_performance_display() {
   return std::strcmp(asked, "1") == 0 ? gt4::overlay::kHudFull : std::strcmp(asked, "fps") == 0 ? gt4::overlay::kHudFps : gt4::overlay::kHudOff;
 }
 
-void start_menu() {
+// A bench without a window (GT4_MENU_TEST): the same hold, the same scene and the same renderer calls, with nobody to wait for. It
+// shows that the game goes on as if the menu had never been there.
+void use_ports_without_window(gt4::overlay_menu::Ports &ports) {
+  ports.pump = [] { return !ps2::halted(); };
+  ports.window_size = [](int &width, int &height) {
+    width = 1280;
+    height = 720;
+  };
+  ports.read = [] {
+    gt4::overlay_menu::Inputs inputs;
+    inputs.toggle_key = !menu_test.next(inputs);
+    return inputs;
+  };
+  ports.wait = [] { return 1.0f / 60.0f; };
+  ports.held = [](bool held) {
+    std::fprintf(stderr, "[menu] %s at VBlank %llu\n", held ? "open" : "closed", static_cast<unsigned long long>(input_vblank));
+  };
+  ports.may_open = {};
+}
+
+void start_menu(bool with_window = true) {
   namespace menu = gt4::overlay_menu;
   const char *test = std::getenv("GT4_MENU_TEST");
   if (test != nullptr && !menu_test.parse(test)) std::fprintf(stderr, "[menu] GT4_MENU_TEST=%s is not <vblank>:<keys u d l r a b .>, ignored\n", test);
@@ -869,6 +889,10 @@ void start_menu() {
   }
   controls.quit = [] { PostMessageW(game_window, WM_CLOSE, 0, 0); };
   controls.performance_display = starting_performance_display();
+  if (!with_window) {
+    controls.quit = [] { ps2::halt("quit from the menu"); };
+    controls.set_fullscreen = [](bool) {};
+  }
   const bool windows_portuguese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
   const menu::Language language = menu::menu_language(std::getenv("GT4_MENU_LANGUAGE"), windows_portuguese);
   controls.language = [language] { return language; };
@@ -895,6 +919,7 @@ void start_menu() {
   ports.held = hold_game;
   ports.may_open = gt4::achievements::may_hold;
   ports.save = save_menu_changes;
+  if (!with_window) use_ports_without_window(ports);
   menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), language, std::move(ports));
   if (std::ifstream earlier(menu_changes_file(), std::ios::binary); earlier)
     menu_host->keep(gt4::menu_changes::from_text(std::string(std::istreambuf_iterator<char>(earlier), std::istreambuf_iterator<char>())));
@@ -907,7 +932,7 @@ void stop_menu() {
   menu_host.reset();
 }
 #else
-void start_menu() {}
+void start_menu(bool = true) {}
 void stop_menu() {}
 #endif
 } // namespace
@@ -938,16 +963,25 @@ bool open_input_files() {
   return true;
 }
 
+// The menu's test on a run without a window.
+void menu_test_step() {
+  if (!menu_test.active()) return;
+  if (!menu_host && input_vblank + 1 >= menu_test.vblank()) start_menu(false);  // the renderer is up by now
+  if (menu_host && input_vblank == menu_test.vblank()) menu_host->request_open();
+}
+
 bool install_input_replay_without_window() {
   if (std::getenv("GT4_INPUT_RECORD") != nullptr) {
     std::fprintf(stderr, "[input] GT4_INPUT_RECORD needs --window, game not started\n");
     return false;
   }
+  const bool menu_wanted = menu_test.parse(std::getenv("GT4_MENU_TEST"));
   if (std::getenv("GT4_INPUT_REPLAY") == nullptr) {
-    if (gt4::frame_skip::g_enabled) {
+    if (gt4::frame_skip::g_enabled || menu_wanted) {
       ps2::g_options.on_vblank = [] {
         ++input_vblank;
         note_frame_skip_vblank();
+        menu_test_step();
       };
     }
     return true;
@@ -956,6 +990,7 @@ bool install_input_replay_without_window() {
   ps2::g_options.on_vblank = [] {
     apply_pad(input_player->at(++input_vblank));
     note_frame_skip_vblank();
+    menu_test_step();
   };
   return true;
 }
