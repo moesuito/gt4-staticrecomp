@@ -3516,6 +3516,10 @@ games). Next: the owner's G27 test on that build (`docs/WHEEL-NATIVE-DFP.md`).
 
 ### TASK-182 — CoreGS 2.0: scope GPU barriers and render passes (2026-11-05; desktop first, also for Android)
 
+**State (2026-12-23): steps 1 to 2c are in 1.3.0-rc18.** The two exact menu savings, `GT4_CORE2_DEINT_FIELD_COMPOSE` and
+`GT4_CORE2_DEINT_SKIP_DECISION`, are on by default (`=0` switches each off); `GT4_CORE2_SELF_COPY_DRAW` stays off. The narrower barriers
+and the render passes of the races remain open. Measurements: journal 2026-12-23.
+
 **Why.** CoreGS issues about 660-680 FULL barriers (all commands to all commands) per VBlank on the desktop (George V, Hong
 Kong). On the S23's Adreno 740 (tile-based), the Nordschleife race costs about 11.5 ms of GPU time per VBlank at both 1x and
 2x: about 750 fragment barriers, 75 full barriers and 20 render passes per VBlank. On a tile-based GPU every pass end stores

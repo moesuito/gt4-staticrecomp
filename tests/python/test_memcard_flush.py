@@ -56,7 +56,7 @@ class MemcardFlushOverlayTest(unittest.TestCase):
         self.assertNotIn('set_connected', self.derived)
 
     def test_second_pad_receipt_names_the_overlay(self):
-        output = ASSETS_ROOT / 'private' / 'fork-second-pad-test-scratch'
+        output = ASSETS_ROOT / 'private' / f'fork-second-pad-test-scratch-{os.getpid()}'  # two suites may run at once
         try:
             flush.prepare(output, ASSETS_ROOT, second_pad=True)
             manifest = (output / 'runtime.json').read_text(encoding='utf-8')
@@ -69,7 +69,7 @@ class MemcardFlushOverlayTest(unittest.TestCase):
                 output.rmdir()
 
     def test_prepare_writes_the_derived_file(self):
-        output = ASSETS_ROOT / 'private' / 'slice180-saves-test-scratch'
+        output = ASSETS_ROOT / 'private' / f'slice180-saves-test-scratch-{os.getpid()}'
         try:
             flush.prepare(output, ASSETS_ROOT)
             self.assertEqual((output / 'sio2.cpp').read_text(encoding='utf-8'), self.derived)
