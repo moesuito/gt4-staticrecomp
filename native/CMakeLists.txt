@@ -537,7 +537,7 @@ add_library(gt4_coregs3 STATIC
     coregs3/coregs3_sampler.cpp coregs3/coregs3_tap_file.cpp coregs3/coregs3_reflection.cpp
     coregs3/coregs3_vram.cpp coregs3/coregs3_world.cpp coregs3/coregs3_gsstream_file.cpp
     coregs3/coregs3_gsdecode.cpp coregs3/coregs3_wet_composite.cpp coregs3/coregs3_live_world.cpp
-    coregs3/coregs3_course_program.cpp)
+    coregs3/coregs3_course_program.cpp coregs3/coregs3_course_batch.cpp)
 target_include_directories(gt4_coregs3 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
 target_compile_options(gt4_coregs3 PRIVATE /W4)
 # TASK-027 (CoreGS 2.0, development branch only): GT4_HW_GS=ON builds the HWR libraries, tools and tests (native/hw_gs)
@@ -1316,6 +1316,10 @@ target_compile_options(gt4_coregs3_tap PRIVATE /W4)
 add_executable(gt4_coregs3_course tools/coregs3_course_main.cpp)
 target_link_libraries(gt4_coregs3_course PRIVATE gt4_coregs3)
 target_compile_options(gt4_coregs3_course PRIVATE /W4)
+if(GT4_HW_GS)  # the `gpu` commands: the same items on a graphics card (step 2)
+    target_link_libraries(gt4_coregs3_course PRIVATE gt4_hw_coregs3_course)
+    target_compile_definitions(gt4_coregs3_course PRIVATE GT4_COREGS3_COURSE_GPU)
+endif()
 # TASK-090 S1: the `.gt4gs` PATH2/PATH3 stream tool (stats/list/dump-frame) and the G-PASS pass-record control.
 add_executable(gt4_coregs3_gs tools/coregs3_gs_main.cpp)
 target_link_libraries(gt4_coregs3_gs PRIVATE gt4_coregs3)

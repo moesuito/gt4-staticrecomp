@@ -1,6 +1,6 @@
 # The track drawn by the graphics card, inside CoreGS 2.0's frame (TASK-090, plan of 2026-12-23)
 
-Status: step 1 is done (section 7); the rest is a plan. Only the pass routing (`native/coregs3/coregs3_routing.*`) runs in the game. It follows
+Status: steps 1 and 2 are done (sections 7 and 8); the rest is a plan. Only the pass routing (`native/coregs3/coregs3_routing.*`) runs in the game. It follows
 [COREGS3-CEILING](COREGS3-CEILING.md) (what can be saved) and narrows [COREGS3-NATIVE-PIPELINE-HANDOFF](COREGS3-NATIVE-PIPELINE-HANDOFF.md)
 to one provable step.
 
@@ -12,8 +12,8 @@ to one provable step.
 
 ## 2. The step
 
-Draw the course **into CoreGS 2.0's own colour and depth targets, at its place in the stream**, with the vertex work of VU1 done by the
-vertex shader. The rest of the frame does not know the difference.
+Draw the course **into CoreGS 2.0's own colour and depth targets, at its place in the stream**, with the vertex work of VU1 done by
+the graphics card (a compute shader since step 2, section 8.1). The rest of the frame does not know the difference.
 
 | Part | Today | With the cutover |
 |---|---|---|
@@ -44,7 +44,7 @@ transform is measured: 99.99% of 19,317 vertices within 1 pixel at the native si
    with the ADC bits. Today's match is within a pixel; the cutover needs the GS's 12.4 position. Open: the fog lane, whose formula is not
    written down, and the cull rule (580 exceptions). Gate: every vertex of the captured frames equal, or the difference named.
 2. **The same on the GPU.** The vertex stage in GLSL against the CPU reference, read back through a storage buffer. A shader has no VU
-   rounding, so this shows how many vertices move and by how much.
+   rounding, so this shows how many vertices move and by how much. **Done: none moves (section 8).**
 3. **In the frame, both paths alive.** The course pass drawn from the GPU buffers into CoreGS 2.0's targets, with VU1's course output
    thrown away (`GT4_COREGS3_DROP_PASSES=5` already does that half). VU1 still runs. Gate: picture against the normal run in the night,
    day and rain scenes; race clock, simulation digest and state identical.
@@ -59,8 +59,9 @@ which is where the graphics card saves.
 
 - The graphics time hardly changes until the attachments of the last paragraph: the same pixels go through the same pipelines.
 - The flare read-back wait stays (about 4 ms per frame on this notebook).
-- Exact pixels are not promised from step 2 on. If the GPU's vertices differ, the mode is an option and CoreGS 2.0 stays the default and the
-  reference, as AGENTS.md asks.
+- **Corrected after step 2:** the vertices of the graphics card are exact (section 8), so they give no reason for a different pixel. Step 3 can ask
+  for identical frames. Two things can still change a pixel and are tested there: the order of the draws and the CPU work CoreGS 2.0
+  does today on each triangle (section 8.6). The mode stays an option until then, and CoreGS 2.0 stays the default and the reference.
 
 ## 6. Stop rule
 
@@ -175,3 +176,121 @@ loops and stubs appear may.
 - `ctest -R native_coregs3_course_program`: hand-made vertices, no game data.
 - `gt4_coregs3_course compare <tap> <scene> [--list n]`: the table above, under a second.
 - `scripts/coregs3_bench/course_oracle/run.sh [items per stub]`: needs the private generated VU1 code, which it copies only under `build/`.
+
+## 8. Step 2: result (2026-12-23)
+
+The shader is `native/hw_gs/shaders/coregs3_course.comp`. **It gives the bits of the CPU reference on both graphics cards of this PC, in every
+field, with no tolerance (C).**
+
+| Items | Compared | NVIDIA RTX 3060 Laptop (621.47) | Intel UHD Graphics (101.7095) |
+|---|---|---|---|
+| captured, five frames, all passes | 6,575 items, 319,870 vertices (306,535 of the course) | 0 different | 0 different |
+| random, six loops, both input kinds | 60,000 items, 2,195,775 vertices | 0 different | 0 different |
+
+Compared: X, Y, Z, fog, ADC, RGBA, S, T, Q, the cull reason, the packed index list, the draw command and the clipper marks. Both builds of the
+shader (8.2) gave this on both cards. The random items include `w` negative, zero and tiny, X and Y beyond 16 bits, saturated Z,
+triangles without area, products around the smallest normal value, and any bit pattern as input (denormals, infinities, NaNs).
+
+### 8.1 A compute shader, one workgroup per item
+
+- ADC needs the two previous vertices. The up to 64 vertices of an item are the 64 invocations of a workgroup, so each is transformed once
+  and its neighbours read it from shared memory. A vertex shader would transform three.
+- The output is CoreGS 2.0's own 32-byte vertex (`gpu::GpuVertex`), with an index list that leaves out what the GS does not draw. Of the
+  306,535 course vertices, 81,864 end a drawn triangle.
+- The raster, texture, blend and depth stay CoreGS 2.0's.
+
+### 8.2 Why it is exact, and on which devices
+
+- Every VU value is held as raw bits. Comparisons, integer and fixed-point conversions and `1/w` (a long division) are integer code.
+- Only one add and one multiply use the float unit, both `NoContraction`. Vulkan rounds them correctly, but leaves the direction open. The shader
+  asks for round to nearest, and for infinities and signed zeros to be kept (`SPV_KHR_float_controls`).
+- **The NVIDIA driver declares neither denormal mode.** Results below the smallest normal value are therefore settled with integers and do not
+  depend on what the driver does with them.
+- A device that does not declare those two modes uses the second build, `HWR_COURSE_INTEGER=1`, where add and multiply are integer code too. It
+  needs nothing but 32-bit integers. That it is exact on an Adreno 740 is **High confidence**; no such device was tested.
+- No `shaderFloat64`, no `shaderInt64`, no device feature. Six storage buffers in one stage: Vulkan only promises four, so the runner checks.
+
+### 8.3 Buffers
+
+Twins in `native/coregs3/coregs3_course_batch.hpp`.
+
+| Binding | Record | Bytes | Changes |
+|---|---|---|---|
+| 0 items | first vertex, count, constants, loop and input kind, strip-start bits, first index, XYOFFSET | 32 per item | per frame |
+| 1 input | position 3 x 32 bits, UV 2 x 32 bits, RGBA8 | 24 per vertex | static model data |
+| 2 constants | the eight qwords of TOP+0xC1 | 128 per upload | per draw |
+| 3 vertices | `GpuVertex`; byte 29, unread by the pipelines, holds the cull reason and ADC | 32 per vertex | written by the shader |
+| 4 indices | 3 x 32 bits per drawn triangle | (count - 2) x 12 per item | written by the shader |
+| 5 draws | `VkDrawIndexedIndirectCommand`, clipper count, clipper bits | 32 per item | written by the shader |
+
+**Order.** An item owns a fixed range of `indices`, known before the dispatch, and one draw command at its own position. Inside the item the drawn
+triangles are packed in strip order. Items keep their order because their commands do, and Vulkan draws indirect commands in order. A single
+packed list for all items would need a sum over all workgroups, or an atomic counter that loses the order. This way a batch is a range
+of commands the CPU knows without reading anything back.
+
+### 8.4 The clipper
+
+- The shader marks a triangle that goes to VU1's clipper and leaves it out: **101 triangles, in 48 of 6,575 items**, as the reference counts.
+- The marks are read back by the tool only. In the game a read-back would stall, so the CPU has to know beforehand which items to run
+  through the reference. A test of the item's bounding box does it: not when its eight corners are inside the guard band, nor when all are
+  beyond one frustum plane. Of the 2,670 items of the clip loops it picks **420 (84 per frame) and misses none** of the 48. It is in the tool
+  (`may_clip`), not in the game.
+
+### 8.5 Cost
+
+GPU time of one frame's items (1,315 items, 63,974 vertices, all passes), timestamps around the dispatch, median of 1,000 runs after 500 to
+warm up, five frames, `bench` job:
+
+| Card | Float unit | Integer build |
+|---|---|---|
+| RTX 3060 Laptop | 0.033 to 0.039 ms | 0.065 ms |
+| Intel UHD Graphics | 0.44 to 0.51 ms | 0.77 ms |
+
+- A first run gave the same numbers, but a compiler ran outside the queue meanwhile; the table is the clean repetition.
+- On the Intel card the float build sits at one of two levels, 0.44 or 0.51 ms, probably its clock (**Hypothesis**).
+- Per frame 1.5 MiB in (nearly all of it static vertices; items and constants are about 45 KiB) and 2.7 MiB out.
+- This is the dispatch alone, on a card that does nothing else: not the upload, the barriers or the raster.
+
+### 8.6 What step 3 needs: the seam in CoreGS 2.0
+
+Today: `FrontEnd::Kick` builds `Batch`; `core2::Renderer::ProcessBatch` translates it (`TranslateBatchHooked`), finds the targets and the texture and
+fills a `DrawBatch`; `core2::Gpu::Draw` copies the vertices into its ring and defers a `vkCmdDraw`.
+
+**Proposed seam: a second vertex source in `DrawBatch`.** Next to `vertices` and `draws` it gets a range of course items. `Gpu::Draw` then
+binds the course vertex and index buffers and records `vkCmdDrawIndexedIndirect` (stride 32) over that range. Everything else of the batch
+stays. The compute dispatch of a frame's items goes before the first render pass that uses them.
+
+| Part | What happens to it |
+|---|---|
+| Vertex format | the same record. The shader already subtracts XYOFFSET, as `MakeVertex` does |
+| GS state (TEX0, TEST, ALPHA, ...) | still A+D packets through the front end. An item with a state packet (2,400 of 6,575) can end a batch; the others continue it |
+| Place in the stream | a marker in PATH1 where the item's GIF packet was. It must also leave PRIM, the vertex queue and the RGBAQ, ST and FOG latches as the packet would |
+| Clipper polygons | the CPU's vertices, drawn from the ring before the item's own command, as VU1 kicks them |
+| Flat shading | not met: 0 flat items in the capture. A flat item needs the last vertex's colour, so refuse it |
+
+**What the CPU knows today from the vertices and will not know:**
+
+1. *The drawn rectangle* (`t.rect`): sizes the targets, marks them as drawn and decides read-backs and texture overlaps. Use the projected box
+   of the item cut by SCISSOR, or the whole SCISSOR. It may only be too large; how many extra read-backs that causes must be counted.
+2. *Per-triangle scissor.* The interlock and colour-attachment paths already use one scissor for the batch.
+3. *Which triangles share a pixel.* Without pixel interlock, `Gpu::Draw` puts barriers between overlapping triangles by their CPU positions. Such
+   a device needs the colour-attachment path or keeps the old one.
+4. *Culling in `ShouldDraw`.* Triangles outside SCISSOR or without coverage reach the raster and draw nothing. One case differs: a triangle that is
+   wholly outside before the 16-bit wrap could come back in after it. In the capture 0 drawn triangles have a vertex outside the 4096-pixel window.
+5. *Values that depend on the batch:* S and T lose bits when all Z are equal (`ApplyStRounding`), Q = +0 becomes the smallest normal value, and the
+   autoflush compares a triangle with its texture when both are in the same memory. Batches where these could matter keep the old path.
+
+**Depth** needs nothing new: Z is the same 24-bit integer, tested by the same pixel stage.
+
+### 8.7 Open risks
+
+- The input of the captured items is the unpacked VIF data. Step 3 must build it from the model once, and notice when the game changes it.
+- Items that read a channel an earlier item left in VU1 memory need that data copied into their own input.
+- The rectangle of point 1 above is the largest unknown: too large a one can cost read-backs that eat the gain.
+- One scene, dry, at night. Two GPU vendors; AMD and Adreno were not run.
+
+### 8.8 Reproduction
+
+- `ctest -R hw_coregs3_course_gpu`: 6,000 random items on every Vulkan device, both builds; checks that the edge cases are present and that
+  one wrong bit in any output is noticed. The Vulkan validation layer reports nothing on either card.
+- `gt4_coregs3_course gpu <tap> <scene> [--device n]`, `gpu-random <items> [--device n] [--seed n]`, `gpu-cost <tap> <scene> [--device n]`.

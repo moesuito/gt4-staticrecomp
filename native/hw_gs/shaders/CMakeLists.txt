@@ -145,6 +145,9 @@ hw_add_shader(coregs3_car_fragment "${HW_SHADER_DIR}/coregs3_car.frag" frag)
 # TASK-090 live world: the captured sky/far-underlay/course passes with their textures and pass-journal state.
 hw_add_shader(coregs3_world_vertex "${HW_SHADER_DIR}/coregs3_world.vert" vert)
 hw_add_shader(coregs3_world_fragment "${HW_SHADER_DIR}/coregs3_world.frag" frag)
+# TASK-090 course cutover: the VU1 track program, on the float unit and in integer code.
+hw_add_shader(coregs3_course "${HW_SHADER_DIR}/coregs3_course.comp" comp)
+hw_add_shader(coregs3_course_integer "${HW_SHADER_DIR}/coregs3_course.comp" comp DEFINES HWR_COURSE_INTEGER=1)
 
 add_library(gt4_hw_shaders STATIC ${HW_SHADER_CPP_FILES})
 target_include_directories(gt4_hw_shaders PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

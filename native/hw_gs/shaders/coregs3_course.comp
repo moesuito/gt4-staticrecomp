@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: MIT
+//
+// CoreGS 3.0, course cutover step 2 (TASK-090). Copyright (c) 2026 GT4Recomp contributors.
+//
+// The VU1 program that draws the race track (ITOP dispatch 0x0080, all six output loops), bit for bit. The specification
+// is the CPU reference native/coregs3/coregs3_course_program.cpp, itself equal to the recompiled microcode; each rule
+// here names the reference function or the microcode address it follows. docs/COREGS3-COURSE-CUTOVER.md section 8.
+//
+// One workgroup runs one item (at most 64 vertices, one per invocation) in three phases:
+//   1. transform and project the vertex, and share what the neighbours need;
+//   2. decide whether the triangle that ends at the vertex is drawn (ADC), and write the vertex;
+//   3. write the indices of the drawn triangles, packed in their order inside the item, and the item's draw command.
+// A triangle that goes to VU1's clipper is not drawn here: it is marked, and the CPU reference emits its polygon.
+//
+// Why the output is exact on any conformant device:
+//   * a VU value is always held as raw bits, so no driver sees a denormal, an infinity or the sign of a zero as a float
+//     it may change; comparisons, conversions and 1/w are integer code;
+//   * only `vu_add` and `vu_multiply` use the float unit, for one rounded operation each. Vulkan rounds them correctly;
+//     the execution modes below fix the direction (to nearest even) and keep infinities. A result below the smallest
+//     normal value, where drivers differ, is settled with integers;
+//   * -DHWR_COURSE_INTEGER=1 builds the same program with both operations in integer code, for a device that does not
+//     declare those modes (VkPhysicalDeviceFloatControlsProperties).
+
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef HWR_COURSE_INTEGER
+#define HWR_COURSE_INTEGER 0
+#endif
+
+#if !HWR_COURSE_INTEGER
+#extension GL_EXT_spirv_intrinsics : require
+// SPV_KHR_float_controls, 32-bit floats: SignedZeroInfNanPreserve (mode 4461, capability 4466) and
+// RoundingModeRTE (mode 4462, capability 4467).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 32);
+#endif
+
+layout(local_size_x = 64) in;
+
+// ---- Buffers. The C++ twins are in native/coregs3/coregs3_course_batch.hpp. ----------------------------------------
+
+struct Item {
+    uint first_vertex;     // of its input and of its output
+    uint vertex_count;     // 3..64
+    uint constants;        // index into `constants`
+    uint program;          // bits 0..2 the output loop, bit 3 the input is float already (a direct stub)
+    uint strip_start[2];   // one bit per vertex that starts a strip
+    uint first_index;      // its (vertex_count - 2) * 3 places in `indices`
+    uint xy_offset;        // XYOFFSET in 12.4, x | y << 16, taken from the output position
+};
+struct InputVertex {
+    uint position[3];
+    uint uv[2];
+    uint rgba;
+};
+// The eight qwords VU1 loads from TOP+0xC1 (CourseConstants).
+struct Constants {
+    uvec4 column[4];
+    uvec4 scale;
+    uvec4 offset;
+    uvec4 limit;
+    uvec4 guard;
+};
+// CoreGS 2.0's vertex record (gpu::GpuVertex, 32 bytes). Byte 29, which its pipelines do not read, holds the CourseCull
+// reason in bits 0..2 and ADC in bit 7.
+struct OutputVertex {
+    uint s;
+    uint t;
+    uint rgba;
+    uint q;
+    uint xy;
+    uint z;
+    uint uv;
+    uint fog_flags;
+};
+// VkDrawIndexedIndirectCommand, then the triangles left to the CPU clipper: how many, and at which vertices they end.
+struct Draw {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    uint vertex_offset;
+    uint first_instance;
+    uint clipped_count;
+    uint clipped[2];
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Items { Item items[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InputVertices { InputVertex input_vertices[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ConstantBlocks { Constants constants[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutputVertices { OutputVertex output_vertices[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Indices { uint indices[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Draws { Draw draws[]; };
+
+layout(push_constant) uniform Parameters {
+    uint first_item;       // the item of workgroup 0
+};
+
+// ---- VU1 arithmetic on raw bits (the first section of the reference) -----------------------------------------------
+// Every value below has been through `vu_normal`: never a denormal, an infinity or a NaN.
+
+const uint kSign = 0x80000000u;
+const uint kExponent = 0x7F800000u;
+const uint kMantissa = 0x007FFFFFu;
+const uint kHidden = 0x00800000u;
+const uint kLargest = 0x7F7FFFFFu;
+
+// normal(): a denormal is zero, infinity and NaN are the largest finite value, the sign stays.
+uvec4 vu_normal(uvec4 bits) {
+    uvec4 exponent = bits & kExponent;
+    bits = mix(bits, bits & kSign, equal(exponent, uvec4(0u)));
+    return mix(bits, (bits & kSign) | kLargest, equal(exponent, uvec4(kExponent)));
+}
+
+// a * b rounded to nearest even, by hand. Right for every normal input; the float version uses it for tiny results only.
+uint multiply_integer(uint a, uint b) {
+    uint sign = (a ^ b) & kSign;
+    int exponent_a = int((a & kExponent) >> 23), exponent_b = int((b & kExponent) >> 23);
+    if (exponent_a == 0 || exponent_b == 0) return sign;
+    // The 48-bit product, moved up so that its top 32 bits land in `high`; the rest only matters when it is not zero.
+    uint high, low;
+    umulExtended(((a & kMantissa) | kHidden) << 8, ((b & kMantissa) | kHidden) << 8, high, low);
+    int exponent = exponent_a + exponent_b - 127;
+    if ((high & kSign) != 0u) {
+        exponent += 1;
+    } else {
+        high = (high << 1) | (low >> 31);
+        low <<= 1;
+    }
+    uint mantissa = high >> 8, rest = high & 0xFFu;
+    // The host rounds a result below 2^-126 at the denormals' coarser step, and VU1 then drops it. Only a mantissa of 24
+    // ones is close enough to round up to the smallest normal value.
+    if (exponent <= 0) return exponent == 0 && mantissa == 0xFFFFFFu ? sign | kHidden : sign;
+    if (rest > 0x80u || (rest == 0x80u && (low != 0u || (mantissa & 1u) != 0u))) mantissa += 1u;
+    if (mantissa == 0x1000000u) {
+        mantissa = kHidden;
+        exponent += 1;
+    }
+    if (exponent >= 255) return sign | kLargest;
+    return sign | (uint(exponent) << 23) | (mantissa & kMantissa);
+}
+
+#if HWR_COURSE_INTEGER
+
+// a + b rounded to nearest even, by hand.
+uint add_integer(uint a, uint b) {
+    if ((a & ~kSign) < (b & ~kSign)) {
+        uint swap = a;
+        a = b;
+        b = swap;
+    }
+    uint sign = a & kSign;
+    int exponent = int((a & kExponent) >> 23), exponent_b = int((b & kExponent) >> 23);
+    if (exponent == 0) return a & b & kSign;  // both are zero: negative only when both are
+    if (exponent_b == 0) return a;
+    // Three bits below the last place; the lowest one also stands for everything shifted out.
+    uint large = ((a & kMantissa) | kHidden) << 3, small = ((b & kMantissa) | kHidden) << 3;
+    int distance = exponent - exponent_b;
+    if (distance >= 27) small = 1u;
+    else if (distance > 0) small = (small >> distance) | ((small & ((1u << distance) - 1u)) != 0u ? 1u : 0u);
+    uint sum;
+    if (((a ^ b) & kSign) == 0u) {
+        sum = large + small;
+        if ((sum & 0x08000000u) != 0u) {
+            sum = (sum >> 1) | (sum & 1u);
+            exponent += 1;
+        }
+    } else {
+        sum = large - small;
+        if (sum == 0u) return 0u;
+        int shift = 26 - findMSB(sum);
+        sum <<= shift;
+        exponent -= shift;
+    }
+    uint mantissa = sum >> 3, rest = sum & 7u;
+    if (rest > 4u || (rest == 4u && (mantissa & 1u) != 0u)) mantissa += 1u;
+    if (mantissa == 0x1000000u) {
+        mantissa = kHidden;
+        exponent += 1;
+    }
+    if (exponent <= 0) return sign;  // exact, so never rounded up to a normal value
+    if (exponent >= 255) return sign | kLargest;
+    return sign | (uint(exponent) << 23) | (mantissa & kMantissa);
+}
+uvec4 vu_add(uvec4 a, uvec4 b) {
+    return uvec4(add_integer(a.x, b.x), add_integer(a.y, b.y), add_integer(a.z, b.z), add_integer(a.w, b.w));
+}
+uvec4 vu_multiply(uvec4 a, uvec4 b) {
+    return uvec4(multiply_integer(a.x, b.x), multiply_integer(a.y, b.y), multiply_integer(a.z, b.z), multiply_integer(a.w, b.w));
+}
+
+#else
+
+uvec4 vu_add(uvec4 a, uvec4 b) {
+    precise vec4 rounded = uintBitsToFloat(a) + uintBitsToFloat(b);
+    uvec4 sum = floatBitsToUint(rounded);
+    uvec4 exponent = sum & kExponent;
+    sum = mix(sum, (sum & kSign) | kLargest, equal(exponent, uvec4(kExponent)));
+    // Zero or a denormal, which a driver may keep, clear or strip of its sign: a zero with the sign of the larger input,
+    // but +0 for x - x.
+    uvec4 larger = mix(b, a, greaterThanEqual(a & ~kSign, b & ~kSign));
+    uvec4 tiny = mix(larger & kSign, uvec4(0u), equal(a ^ b, uvec4(kSign)));
+    return mix(sum, tiny, equal(exponent, uvec4(0u)));
+}
+uvec4 vu_multiply(uvec4 a, uvec4 b) {
+    precise vec4 rounded = uintBitsToFloat(a) * uintBitsToFloat(b);
+    uvec4 product = floatBitsToUint(rounded);
+    uvec4 sign = (a ^ b) & kSign;
+    uvec4 exponent_a = (a & kExponent) >> 23, exponent_b = (b & kExponent) >> 23;
+    bvec4 zero = equal(min(exponent_a, exponent_b), uvec4(0u));
+    product = mix((product & ~kSign) | sign, sign | kLargest, equal(product & kExponent, uvec4(kExponent)));
+    // Exponent sums up to 127 may give a result below 2^-126, where the drivers' denormal rules would show.
+    bvec4 tiny = equal(uvec4(lessThanEqual(exponent_a + exponent_b, uvec4(127u))) & uvec4(not(zero)), uvec4(1u));
+    [[branch]] if (any(tiny)) {
+        product = mix(product, uvec4(multiply_integer(a.x, b.x), multiply_integer(a.y, b.y), multiply_integer(a.z, b.z),
+                                     multiply_integer(a.w, b.w)), tiny);
+    }
+    return mix(product, sign, zero);
+}
+
+#endif
+
+uvec4 vu_subtract(uvec4 a, uvec4 b) { return vu_add(a, b ^ kSign); }
+uint vu_add(uint a, uint b) { return vu_add(uvec4(a, 0u, 0u, 0u), uvec4(b, 0u, 0u, 0u)).x; }
+
+// A signed integer with the order of the floats; the two zeros are equal, as in the VU's MINI and CLIP.
+ivec4 vu_order(uvec4 bits) {
+    ivec4 magnitude = ivec4(bits & ~kSign);
+    return mix(magnitude, -magnitude, notEqual(bits & kSign, uvec4(0u)));
+}
+bool vu_positive(uint bits) { return (bits & kSign) == 0u && bits != 0u; }
+
+// reciprocal(), DIV: 1 / w cut toward zero. 2^47 / mantissa needs 48 bits, so it is a long division with a first digit of
+// 32 bits and two of 8; the remainder is below 2^24, so the next step always fits.
+uint vu_reciprocal(uint w) {
+    uint sign = w & kSign;
+    int exponent = int((w & kExponent) >> 23);
+    if (exponent == 0) return sign | kLargest;
+    uint divisor = (w & kMantissa) | kHidden;
+    uint quotient = kHidden;  // of a power of two
+    int result_exponent = 254 - exponent;
+    if (divisor != kHidden) {
+        quotient = kSign / divisor;
+        uint remainder = kSign % divisor;
+        for (int digit = 0; digit < 2; ++digit) {
+            remainder <<= 8;
+            quotient = (quotient << 8) | (remainder / divisor);
+            remainder %= divisor;
+        }
+        result_exponent -= 1;
+    }
+    if (result_exponent <= 0) return sign;
+    return sign | (uint(result_exponent) << 23) | (quotient & kMantissa);
+}
+
+// from_integer(), ITOF0 (scale 0) and ITOF12 (scale 12): cut toward zero to 24 bits.
+uint vu_from_integer(uint value, int scale) {
+    if (value == 0u) return 0u;
+    uint sign = value & kSign;
+    uint magnitude = sign != 0u ? 0u - value : value;
+    int top = findMSB(magnitude);
+    uint mantissa = top > 23 ? magnitude >> (top - 23) : magnitude << (23 - top);
+    return sign | (uint(127 + top - scale) << 23) | (mantissa & kMantissa);
+}
+
+// to_fixed(), FTOI4: times 16, cut toward zero, saturated.
+uint vu_to_fixed4(uint bits) {
+    int exponent = int((bits & kExponent) >> 23) - 127 + 4;  // of the scaled value
+    if (exponent < 0) return 0u;
+    bool negative = (bits & kSign) != 0u;
+    if (exponent >= 31) return negative ? kSign : 0x7FFFFFFFu;
+    uint mantissa = (bits & kMantissa) | kHidden;
+    uint magnitude = exponent > 23 ? mantissa << (exponent - 23) : mantissa >> (23 - exponent);
+    return negative ? 0u - magnitude : magnitude;
+}
+
+// ---- The program ---------------------------------------------------------------------------------------------------
+
+// CourseOutput.
+const uint kKeepPositive = 1u, kKeepNegative = 2u, kClipTwoSided = 3u, kClipKeepPositive = 4u, kClipKeepNegative = 5u;
+const uint kFloatInput = 8u;
+// CourseCull.
+const uint kDrawn = 0u, kStripStart = 1u, kOutside = 2u, kClipped = 3u, kFacing = 4u;
+
+shared uint shared_flags[64];     // clip_flags of the position, and those of position * guard six bits higher
+shared uvec2 shared_projected[64];
+shared uint shared_drawn[2];      // one bit per vertex whose triangle the GS draws
+shared uint shared_clipped[2];    // one bit per vertex whose triangle goes to the clipper
+
+// clip_flags(), CLIP: the planes the position is beyond, against |w|.
+uint clip_flags(uvec4 position) {
+    ivec4 p = vu_order(position);
+    int limit = abs(p.w);
+    return (p.x > limit ? 1u : 0u) | (p.x < -limit ? 2u : 0u) | (p.y > limit ? 4u : 0u) | (p.y < -limit ? 8u : 0u) |
+           (p.z > limit ? 16u : 0u) | (p.z < -limit ? 32u : 0u);
+}
+
+// faces_away(): the sign of the projected area before the viewport and the 12.4 cut. The edge that starts at an even
+// strip vertex is the first operand, so the winding of the strip cancels out; a zero area is culled on both sides.
+bool faces_away(uint loop, uint vertex, uint in_strip) {
+    uvec4 a = uvec4(shared_projected[vertex - 2u], shared_projected[vertex - 1u]);
+    uvec4 b = uvec4(shared_projected[vertex - 1u], shared_projected[vertex]);
+    uvec4 edges = vu_subtract(a, b);  // xy the older edge, zw the newer one
+    if ((in_strip & 1u) != 0u) edges = edges.zwxy;
+    if (loop == kClipKeepNegative) edges = edges.zwxy;           // 0x2C40: cross(odd, even) > 0
+    uvec4 products = vu_multiply(edges.xzxz, edges.wyzw);        // cross_z: a.x * b.y, b.x * a.y
+    uint area = vu_subtract(products.xxxx, products.yyyy).x;     // 0x2910, 0x21B8
+    return !vu_positive(loop == kKeepNegative ? area ^ kSign : area);
+}
+
+// Bits of the two-word vertex masks.
+uint bits_below(uint word, uint vertex) {  // the mask of the vertices before `vertex` in word 0 or 1
+    uint base = word * 32u;
+    if (vertex <= base) return 0u;
+    return vertex - base >= 32u ? 0xFFFFFFFFu : (1u << (vertex - base)) - 1u;
+}
+
+void main() {
+    uint item_index = first_item + gl_WorkGroupID.x;
+    Item item = items[item_index];
+    uint vertex = gl_LocalInvocationIndex;
+    bool active_vertex = vertex < item.vertex_count;
+    uint loop = item.program & 7u;
+    bool has_clipper = loop >= kClipTwoSided;
+    bool has_facing = loop != 0u && loop != kClipTwoSided;
+    Constants block = constants[item.constants];
+    if (vertex < 2u) {
+        shared_drawn[vertex] = 0u;
+        shared_clipped[vertex] = 0u;
+    }
+
+    // Phase 1: convert_course_input, to_clip_space, reciprocal, project.
+    uvec4 projected = uvec4(0u);
+    uint q = 0u;
+    InputVertex source;
+    if (active_vertex) {
+        source = input_vertices[item.first_vertex + vertex];
+        uvec4 position = uvec4(source.position[0], source.position[1], source.position[2], 0u);
+        uvec2 uv = uvec2(source.uv[0], source.uv[1]);
+        if ((item.program & kFloatInput) == 0u) {  // 0x1810
+            position = uvec4(vu_from_integer(position.x, 0), vu_from_integer(position.y, 0), vu_from_integer(position.z, 0), 0u);
+            uv = uvec2(vu_from_integer(uv.x, 12), vu_from_integer(uv.y, 12));
+        }
+        position = vu_normal(position);
+        uv = vu_normal(uv.xyxy).xy;
+
+        // 0x2308..0x2320: ((c0 * x + c1 * y) + c2 * z) + c3, every step rounded.
+        uvec4 clip = vu_multiply(vu_normal(block.column[0]), position.xxxx);
+        clip = vu_add(clip, vu_multiply(vu_normal(block.column[1]), position.yyyy));
+        clip = vu_add(clip, vu_multiply(vu_normal(block.column[2]), position.zzzz));
+        clip = vu_add(clip, vu_normal(block.column[3]));
+
+        // 0x2348, 0x2378: min(clip, limit) / w. Lane w becomes the fog.
+        q = vu_reciprocal(clip.w);
+        uvec4 limit = vu_normal(block.limit);
+        projected = vu_multiply(mix(limit, clip, lessThanEqual(vu_order(clip), vu_order(limit))), uvec4(q));
+
+        // 0x2380: (u, v) / w.
+        uvec4 st = vu_multiply(uvec4(uv, 0u, 0u), uvec4(q));
+        source.uv[0] = st.x;
+        source.uv[1] = st.y;
+
+        shared_projected[vertex] = projected.xy;
+        uint flags = 0u;
+        if (has_clipper) flags = clip_flags(clip) | (clip_flags(vu_multiply(clip, vu_normal(block.guard))) << 6);
+        shared_flags[vertex] = flags;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Phase 2: the cull of run_course_program, and the viewport.
+    if (active_vertex) {
+        // The strip starts at the highest start bit at or before this vertex.
+        uint before_high = vertex >= 32u ? item.strip_start[1] & (bits_below(1u, vertex) | (1u << (vertex - 32u))) : 0u;
+        uint before_low = item.strip_start[0] & (vertex >= 31u ? 0xFFFFFFFFu : (2u << vertex) - 1u);
+        uint start = before_high != 0u ? 32u + uint(findMSB(before_high)) : uint(max(findMSB(before_low), 0));
+        uint in_strip = vertex - start;
+
+        uint cull = kDrawn;
+        if (in_strip < 2u) {
+            cull = kStripStart;
+        } else if (has_clipper) {
+            uint a = shared_flags[vertex - 2u], b = shared_flags[vertex - 1u], c = shared_flags[vertex];
+            if (((a & b & c) & 0x3Fu) != 0u) {
+                cull = kOutside;   // 0x2470..0x24A0
+            } else if (((a | b | c) & 0x3Fu) != 0u && ((a | b | c) >> 6) != 0u) {
+                cull = kClipped;   // 0x2478..0x24E8: off the screen and out of the guard band
+            }
+        }
+        bool away = in_strip >= 2u && has_facing && faces_away(loop, vertex, in_strip);
+
+        // 0x23E0..0x2410: offset + projected * scale. ADC is a bias on the fog lane, 2048 or 3072, that sets bit 15 after
+        // FTOI4. The additions are repeated as VU1 does them, because they round the fog.
+        uvec4 scaled = vu_multiply(projected, vu_normal(block.scale));
+        uvec4 offset = vu_normal(block.offset);
+        bool one_sided_clip = has_clipper && has_facing;
+        uint bias = one_sided_clip ? 0x45400000u : 0x45000000u;
+        if (cull != kDrawn || (away && !one_sided_clip)) offset.w = vu_add(offset.w, bias);
+        uvec4 viewport = vu_add(offset, scaled);
+        if (away && one_sided_clip) viewport.w = vu_add(viewport.w, bias);  // 0x2A38: on top of an earlier one
+        if (away && cull == kDrawn) cull = kFacing;
+
+        uint x = vu_to_fixed4(viewport.x), y = vu_to_fixed4(viewport.y), z = vu_to_fixed4(viewport.z);
+        uint fog_adc = vu_to_fixed4(viewport.w);
+        uint adc = (fog_adc >> 15) & 1u;
+        OutputVertex result;
+        result.s = source.uv[0];
+        result.t = source.uv[1];
+        result.rgba = source.rgba;
+        result.q = q;
+        result.xy = ((x - item.xy_offset) & 0xFFFFu) | ((y - (item.xy_offset >> 16)) << 16);
+        result.z = (z >> 4) & 0xFFFFFFu;
+        result.uv = 0u;
+        result.fog_flags = ((fog_adc >> 4) & 0xFFu) | (cull << 8) | (adc << 15);
+        output_vertices[item.first_vertex + vertex] = result;
+
+        // The GS draws the triangle of every vertex without ADC once it holds three.
+        uint word = vertex >> 5, bit = 1u << (vertex & 31u);
+        if (adc == 0u && vertex >= 2u) atomicOr(shared_drawn[word], bit);
+        if (cull == kClipped) atomicOr(shared_clipped[word], bit);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Phase 3: the drawn triangles, packed. The place of one is the number of drawn ones before it.
+    uvec2 drawn = uvec2(shared_drawn[0], shared_drawn[1]);
+    if (active_vertex && ((drawn[vertex >> 5] >> (vertex & 31u)) & 1u) != 0u) {
+        uint place = bitCount(drawn.x & bits_below(0u, vertex)) + bitCount(drawn.y & bits_below(1u, vertex));
+        uint at = item.first_index + 3u * place, last = item.first_vertex + vertex;
+        indices[at] = last - 2u;
+        indices[at + 1u] = last - 1u;
+        indices[at + 2u] = last;
+    }
+    if (vertex == 0u) {
+        Draw draw;
+        draw.index_count = 3u * (bitCount(drawn.x) + bitCount(drawn.y));
+        draw.instance_count = 1u;
+        draw.first_index = item.first_index;
+        draw.vertex_offset = 0u;
+        draw.first_instance = 0u;
+        draw.clipped[0] = shared_clipped[0];
+        draw.clipped[1] = shared_clipped[1];
+        draw.clipped_count = bitCount(shared_clipped[0]) + bitCount(shared_clipped[1]);
+        draws[item_index] = draw;
+    }
+}

@@ -161,6 +161,18 @@ target_link_libraries(hw_core2_2d_split_fixture PRIVATE gt4_hw_core)
 target_compile_options(hw_core2_2d_split_fixture PRIVATE /W4)
 add_test(NAME native_coregs3_2d_split COMMAND hw_core2_2d_split_fixture)
 
+# TASK-090 course cutover, step 2: the VU1 track program on the graphics card against its CPU reference, on every device.
+add_library(gt4_hw_coregs3_course STATIC coregs3/hw_coregs3_course.cpp)
+target_include_directories(gt4_hw_coregs3_course PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3"
+    PRIVATE "${GT4_HW_VULKAN_SDK}/Include" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(gt4_hw_coregs3_course PUBLIC gt4_coregs3 PRIVATE gt4_hw_gpu gt4_hw_vulkan_loader)
+target_compile_options(gt4_hw_coregs3_course PRIVATE /W4)
+add_executable(hw_coregs3_course_fixture coregs3/hw_coregs3_course_fixture.cpp)
+target_link_libraries(hw_coregs3_course_fixture PRIVATE gt4_hw_coregs3_course)
+target_compile_options(hw_coregs3_course_fixture PRIVATE /W4)
+add_test(NAME hw_coregs3_course_gpu COMMAND hw_coregs3_course_fixture)
+set_tests_properties(hw_coregs3_course_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 # IN-514: the deadline of the flare table read (CPU only).
 add_executable(hw_flare_table_fixture hw_flare_table_fixture.cpp)
 target_compile_options(hw_flare_table_fixture PRIVATE /W4)

@@ -1,12 +1,13 @@
 # Current Status
 
-## TASK-090: the track drawn natively, step 1 done (2026-12-23)
+## TASK-090: the track drawn natively, steps 1 and 2 done (2026-12-23)
 
 Resumed after rc18 on `task/090-coregs3`, which now holds all of rc18: the night race is identical to the published rc18 (8,997 VBlanks, 13 of
 13 frames). What a native renderer can save at most, and the shares of the track and the cars: `docs/COREGS3-CEILING.md`. The plan is to draw
 the track inside CoreGS 2.0's own frame with the vertex work of VU1 on the graphics card: `docs/COREGS3-COURSE-CUTOVER.md`. Step 1, a CPU
-reference of the track program, equals VU1 on all 306,535 track vertices of five captured frames, fog and culling included. Next: the same
-on the graphics card. Nothing changes in the game yet.
+reference of the track program, equals VU1 on all 306,535 track vertices of five captured frames, fog and culling included. Step 2, the same
+program as a compute shader, gives the same bits on the NVIDIA and the Intel card of the notebook, 60,000 random items included. Next: step 3,
+drawing it inside CoreGS 2.0's frame. Nothing changes in the game yet.
 
 ## 1.3.0-rc18: our own menu over the game (owner, 2026-12-22 and 23)
 

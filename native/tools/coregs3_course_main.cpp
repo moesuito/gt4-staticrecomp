@@ -1,6 +1,12 @@
 // TASK-090 CoreGS 3.0: the CPU reference of the track program (coregs3_course_program.hpp) against what VU1 emitted.
 //
 //   gt4_coregs3_course compare <tap.gt4tap> <capture.gt4scene> [--list <n>]
+//   gt4_coregs3_course gpu <tap.gt4tap> <capture.gt4scene> [--device <n>]
+//   gt4_coregs3_course gpu-random <items> [--device <n>] [--seed <n>]
+//   gt4_coregs3_course gpu-cost <tap.gt4tap> <capture.gt4scene> [--device <n>]
+//
+// The `gpu` commands (step 2; builds with GT4_HW_GS) run the same items through shaders/coregs3_course.comp and compare its
+// output with the reference. `gpu-cost` times one frame's items; take it as a `bench` of the agent queue.
 //
 // For every captured item that runs ITOP 0x0080 the tool rebuilds the VU1 inputs from the capture alone (the item's VIF
 // packet, the draw's matrix upload and the MSCAL stub), runs the reference and compares every emitted vertex with the
@@ -12,6 +18,10 @@
 #include "coregs3_tap.hpp"
 #include "coregs3_tap_file.hpp"
 #include "coregs3_vif.hpp"
+#ifdef GT4_COREGS3_COURSE_GPU
+#include "coregs3_course_batch.hpp"
+#include "hw_coregs3_course.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -292,37 +302,29 @@ struct ScreenFacing {
   std::uint64_t positive = 0, negative = 0, zero = 0;
 };
 
-int command_compare(const char *tap_path, const char *scene_path, int list_limit) {
-  std::vector<std::uint8_t> tap;
-  std::vector<TapFileRecord> records;
-  std::vector<FrameSnapshot> frames;
-  std::string error;
-  if (!read_tap_file(tap_path, tap, records, error) || !load_scene(scene_path, frames, error)) {
-    std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
-    return 2;
-  }
-  std::uint64_t untied = 0;
-  const std::map<std::uint64_t, Job> jobs = tie_jobs(frames, records, untied);
-  std::map<std::array<std::size_t, 3>, std::pair<const Job *, std::size_t>> job_of;
-  for (const auto &[id, job] : jobs)
-    for (std::size_t i = 0; i < job.items.size(); ++i)
-      job_of[{job.items[i].frame, job.items[i].draw, job.items[i].item}] = {&job, i};
+// ---- The reference on every captured item --------------------------------------------------------------------------
 
-  // Pass 1, in submission order: the inputs and the reference output of every item.
-  struct Run {
-    bool track = false, ran = false;
-    std::string refusal;
-    course::CourseStub stub;
-    Qword tag{};
-    course::CourseResult result;
-  };
-  std::map<std::array<std::size_t, 3>, Run> runs;
-  std::map<std::string, ConstantStats> constant_stats;
+using ItemId = std::array<std::size_t, 3>;  // frame, draw, item
+
+struct Run {
+  bool track = false, ran = false;
+  std::string refusal;
+  course::CourseStub stub;
+  Qword tag{};
+  CourseConstants constants;
+  std::vector<course::CourseVertexInput> vertices;
+  std::vector<std::uint32_t> strips;
+  course::CourseResult result;
+};
+
+// In submission order: the inputs and the reference output of every item. A map in that order.
+std::map<ItemId, Run> run_reference(const std::vector<FrameSnapshot> &frames, std::map<std::string, ConstantStats> &constant_stats,
+                                    std::uint64_t &carried_channels) {
+  std::map<ItemId, Run> runs;
   CourseConstants constants;
   bool viewport = false, loaded = false;
   ItemMemory memory[2], own;
   unsigned buffer = 0;
-  std::uint64_t carried_channels = 0;
   for (std::size_t f = 0; f < frames.size(); ++f)
     for (std::size_t d = 0; d < frames[f].draws.size(); ++d) {
       const CapturedDraw &draw = frames[f].draws[d];
@@ -345,7 +347,8 @@ int command_compare(const char *tap_path, const char *scene_path, int list_limit
         else if (!unpacked) run.refusal = "the VIF packet does not decode";
         if (!run.refusal.empty()) continue;
         const std::uint32_t count = run.tag[0] & 0x7FFFu;
-        std::vector<course::CourseVertexInput> vertices(count);
+        std::vector<course::CourseVertexInput> &vertices = run.vertices;
+        vertices.resize(count);
         bool complete = count <= 64, carried = false;
         for (std::uint32_t v = 0; v < count && complete; ++v) {
           for (std::size_t lane = 0; lane < 3; ++lane)
@@ -363,14 +366,36 @@ int command_compare(const char *tap_path, const char *scene_path, int list_limit
           run.refusal = "an input channel was never uploaded";
           continue;
         }
-        std::vector<std::uint32_t> strips;
         const std::uint32_t strip_count = input.lane[kUvQword][3] & 0xFFFFu;
         for (std::uint32_t s = 0; s < strip_count && s < 63; ++s)
-          strips.push_back((input.lane[kUvQword + 1 + s][3] & 0xFFFFu) / 3u + 2u);
-        run.ran = course::run_course_program(constants, run.stub, vertices, strips, run.result, run.refusal);
+          run.strips.push_back((input.lane[kUvQword + 1 + s][3] & 0xFFFFu) / 3u + 2u);
+        run.constants = constants;
+        run.ran = course::run_course_program(constants, run.stub, vertices, run.strips, run.result, run.refusal);
         if (run.stub.dispatches_itop) convert_in_place(item, input);
       }
     }
+  return runs;
+}
+
+int command_compare(const char *tap_path, const char *scene_path, int list_limit) {
+  std::vector<std::uint8_t> tap;
+  std::vector<TapFileRecord> records;
+  std::vector<FrameSnapshot> frames;
+  std::string error;
+  if (!read_tap_file(tap_path, tap, records, error) || !load_scene(scene_path, frames, error)) {
+    std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+    return 2;
+  }
+  std::uint64_t untied = 0;
+  const std::map<std::uint64_t, Job> jobs = tie_jobs(frames, records, untied);
+  std::map<ItemId, std::pair<const Job *, std::size_t>> job_of;
+  for (const auto &[id, job] : jobs)
+    for (std::size_t i = 0; i < job.items.size(); ++i)
+      job_of[{job.items[i].frame, job.items[i].draw, job.items[i].item}] = {&job, i};
+
+  std::map<std::string, ConstantStats> constant_stats;
+  std::uint64_t carried_channels = 0;
+  const std::map<ItemId, Run> runs = run_reference(frames, constant_stats, carried_channels);
 
   // Pass 2: the tap.
   Fields all, polygon_fields;
@@ -526,6 +551,215 @@ int command_compare(const char *tap_path, const char *scene_path, int list_limit
   return causes.empty() && not_compared.empty() && polygon_mismatch == 0 && items != 0 ? 0 : 1;
 }
 
+#ifdef GT4_COREGS3_COURSE_GPU
+
+// ---- The same items on a graphics card (step 2) ----------------------------------------------------------------------
+
+using gt4::hw::coregs3::CourseCheck;
+using gt4::hw::coregs3::CourseGpu;
+using gt4::hw::coregs3::CourseShader;
+
+unsigned long long number(std::uint64_t value) { return value; }
+
+bool open_device(std::size_t device, CourseGpu &gpu) {
+  std::string error;
+  const std::vector<std::string> names = CourseGpu::Devices(error);
+  for (std::size_t i = 0; i < names.size(); ++i) std::printf("%s device %zu: %s\n", i == device ? "*" : " ", i, names[i].c_str());
+  if (!gpu.Create(device, error)) {
+    std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+    return false;
+  }
+  std::printf("%s\n", gpu.FloatControls().c_str());
+  return true;
+}
+
+// Equal and different vertices per field. Returns true when nothing differs.
+bool print_check(const char *name, const CourseCheck &check) {
+  const course::GpuCourseFields &f = check.fields;
+  std::printf("\n%-12s %8s %8s\n", name, "equal", "differ");
+  const auto row = [&](const char *field, std::uint64_t equal, std::uint64_t of) {
+    std::printf("%-12s %8llu %8llu\n", field, number(equal), number(of - equal));
+  };
+  row("X", f.x, f.vertices);
+  row("Y", f.y, f.vertices);
+  row("Z", f.z, f.vertices);
+  row("fog", f.fog, f.vertices);
+  row("ADC", f.adc, f.vertices);
+  row("RGBA", f.rgba, f.vertices);
+  row("S", f.s, f.vertices);
+  row("T", f.t, f.vertices);
+  row("Q", f.q, f.vertices);
+  row("cull reason", f.cull, f.vertices);
+  row("vertices", f.exact_vertices, f.vertices);
+  row("index lists", f.index_lists, f.items);
+  row("clip marks", f.clip_marks, f.items);
+  row("items", f.exact_items, f.items);
+  std::printf("drawn triangles %llu, triangles left to the CPU clipper %llu in %llu items\n", number(f.triangles), number(f.clipped),
+              number(f.clip_items));
+  if (!check.first_difference.empty()) std::printf("first difference: %s\n", check.first_difference.c_str());
+  return f.exact() && f.items != 0;
+}
+
+std::vector<CourseShader> shaders_of(const CourseGpu &gpu) {
+  if (gpu.FloatUnitExact()) return {CourseShader::float_unit, CourseShader::integer};
+  std::printf("the float-unit shader is not run: the device does not declare the rounding it needs\n");
+  return {CourseShader::integer};
+}
+
+// What a CPU could decide before the graphics card runs: can any triangle of the item reach the clipper? Not when the eight
+// corners of the item's box are all inside the guard band, nor when they are all beyond the same frustum plane, because every
+// vertex is then too. The margin is far above single rounding.
+bool may_clip(const Run &run) {
+  if (run.stub.output < CourseOutput::clip_two_sided) return false;
+  double low[3], high[3];
+  for (std::size_t v = 0; v < run.vertices.size(); ++v) {
+    course::CourseVertexInput vertex = run.vertices[v];
+    if (run.stub.dispatches_itop) course::convert_course_input(vertex);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+      const double value = value_of(vertex.position[axis]);
+      low[axis] = v == 0 ? value : std::min(low[axis], value);
+      high[axis] = v == 0 ? value : std::max(high[axis], value);
+    }
+  }
+  bool inside = true;
+  unsigned beyond = 0x3Fu;  // planes every corner so far is beyond, against |w| as CLIP does
+  for (unsigned corner = 0; corner < 8; ++corner) {
+    double clip[4], size = 0;
+    for (std::size_t lane = 0; lane < 4; ++lane) {
+      clip[lane] = value_of(run.constants.column[3][lane]);
+      size = std::max(size, std::fabs(clip[lane]));
+      for (std::size_t axis = 0; axis < 3; ++axis) {
+        const double term = value_of(run.constants.column[axis][lane]) * ((corner >> axis) & 1u ? high[axis] : low[axis]);
+        clip[lane] += term;
+        size = std::max(size, std::fabs(term));
+      }
+    }
+    const double margin = 1.0e-5 * size, guarded_w = clip[3] * value_of(run.constants.guard[3]) - margin;
+    for (std::size_t lane = 0; lane < 3; ++lane) {
+      inside = inside && std::fabs(clip[lane] * value_of(run.constants.guard[lane])) <= guarded_w;
+      if (!(clip[lane] > std::fabs(clip[3]) + margin)) beyond &= ~(1u << (2 * lane));
+      if (!(clip[lane] < -std::fabs(clip[3]) - margin)) beyond &= ~(2u << (2 * lane));
+    }
+  }
+  return !inside && beyond == 0;
+}
+
+int command_gpu(const char *tap_path, const char *scene_path, std::size_t device, bool cost) {
+  std::vector<std::uint8_t> tap;
+  std::vector<TapFileRecord> records;
+  std::vector<FrameSnapshot> frames;
+  std::string error;
+  // The tap is not needed for the numbers; `compare` ties the reference to it. Reading it here keeps the pair together.
+  if (!read_tap_file(tap_path, tap, records, error) || !load_scene(scene_path, frames, error)) {
+    std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+    return 2;
+  }
+  std::map<std::string, ConstantStats> constant_stats;
+  std::uint64_t carried_channels = 0;
+  const std::map<ItemId, Run> runs = run_reference(frames, constant_stats, carried_channels);
+  CourseGpu gpu;
+  if (!open_device(device, gpu)) return 2;
+
+  std::uint64_t items = 0, course_items = 0, course_vertices = 0, course_drawn = 0, state_packets = 0, flat = 0, may = 0, missed = 0,
+                clip_loop = 0, outside_window = 0;
+  for (const auto &[id, run] : runs) {
+    if (!run.track || !run.ran) continue;
+    items += 1;
+    state_packets += run.stub.kicks_state ? 1 : 0;
+    flat += ((run.tag[1] >> 18) & 1u) == 0 ? 1 : 0;  // PRIM.IIP of the item's tag
+    if (std::strcmp(pass_name(frames[id[0]].draws[id[1]].pass), "course") == 0) {
+      course_items += 1;
+      course_vertices += run.vertices.size();
+      for (std::size_t v = 2; v < run.result.strip.size(); ++v) course_drawn += run.result.strip[v].adc() ? 0 : 1;
+    }
+    bool clipped = false;
+    for (std::size_t v = 0; v < run.result.strip.size(); ++v) {
+      clipped = clipped || run.result.strip[v].cull == course::CourseCull::clipped;
+      if (v < 2 || run.result.strip[v].adc()) continue;
+      bool outside = false;
+      for (std::size_t corner = v - 2; corner <= v; ++corner)
+        outside = outside || (run.result.strip[corner].xyzf[0] >> 16) != 0 || (run.result.strip[corner].xyzf[1] >> 16) != 0;
+      outside_window += outside ? 1 : 0;
+    }
+    clip_loop += run.stub.output >= CourseOutput::clip_two_sided ? 1 : 0;
+    const bool flagged = may_clip(run);
+    may += flagged ? 1 : 0;
+    missed += clipped && !flagged ? 1 : 0;
+  }
+  std::printf("%zu frames, %llu items; course pass %llu items, %llu vertices, %llu drawn triangles\n", frames.size(), number(items),
+              number(course_items), number(course_vertices), number(course_drawn));
+  std::printf("items that kick a state packet %llu, flat-shaded items %llu, drawn triangles with a vertex outside the 4096-pixel window %llu\n",
+              number(state_packets), number(flat), number(outside_window));
+  std::printf("clip loops %llu items; a box test sends %llu to the CPU and misses %llu that need it\n", number(clip_loop), number(may),
+              number(missed));
+
+  if (!cost) {
+    bool exact = missed == 0;
+    for (const CourseShader shader : shaders_of(gpu)) {
+      CourseCheck check(gpu, shader);
+      for (const auto &[id, run] : runs) {
+        if (!run.track) continue;
+        if (!run.ran || !check.Add(run.constants, run.stub, run.vertices, run.strips, 0, error)) {
+          std::fprintf(stderr, "gt4_coregs3_course: an item did not run: %s\n", (run.ran ? error : run.refusal).c_str());
+          return 1;
+        }
+      }
+      if (!check.Finish(error)) {
+        std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+        return 2;
+      }
+      exact = print_check(gt4::hw::coregs3::course_shader_name(shader), check) && exact;
+    }
+    return exact ? 0 : 1;
+  }
+
+  // The cost: each frame's items in one dispatch, repeated. The first repetitions wake the card up and are left out.
+  std::printf("\n%-12s %6s %7s %9s %10s %10s %10s %10s %10s\n", "shader", "frame", "items", "vertices", "in KiB", "out KiB", "median ms",
+              "min ms", "p95 ms");
+  for (const CourseShader shader : shaders_of(gpu))
+    for (std::size_t f = 0; f < frames.size(); ++f) {
+      course::GpuCourseBatch batch;
+      for (const auto &[id, run] : runs)
+        if (id[0] == f && run.ran && !batch.append(run.constants, run.stub, run.vertices, run.strips, 0, error)) return 2;
+      course::GpuCourseOutput output;
+      gt4::hw::coregs3::CourseTiming timing;
+      if (!gpu.Run(batch, shader, output, error, 1500, &timing)) {
+        std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+        return 2;
+      }
+      std::vector<double> ms(timing.dispatch_ms.begin() + 500, timing.dispatch_ms.end());
+      std::sort(ms.begin(), ms.end());
+      std::printf("%-12s %6zu %7zu %9zu %10.1f %10.1f %10.4f %10.4f %10.4f\n", gt4::hw::coregs3::course_shader_name(shader), f,
+                  batch.items.size(), batch.vertices.size(), static_cast<double>(timing.input_bytes) / 1024.0,
+                  static_cast<double>(timing.output_bytes) / 1024.0, ms[ms.size() / 2], ms.front(), ms[ms.size() * 95 / 100]);
+    }
+  return 0;
+}
+
+int command_gpu_random(std::uint32_t items, std::size_t device, std::uint32_t seed) {
+  CourseGpu gpu;
+  if (!open_device(device, gpu)) return 2;
+  bool exact = true;
+  for (const CourseShader shader : shaders_of(gpu)) {
+    CourseCheck check(gpu, shader);
+    std::mt19937 random(seed);
+    std::string error;
+    bool ok = true;
+    for (std::uint32_t n = 0; n < items && ok; ++n) {
+      const course::RandomCourseItem item = course::random_course_item(n, random);
+      ok = check.Add(item.constants, item.stub, item.vertices, item.strips, item.xy_offset, error);
+    }
+    if (!ok || !check.Finish(error)) {
+      std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+      return 2;
+    }
+    exact = print_check(gt4::hw::coregs3::course_shader_name(shader), check) && exact;
+  }
+  return exact ? 0 : 1;
+}
+
+#endif  // GT4_COREGS3_COURSE_GPU
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -534,6 +768,20 @@ int main(int argc, char **argv) {
     if (argc >= 6 && std::strcmp(argv[4], "--list") == 0) list_limit = std::atoi(argv[5]);
     return command_compare(argv[2], argv[3], list_limit);
   }
-  std::fprintf(stderr, "usage: gt4_coregs3_course compare <tap.gt4tap> <capture.gt4scene> [--list <n>]\n");
+#ifdef GT4_COREGS3_COURSE_GPU
+  const auto option = [&](const char *name, unsigned long otherwise) {
+    for (int i = 2; i + 1 < argc; ++i)
+      if (std::strcmp(argv[i], name) == 0) return std::strtoul(argv[i + 1], nullptr, 10);
+    return otherwise;
+  };
+  if (argc >= 4 && (std::strcmp(argv[1], "gpu") == 0 || std::strcmp(argv[1], "gpu-cost") == 0))
+    return command_gpu(argv[2], argv[3], option("--device", 0), std::strcmp(argv[1], "gpu-cost") == 0);
+  if (argc >= 3 && std::strcmp(argv[1], "gpu-random") == 0)
+    return command_gpu_random(static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)), option("--device", 0),
+                              static_cast<std::uint32_t>(option("--seed", 90)));
+#endif
+  std::fprintf(stderr, "usage: gt4_coregs3_course compare <tap.gt4tap> <capture.gt4scene> [--list <n>]\n"
+                       "       gt4_coregs3_course gpu|gpu-cost <tap.gt4tap> <capture.gt4scene> [--device <n>]\n"
+                       "       gt4_coregs3_course gpu-random <items> [--device <n>] [--seed <n>]\n");
   return 2;
 }
