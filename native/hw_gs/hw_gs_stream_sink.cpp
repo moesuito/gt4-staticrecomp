@@ -1018,7 +1018,8 @@ private:
         }
       }
       const auto kind = static_cast<mtvu::RecordKind>(record.kind);
-      if (record.job != job || (kind != mtvu::RecordKind::Gif && kind != mtvu::RecordKind::JobDone)) {
+      const bool course = kind == mtvu::RecordKind::Course;  // TASK-090: a track item in the place of its GIF packet
+      if (record.job != job || (kind != mtvu::RecordKind::Gif && kind != mtvu::RecordKind::JobDone && !course)) {
         std::fprintf(stderr, "[hw] IN-461: VU1 output record kind %u of job %llu while executing job %llu; stopping\n",
                      static_cast<unsigned>(record.kind), static_cast<unsigned long long>(record.job),
                      static_cast<unsigned long long>(job));
@@ -1031,7 +1032,8 @@ private:
       }
       {
         std::lock_guard<std::mutex> backendLock(backendMutex_);
-        gif_now(record.path, bytes, record.bytes);
+        if (course) backend().course_item(bytes, record.bytes);
+        else gif_now(record.path, bytes, record.bytes);
       }
       add(g_transport.mtvu_records, 1);
       mtvuOutput_->release();

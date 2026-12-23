@@ -51,7 +51,11 @@ class WorkerEnd {
   // Blocks until one whole logical record arrived (chunks are reassembled).
   void receive(RecordHeader &header, std::vector<std::uint8_t> &payload);
 
-  void emit_gif(std::uint8_t path, std::uint64_t job, const std::uint8_t *data, std::size_t bytes);
+  void emit_gif(std::uint8_t path, std::uint64_t job, const std::uint8_t *data, std::size_t bytes) {
+    emit(RecordKind::Gif, path, job, data, bytes);
+  }
+  // TASK-090: one course record (coregs3_course_item.hpp). Only a GS consumer that reads the output ring itself knows it.
+  void emit_course(std::uint64_t job, const std::uint8_t *data, std::size_t bytes) { emit(RecordKind::Course, 1, job, data, bytes); }
   void emit_job_done(std::uint64_t job);
 
   // IN-522: the worker is about to wait for something other than input. Who reads the output may sleep behind quiet publishes,
@@ -70,6 +74,7 @@ class WorkerEnd {
   bool quiet_pending_ = false;
   std::vector<std::uint8_t> chunk_;  // receive(): kept between records, so a record does not allocate its buffer
 
+  void emit(RecordKind kind, std::uint8_t path, std::uint64_t job, const std::uint8_t *data, std::size_t bytes);
   void progress(bool wake);  // rings the output bell, loudly (wakes a sleeper) or quietly
 };
 

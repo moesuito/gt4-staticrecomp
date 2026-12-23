@@ -212,6 +212,10 @@ struct BatchTranslation {
     std::vector<uint32_t> texels;
     std::vector<gpu::GpuVertex> vertices;
     std::vector<gpu::GpuDraw> draws;
+    // TASK-090: runs of the batch's course items (Batch::course), each drawn after the first `drawsBefore` entries of `draws`.
+    // courseScissor is their part of the draw scissor, with the slack every primitive gets at scale.
+    std::vector<gpu::CourseRun> courseRuns;
+    PixelRect courseScissor;
 };
 
 // Translates one batch against the SLM and the CLUT. Counts into  as the draw path does.
@@ -295,6 +299,8 @@ public:
 
     // GIF packets for path 1..3 (16-byte qwords). Path 0 and bad sizes are rejected.
     bool GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::size_t byteCount);
+    // TASK-090 course cutover: a track item of VU1 in the place of its GIF packet (CORE2 only; false otherwise).
+    bool CourseItem(const std::uint8_t *bytes, std::size_t byteCount);
     // TASK-090 pass textures: the K7 pass-begin / K1 draw SLM snapshots, forwarded to the CoreGS 2.0 renderer in
     // CoreGS 2.0's own terms; a no-op on the legacy CoreGS 1.1 path. Called in GS stream order
     // (native/coregs3/coregs3_vram.hpp).

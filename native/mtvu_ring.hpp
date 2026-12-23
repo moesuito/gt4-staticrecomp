@@ -31,6 +31,7 @@ enum class RecordKind : std::uint16_t {
   VifBatch = 6,   // TASK-084: EE -> worker: u32 count, then per packet a u32 qwc and qwc*16 bytes, one job
   Gif = 16,       // worker -> EE: GIF bytes for path `path`, in emission order
   JobDone = 17,   // worker -> EE: the last output of `job`
+  Course = 18,    // TASK-090: worker -> GS worker (direct intake only): a track item in the place of its GIF packet
 };
 
 // Fixed 16-byte header; the layout is part of the on-ring format (checked by static_assert).

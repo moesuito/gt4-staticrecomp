@@ -239,6 +239,7 @@ void FrontEnd::StripVertices(const StripVertex* vertices, size_t count) {
     // registers it leaves); the ones between only count, as Kick would count them.
     const bool skipRuns =
         options_.fastPaths && static_cast<PrimType>(registers_.EffectivePrim() & 7u) == PrimType::TriangleStrip;
+    if (count != 0) courseLatch_ &= kLatchQueue;  // every vertex brings its own ST, RGBAQ and fog
     for (size_t i = 0; i < count; ++i) {
         st_ = vertices[i].st;  // WriteRegister(ST) and WriteRegister(RGBAQ) only store these
         rgbaq_ = vertices[i].rgbaq;
@@ -261,19 +262,23 @@ void FrontEnd::WriteRegister(uint8_t address, uint64_t data) {
         case reg::kPrim:
             registers_.Write(address, data, counters_);
             queue_.clear();  // a PRIM write discards a partial primitive
+            courseLatch_ &= static_cast<uint8_t>(~kLatchQueue);
             flushDecisionStale_ = true;
             return;
         case reg::kRgbaq:
             rgbaq_ = data;
+            courseLatch_ &= static_cast<uint8_t>(~kLatchRgbaq);
             return;
         case reg::kSt:
             st_ = data;
+            courseLatch_ &= static_cast<uint8_t>(~kLatchSt);
             return;
         case reg::kUv:
             uv_ = data;
             return;
         case reg::kFog:
             fog_ = static_cast<uint8_t>(BitRange(data, 56, 63));
+            courseLatch_ &= static_cast<uint8_t>(~kLatchFog);
             return;
         case reg::kTexflush: {
             bool texDirty = false;
@@ -456,7 +461,7 @@ void FrontEnd::BeginPaletteSegment() {
 //  - no auto-flush (chapter 02.6) can split the batch, so no split point depends on the earlier segments;
 //  - the CLUT unit copies its entries (the copy is meaningful), the segment count stays bounded, and the renderer agrees.
 bool FrontEnd::PaletteSegmentAllowed(const clut::Tex0Write& write, uint32_t contextIndex) const {
-    if (!paletteSegmentHook_ || batch_.Empty() || !clut_.CopiesData()) {
+    if (!paletteSegmentHook_ || batch_.Empty() || !batch_.course.Empty() || !clut_.CopiesData()) {
         return false;
     }
     const ContextRegs& snapCtx = batch_.state.ctx;
@@ -536,6 +541,7 @@ bool FrontEnd::TextureMeetsBatchBuffers() const {
 void FrontEnd::Kick(const GifKick& kick) {
     const uint64_t prim = registers_.EffectivePrim();
     const uint32_t typeBits = static_cast<uint32_t>(prim & 7u);
+    if (courseLatch_ != 0) RebuildCourseLatch();
     if (kick.hasFog) {
         fog_ = kick.fog;
     }
@@ -600,7 +606,9 @@ void FrontEnd::Kick(const GifKick& kick) {
         const uint32_t limit = batch_.cls == PrimClass::Sprite     ? kLimitSprite
                                : batch_.cls == PrimClass::Triangle ? kLimitTriangle
                                                                    : kLimitPointLine;
-        if (batch_.vertices.size() >= limit) {
+        if (batch_.vertices.size() + 3u * batch_.course.data.vertices.size() >= limit && !batch_.course.Empty()) {
+            FlushBatch(FlushReason::Capacity);
+        } else if (batch_.vertices.size() >= limit) {
             // TASK-168: with palette segments the limit counts from the last segment's start, where the CLUT-load
             // flush would have started a batch: what came before it is emitted, and only a full segment flushes.
             if (batch_.paletteSegments.size() > 1u) {
@@ -1137,6 +1145,7 @@ void FrontEnd::EmitBatch(Batch& batch, FlushReason reason) {
         counters_.Add(Counter::BatchesDiscarded);
         return;
     }
+    if (!batch.course.Empty()) SettleCourseDepths(batch);  // TASK-090
     // TASK-168: a segment opened by a load after the last primitive has no primitive: dropped.
     if (!batch.paletteSegments.empty() && batch.paletteSegments.back().firstPrim >= batch.prims.size()) {
         batch.paletteSegments.pop_back();
@@ -1163,7 +1172,8 @@ void FrontEnd::EmitBatch(Batch& batch, FlushReason reason) {
                                        ? batch.paletteSegments[segment + 1u].firstVertex
                                        : static_cast<uint32_t>(batch.vertices.size());
         bool constantZ = true;
-        for (uint32_t index = firstVertex; index < endVertex; ++index) {
+        if (!batch.course.Empty()) constantZ = false;  // SettleCourseDepths expanded a batch of one depth
+        for (uint32_t index = firstVertex; constantZ && index < endVertex; ++index) {
             if (batch.vertices[index].z != batch.vertices[firstVertex].z) {
                 constantZ = false;
                 break;
@@ -1213,6 +1223,8 @@ void FrontEnd::RecycleStorage(Batch& batch, Batch& used) {
     used.vertices.clear();
     used.prims.clear();
     used.paletteSegments.clear();
+    used.course.Clear();
+    std::swap(batch.course, used.course);
     batch.vertices.swap(used.vertices);
     batch.prims.swap(used.prims);
     batch.paletteSegments.swap(used.paletteSegments);
@@ -1286,8 +1298,289 @@ void FrontEnd::ResetGs() {
     st_ = 0;
     uv_ = 0;
     fog_ = 0;
+    courseLatch_ = 0;
     flushing_ = false;
     inTransferHook_ = false;
+}
+
+// ---- TASK-090 course cutover: items of VU1's track program without their vertices -----------------------------------
+
+namespace {
+gt4::coregs3::course::CourseWindow WindowOf(const gt4::coregs3::course::GpuCourseItem& item) {
+    gt4::coregs3::course::CourseWindow window;
+    window.offset_x = static_cast<int32_t>(item.xy_offset & 0xFFFFu);
+    window.offset_y = static_cast<int32_t>(item.xy_offset >> 16);
+    window.x0 = static_cast<int32_t>(item.scissor_x & 0xFFFFu);
+    window.x1 = static_cast<int32_t>(item.scissor_x >> 16);
+    window.y0 = static_cast<int32_t>(item.scissor_y & 0xFFFFu);
+    window.y1 = static_cast<int32_t>(item.scissor_y >> 16);
+    window.cull_uncovered = (item.flags & gt4::coregs3::course::kCullUncovered) != 0u;
+    return window;
+}
+}  // namespace
+
+const char* CourseExpansionName(CourseExpansion why) {
+    switch (why) {
+        case CourseExpansion::None: return "graphics card";
+        case CourseExpansion::FlatShading: return "flat shading";
+        case CourseExpansion::Coordinates: return "UV addressing";
+        case CourseExpansion::Texture: return "direct-colour texture";
+        case CourseExpansion::Autoflush: return "autoflush";
+        case CourseExpansion::PaletteSegments: return "palette segments";
+        case CourseExpansion::ConstantDepth: return "constant depth";
+        default: return "?";
+    }
+}
+
+// The registers of the batch decide what the CPU must know about its vertices.
+CourseExpansion FrontEnd::CourseExpansionNeeded(uint64_t prim, const ContextRegs& ctx) const {
+    if (!Bit(prim, primbit::kIip)) return CourseExpansion::FlatShading;
+    if (Tme(prim)) {
+        if (Fst(prim)) return CourseExpansion::Coordinates;
+        if (!IsIndexedPsm(tex0::Psm(ctx.tex0))) return CourseExpansion::Texture;
+        if (options_.autoflush == AutoflushMode::All) return CourseExpansion::Autoflush;
+    }
+    if (!batch_.paletteSegments.empty()) return CourseExpansion::PaletteSegments;
+    return CourseExpansion::None;
+}
+
+bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
+                          const gt4::coregs3::course::GpuCourseInput* vertices) {
+    namespace course = gt4::coregs3::course;
+    if (courseReference_.run == nullptr || record.vertex_count < 3u || record.vertex_count > course::kMaxItemVertices ||
+        parser_.Busy(1)) {
+        return false;
+    }
+    ++courseCounters_.items;
+    courseCounters_.vertices += record.vertex_count;
+    // As GifParser::ReadTag for a tag with PRE.
+    WriteRegister(reg::kPrim, record.prim);
+    const uint64_t prim = registers_.EffectivePrim();
+    const uint32_t contextIndex = static_cast<uint32_t>((prim >> primbit::kCtxt) & 1u);
+    const ContextRegs& ctx = registers_.Context(contextIndex);
+    const CourseExpansion why = CourseExpansionNeeded(prim, ctx);
+    if (why != CourseExpansion::None) {
+        ++courseCounters_.expandedItems[static_cast<size_t>(why)];
+        courseCounters_.expandedVertices[static_cast<size_t>(why)] += record.vertex_count;
+        return ExpandCourseRecord(record, vertices);
+    }
+    parser_.NoteCoursePacket(record.vertex_count);
+    counters_.Add(Counter::Vertices, record.vertex_count);
+    courseLast_.record = record;
+    std::copy(vertices, vertices + record.vertex_count, courseLast_.vertices.begin());
+    courseLatch_ = kLatchSt | kLatchRgbaq | kLatchFog | kLatchQueue;
+    // As Kick does for every vertex: a class or XYOFFSET change ends the batch even when nothing is drawn.
+    const auto endBatch = [&] {
+        if (const std::optional<FlushReason> reason = DecideFlush()) FlushBatch(*reason);
+    };
+    if (!batch_.Empty() && (batch_.cls != PrimClass::Triangle || Dirty(registers_.Context(batch_.state.contextIndex).xyoffset,
+                                                                      batch_.state.ctx.xyoffset, kXyoffsetMask))) {
+        endBatch();
+    }
+    if (record.draws_nothing != 0) return true;
+
+    const PixelRect scissor{static_cast<int32_t>(BitRange(ctx.scissor, 0, 10)), static_cast<int32_t>(BitRange(ctx.scissor, 32, 42)),
+                            static_cast<int32_t>(BitRange(ctx.scissor, 16, 26)), static_cast<int32_t>(BitRange(ctx.scissor, 48, 58))};
+    const int32_t offsetX = static_cast<int32_t>(BitRange(ctx.xyoffset, 0, 15));
+    const int32_t offsetY = static_cast<int32_t>(BitRange(ctx.xyoffset, 32, 47));
+    const PixelRect box{(record.box[0] - offsetX) >> 4, (record.box[1] - offsetY) >> 4, (record.box[2] - offsetX) >> 4,
+                        (record.box[3] - offsetY) >> 4};
+    const PixelRect rect = scissor.Empty() ? PixelRect{} : IntersectRects(box, scissor);
+    course::GpuCourseItem item;
+    item.vertex_count = record.vertex_count;
+    item.program = record.output | 8u;  // float input
+    item.strip_start = record.strip_start;
+    item.xy_offset = static_cast<uint32_t>(offsetX) | static_cast<uint32_t>(offsetY) << 16;
+    item.scissor_x = static_cast<uint32_t>(scissor.x0) | static_cast<uint32_t>(scissor.x1) << 16;
+    item.scissor_y = static_cast<uint32_t>(scissor.y0) | static_cast<uint32_t>(scissor.y1) << 16;
+    item.flags = course::kFrontEndCull | (options_.cullUncovered ? course::kCullUncovered : 0u);
+
+    // Where a batch would end or begin, the CPU follows the item up to its first drawn triangle: a batch ends at a vertex
+    // without ADC and begins with a primitive that is drawn, and which primitives share a batch decides the rounding of
+    // SettleCourseDepths. Inside a batch nothing has to be known.
+    const bool changed = !batch_.Empty() && DecideFlush().has_value();
+    if (!changed) flushDecisionStale_ = batch_.Empty();
+    course::CourseDepths depths;
+    if (changed || batch_.Empty()) {
+        courseReference_.scanDepths(record.constants, item, vertices, WindowOf(item), depths);
+        if (changed && depths.closes) endBatch();
+        if (!depths.any || !scissorWritten_) {
+            ++courseCounters_.offScreen;
+            return true;
+        }
+    }
+    if (rect.Empty()) {
+        ++courseCounters_.offScreen;
+        return true;
+    }
+    if (batch_.Empty()) {
+        TakeSnapshot(contextIndex);
+        batch_.course.depths = depths;
+        batch_.course.scanned = 1;
+    }
+    course::GpuCourseBatch& data = batch_.course.data;
+    if (data.constants.empty() || !(data.constants.back() == record.constants)) data.constants.push_back(record.constants);
+    item.first_vertex = static_cast<uint32_t>(data.vertices.size());
+    item.constants = static_cast<uint32_t>(data.constants.size() - 1u);
+    item.first_index = data.index_places;
+    data.items.push_back(item);
+    data.index_places += 3u * (record.vertex_count - 2u);
+    data.vertices.insert(data.vertices.end(), vertices, vertices + record.vertex_count);
+    batch_.course.primsBefore.push_back(static_cast<uint32_t>(batch_.prims.size()));
+    batch_.course.rect = UnionRects(batch_.course.rect, rect);
+    batch_.drawRect = UnionRects(batch_.drawRect, rect);
+    if (batch_.vertices.size() + 3u * data.vertices.size() >= kLimitTriangle) {
+        FlushBatch(FlushReason::Capacity);
+    }
+    return true;
+}
+
+// The item as the GIF packet VU1 would have kicked, through the ordinary parser.
+bool FrontEnd::ExpandCourseRecord(const gt4::coregs3::course::CourseRecord& record,
+                                  const gt4::coregs3::course::GpuCourseInput* vertices) {
+    std::string error;
+    if (!courseReference_.run(record, vertices, courseResult_, error) || !courseResult_.polygons.empty()) return false;
+    coursePacket_.clear();
+    const uint64_t strip = record.vertex_count;
+    coursePacket_.push_back(Qword{strip | 0x8000u | (uint64_t{1} << 46) | (static_cast<uint64_t>(record.prim & 0x7FFu) << 47) |
+                                      (uint64_t{3} << 60),
+                                  0x412u});
+    const auto pack = [](const gt4::coregs3::course::Qword& q) {
+        return Qword{q[0] | static_cast<uint64_t>(q[1]) << 32, q[2] | static_cast<uint64_t>(q[3]) << 32};
+    };
+    for (const gt4::coregs3::course::CourseVertex& vertex : courseResult_.strip) {
+        coursePacket_.push_back(pack(vertex.stq));
+        coursePacket_.push_back(pack(vertex.rgba));
+        coursePacket_.push_back(pack(vertex.xyzf));
+    }
+    parser_.Transfer(1, coursePacket_.data(), coursePacket_.size(), *this);
+    return true;
+}
+
+// Something reads what the last course item left behind: its last two vertices and the registers of the last one.
+void FrontEnd::RebuildCourseLatch() {
+    const uint8_t pending = courseLatch_;
+    courseLatch_ = 0;
+    ++courseCounters_.latchesRebuilt;
+    std::string error;
+    if (!courseReference_.run(courseLast_.record, courseLast_.vertices.data(), courseResult_, error)) return;
+    const uint64_t st = st_, rgbaq = rgbaq_;
+    const uint8_t fog = fog_;
+    const size_t count = courseResult_.strip.size();
+    const ContextRegs& ctx = registers_.Context(static_cast<uint32_t>((registers_.EffectivePrim() >> primbit::kCtxt) & 1u));
+    for (size_t v = count - 2u; v < count; ++v) {
+        const gt4::coregs3::course::CourseVertex& vertex = courseResult_.strip[v];
+        const uint32_t q = vertex.stq[2] == 0u ? 0x00800000u : vertex.stq[2];  // GifParser::SanitiseStQ
+        st_ = vertex.stq[0] | static_cast<uint64_t>(vertex.stq[1]) << 32;
+        rgbaq_ = (vertex.rgba[0] & 0xFFu) | (vertex.rgba[1] & 0xFFu) << 8 | (vertex.rgba[2] & 0xFFu) << 16 |
+                 static_cast<uint64_t>(vertex.rgba[3] & 0xFFu) << 24 | static_cast<uint64_t>(q) << 32;
+        fog_ = static_cast<uint8_t>(vertex.fog());
+        if ((pending & kLatchQueue) != 0) {
+            GifKick kick;
+            kick.x = vertex.x();
+            kick.y = vertex.y();
+            kick.z = vertex.z();
+            queue_.push_back(MakeVertex(kick, ctx));
+        }
+    }
+    if ((pending & kLatchSt) == 0) st_ = st;
+    if ((pending & kLatchRgbaq) == 0) rgbaq_ = rgbaq;
+    if ((pending & kLatchFog) == 0) fog_ = fog;
+}
+
+// Chapter 02.4 rounds S, T and Q of a textured batch whose Z are all equal, so the CPU has to know that they are not. It
+// normally sees it at the first or second drawn triangle; a batch of one depth is expanded.
+void FrontEnd::SettleCourseDepths(Batch& batch) {
+    ++courseCounters_.batches;
+    if (!batch.prims.empty()) ++courseCounters_.mixedBatches;
+    const uint64_t prim = batch.state.effectivePrim;
+    if (!Tme(prim) || Fst(prim)) return;
+    gt4::coregs3::course::CourseDepths depths = batch.course.depths;
+    if (depths.varies) return;
+    for (const Vertex& vertex : batch.vertices) {
+        if (!depths.any) depths.first = vertex.z;
+        depths.any = true;
+        if (vertex.z != depths.first) return;
+    }
+    const gt4::coregs3::course::GpuCourseBatch& data = batch.course.data;
+    for (size_t i = batch.course.scanned; i < data.items.size(); ++i) {
+        const gt4::coregs3::course::GpuCourseItem& item = data.items[i];
+        courseReference_.scanDepths(data.constants[item.constants], item, &data.vertices[item.first_vertex], WindowOf(item), depths);
+        if (depths.varies) return;
+    }
+    if (depths.any) ExpandCourseBatch(batch);
+}
+
+// The batch with its course items as ordinary primitives, in their places.
+void FrontEnd::ExpandCourseBatch(Batch& batch) {
+    namespace course = gt4::coregs3::course;
+    const course::GpuCourseBatch& data = batch.course.data;
+    std::vector<Vertex> vertices;
+    std::vector<PrimRecord> prims;
+    PixelRect drawRect;
+    size_t next = 0;
+    const auto copyPrims = [&](size_t end) {
+        for (; next < end; ++next) {
+            PrimRecord record = batch.prims[next];
+            const auto from = batch.vertices.begin() + record.first;
+            record.first = static_cast<uint32_t>(vertices.size());
+            vertices.insert(vertices.end(), from, from + record.count);
+            prims.push_back(record);
+            drawRect = UnionRects(drawRect, record.rect);
+        }
+    };
+    const PrimType type = static_cast<PrimType>(batch.state.effectivePrim & 7u);
+    for (size_t i = 0; i < data.items.size(); ++i) {
+        copyPrims(batch.course.primsBefore[i]);
+        const course::GpuCourseItem& item = data.items[i];
+        course::CourseRecord record;
+        record.constants = data.constants[item.constants];
+        record.vertex_count = item.vertex_count;
+        record.output = item.program & 7u;
+        record.strip_start = item.strip_start;
+        std::string error;
+        if (!courseReference_.run(record, &data.vertices[item.first_vertex], courseResult_, error)) continue;
+        ++courseCounters_.expandedItems[static_cast<size_t>(CourseExpansion::ConstantDepth)];
+        courseCounters_.expandedVertices[static_cast<size_t>(CourseExpansion::ConstantDepth)] += item.vertex_count;
+        const course::CourseWindow window = WindowOf(item);
+        for (size_t v = 2; v < courseResult_.strip.size(); ++v) {
+            const course::CourseVertex* corner = &courseResult_.strip[v - 2];
+            if (corner[2].adc()) continue;
+            const uint32_t x[3] = {corner[0].x(), corner[1].x(), corner[2].x()};
+            const uint32_t y[3] = {corner[0].y(), corner[1].y(), corner[2].y()};
+            course::CourseRect rect;
+            if (!course::front_end_draws(window, x, y, rect)) continue;
+            PrimRecord triangle;
+            triangle.type = type;
+            triangle.first = static_cast<uint32_t>(vertices.size());
+            triangle.count = 3;
+            triangle.rect = PixelRect{rect.x0, rect.y0, rect.x1, rect.y1};
+            for (uint32_t k = 0; k < 3; ++k) {
+                Vertex vertex;
+                vertex.x4 = static_cast<int32_t>(x[k]) - window.offset_x;
+                vertex.y4 = static_cast<int32_t>(y[k]) - window.offset_y;
+                vertex.z = corner[k].z();
+                vertex.r = static_cast<uint8_t>(corner[k].rgba[0]);
+                vertex.g = static_cast<uint8_t>(corner[k].rgba[1]);
+                vertex.b = static_cast<uint8_t>(corner[k].rgba[2]);
+                vertex.a = static_cast<uint8_t>(corner[k].rgba[3]);
+                vertex.fog = static_cast<uint8_t>(corner[k].fog());
+                vertex.s = BitsToFloat(corner[k].stq[0]);
+                vertex.t = BitsToFloat(corner[k].stq[1]);
+                vertex.q = BitsToFloat(corner[k].stq[2] == 0u ? 0x00800000u : corner[k].stq[2]);
+                vertex.u = static_cast<uint32_t>(BitRange(uv_, 0, 13));
+                vertex.v = static_cast<uint32_t>(BitRange(uv_, 16, 29));
+                vertices.push_back(vertex);
+            }
+            prims.push_back(triangle);
+            drawRect = UnionRects(drawRect, triangle.rect);
+        }
+    }
+    copyPrims(batch.prims.size());
+    batch.vertices.swap(vertices);
+    batch.prims.swap(prims);
+    batch.drawRect = drawRect;
+    batch.course.Clear();
 }
 
 }  // namespace hwgs

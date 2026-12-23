@@ -13,6 +13,7 @@
 #include <optional>
 #include <vector>
 
+#include "../../coregs3/coregs3_course_item.hpp"
 #include "hw_batch.hpp"
 #include "hw_clut.hpp"
 #include "hw_gif_parser.hpp"
@@ -66,6 +67,37 @@ public:
     virtual bool OnSync(SyncKind kind, uint32_t id, uint32_t idMask) = 0;
 };
 
+// TASK-090 course cutover: why a course item that reached the front end was expanded on the CPU after all. The batch's registers
+// decide, so VU1 could not know; the result is the ordinary path's, from the CPU reference of the program.
+enum class CourseExpansion : uint8_t {
+    None,           // drawn by the graphics card
+    FlatShading,    // PRMODE took the Gouraud bit away
+    Coordinates,    // PRMODE asks for UV addressing
+    Texture,        // a direct-colour texture may be a drawn target, whose sampled part the CPU must know
+    Autoflush,      // GT4_HW_AUTOFLUSH=all compares every triangle with the texture
+    PaletteSegments,// the pending batch has several palettes
+    ConstantDepth,  // every drawn Z of the batch is equal, so S, T and Q are rounded (chapter 02.4)
+    Count,
+};
+const char* CourseExpansionName(CourseExpansion why);
+
+// The CPU reference of the track program, given by the renderer so that the front end does not link it.
+struct CourseReference {
+    bool (*run)(const gt4::coregs3::course::CourseRecord& record, const gt4::coregs3::course::GpuCourseInput* vertices,
+                gt4::coregs3::course::CourseResult& result, std::string& error) = nullptr;
+    void (*scanDepths)(const gt4::coregs3::course::CourseConstants& constants, const gt4::coregs3::course::GpuCourseItem& item,
+                       const gt4::coregs3::course::GpuCourseInput* vertices, const gt4::coregs3::course::CourseWindow& window,
+                       gt4::coregs3::course::CourseDepths& depths) = nullptr;
+};
+
+struct CourseFrontEndCounters {
+    uint64_t items = 0, vertices = 0;            // received
+    uint64_t offScreen = 0;                      // of those, items that cannot touch the scissor
+    std::array<uint64_t, static_cast<size_t>(CourseExpansion::Count)> expandedItems{}, expandedVertices{};
+    uint64_t batches = 0, mixedBatches = 0;      // emitted batches with course items, and those with ordinary primitives too
+    uint64_t latchesRebuilt = 0;                 // a later packet read a register or the vertex queue a course item left
+};
+
 // Block range in GS local memory (wraps at 16384 blocks).
 struct BlockRange {
     uint32_t begin = 0;
@@ -110,6 +142,12 @@ public:
     uint64_t ClutLoadsKept() const { return clutLoadsKept_; }
     uint64_t SegmentedBatches() const { return segmentedBatches_; }
     uint64_t PaletteSegmentsEmitted() const { return paletteSegmentsEmitted_; }
+
+    // TASK-090 course cutover: one item of VU1's track program in the place of its GIF packet on path 1. False when the record is
+    // damaged or no reference was set.
+    void SetCourseReference(const CourseReference& reference) { courseReference_ = reference; }
+    bool CourseItem(const gt4::coregs3::course::CourseRecord& record, const gt4::coregs3::course::GpuCourseInput* vertices);
+    const CourseFrontEndCounters& CourseCounters() const { return courseCounters_; }
 
     // Feeds whole qwords to a GIF path (1..3).
     void GifTransfer(uint32_t path, const Qword* qwords, size_t count);
@@ -173,6 +211,13 @@ private:
         PixelRect rect;
         bool valid = false;
     };
+
+    CourseExpansion CourseExpansionNeeded(uint64_t prim, const ContextRegs& ctx) const;
+    bool ExpandCourseRecord(const gt4::coregs3::course::CourseRecord& record,
+                            const gt4::coregs3::course::GpuCourseInput* vertices);
+    void RebuildCourseLatch();
+    void SettleCourseDepths(Batch& batch);
+    void ExpandCourseBatch(Batch& batch);
 
     void TakeSnapshot(uint32_t contextIndex);
     Vertex MakeVertex(const GifKick& kick, const ContextRegs& ctx) const;
@@ -263,6 +308,15 @@ private:
         uint64_t overflows_ = 0;
     };
     VertexQueue queue_;
+    // TASK-090: what the last course item left in ST, RGBAQ, FOG and the vertex queue, computed only when something reads it.
+    enum CourseLatch : uint8_t { kLatchSt = 1, kLatchRgbaq = 2, kLatchFog = 4, kLatchQueue = 8 };
+    uint8_t courseLatch_ = 0;
+    gt4::coregs3::course::CourseItemRead courseLast_;
+    CourseReference courseReference_;
+    CourseFrontEndCounters courseCounters_;
+    std::vector<Qword> coursePacket_;
+    gt4::coregs3::course::CourseResult courseResult_;
+
     bool flushDecisionStale_ = true;  // IN-366: registers or the snapshot changed since the last "no flush" decision
 
     uint64_t rgbaq_ = 0;

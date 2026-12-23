@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "../../coregs3/coregs3_course_batch.hpp"
 #include "../writeback/hw_gs_writeback_gpu.hpp"
 
 namespace hwgs::core2 {
@@ -36,6 +37,11 @@ struct DrawBatch {
     gpu::GpuPixelState state;
     const std::vector<gpu::GpuVertex> *vertices = nullptr;
     const std::vector<gpu::GpuDraw> *draws = nullptr;
+    // TASK-090 course cutover: items of VU1's track program that the graphics card transforms, as runs between the entries of
+    // `draws`, and the native rectangle (inclusive) their pixels stay in. Needs PrepareCourse. nullptr: none.
+    const gt4::coregs3::course::GpuCourseBatch *course = nullptr;
+    const std::vector<gpu::CourseRun> *courseRuns = nullptr;
+    std::int32_t courseX0 = 0, courseY0 = 0, courseX1 = -1, courseY1 = -1;
     std::uint32_t zMax = 0xFFFFFFFFu;
     // IN-409: memoryTexture holds CLUT indices; their colours are row `paletteRow` of image `palettes` (-1: none).
     ImageId palettes = kNoImage;
@@ -93,6 +99,12 @@ struct Core2GpuStats {
     std::uint64_t overlayComposes = 0;
     std::uint64_t overlayMerges = 0;
     std::uint64_t overlayMergePixels = 0;
+    // TASK-090 course cutover: items given to the compute stage, the draws that show them, and the stage's own GPU time (also
+    // part of gpuNs).
+    std::uint64_t courseItems = 0;
+    std::uint64_t courseDraws = 0;
+    std::uint64_t courseDispatches = 0;
+    std::uint64_t courseNs = 0;
     std::uint64_t overlayRefusals = 0;  // composites refused (no layer image, or a size mismatch)
     std::uint64_t deinterlaces = 0;
     // TASK-182 R8 (GT4_CORE2_DEINT_FIELD_COMPOSE=1): display merges written straight into the field's deinterlace history
@@ -182,6 +194,9 @@ public:
     // `scale` is the internal scale s; `shift` the 06.3 half-pixel shift factor of the vertex stage.
     bool Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shift, std::string &error);
     bool Ready() const;
+    // TASK-090 course cutover: the compute stage DrawBatch::course needs. False with the reason when this device or this
+    // configuration cannot draw such batches.
+    bool PrepareCourse(std::string &error);
     // IN-507: compiles what the shader cache (GT4_HW_SHADER_CACHE) lacks. Returns at once when it is ready for these shaders,
     // this card and this driver, without calling `progress`; otherwise `progress` gets (done, total), starting at 0. False
     // when there is no cache to prepare. TASK-204: `recorded` receives how many of the compiled variants came from the list

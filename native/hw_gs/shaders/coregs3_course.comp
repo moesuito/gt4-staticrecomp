@@ -9,7 +9,8 @@
 // One workgroup runs one item (at most 64 vertices, one per invocation) in three phases:
 //   1. transform and project the vertex, and share what the neighbours need;
 //   2. decide whether the triangle that ends at the vertex is drawn (ADC), and write the vertex;
-//   3. write the indices of the drawn triangles, packed in their order inside the item, and the item's draw command.
+//   3. inside CoreGS 2.0, leave out what its front end leaves out (kFrontEndCull), then write the indices of the drawn
+//      triangles, packed in their order inside the item, and the item's draw command.
 // A triangle that goes to VU1's clipper is not drawn here: it is marked, and the CPU reference emits its polygon.
 //
 // Why the output is exact on any conformant device:
@@ -48,6 +49,10 @@ struct Item {
     uint strip_start[2];   // one bit per vertex that starts a strip
     uint first_index;      // its (vertex_count - 2) * 3 places in `indices`
     uint xy_offset;        // XYOFFSET in 12.4, x | y << 16, taken from the output position
+    uint scissor_x;        // SCISSOR in pixels, inclusive, x0 | x1 << 16
+    uint scissor_y;        // y0 | y1 << 16
+    uint flags;            // CourseItemFlag
+    uint unused;
 };
 struct InputVertex {
     uint position[3];
@@ -279,11 +284,14 @@ uint vu_to_fixed4(uint bits) {
 // CourseOutput.
 const uint kKeepPositive = 1u, kKeepNegative = 2u, kClipTwoSided = 3u, kClipKeepPositive = 4u, kClipKeepNegative = 5u;
 const uint kFloatInput = 8u;
+// CourseItemFlag.
+const uint kFrontEndCull = 1u, kCullUncovered = 2u;
 // CourseCull.
 const uint kDrawn = 0u, kStripStart = 1u, kOutside = 2u, kClipped = 3u, kFacing = 4u;
 
 shared uint shared_flags[64];     // clip_flags of the position, and those of position * guard six bits higher
 shared uvec2 shared_projected[64];
+shared ivec2 shared_window[64];   // the 16-bit XYZF2 position less XYOFFSET, not wrapped again
 shared uint shared_drawn[2];      // one bit per vertex whose triangle the GS draws
 shared uint shared_clipped[2];    // one bit per vertex whose triangle goes to the clipper
 
@@ -306,6 +314,25 @@ bool faces_away(uint loop, uint vertex, uint in_strip) {
     uvec4 products = vu_multiply(edges.xzxz, edges.wyzw);        // cross_z: a.x * b.y, b.x * a.y
     uint area = vu_subtract(products.xxxx, products.yyyy).x;     // 0x2910, 0x21B8
     return !vu_positive(loop == kKeepNegative ? area ^ kSign : area);
+}
+
+// front_end_draws() of coregs3_course_batch.hpp, FrontEnd::ShouldDraw of CoreGS 2.0: the triangle that ends at `vertex` reaches
+// the rasteriser. Its rectangle is not needed here, only whether it is empty.
+bool front_end_draws(Item item, uint vertex) {
+    ivec2 low_scissor = ivec2(item.scissor_x & 0xFFFFu, item.scissor_y & 0xFFFFu);
+    ivec2 high_scissor = ivec2(item.scissor_x >> 16, item.scissor_y >> 16);
+    if (any(lessThan(high_scissor, low_scissor))) return false;
+    ivec2 a = shared_window[vertex - 2u], b = shared_window[vertex - 1u], c = shared_window[vertex];
+    if (a == b || a == c || b == c) return false;
+    ivec2 low = min(min(a, b), c), high = max(max(a, b), c);
+    if (any(lessThan(high, low_scissor * 16 - 8)) || any(greaterThan(low, high_scissor * 16 + 8))) return false;
+    ivec2 first = (low + 15) >> 4, last = (high - 1) >> 4;
+    if (any(greaterThan(first, last))) {
+        if ((item.flags & kCullUncovered) != 0u) return false;
+        first = low >> 4;
+        last = max(last, first);
+    }
+    return all(lessThanEqual(max(first, low_scissor), min(last, high_scissor)));
 }
 
 // Bits of the two-word vertex masks.
@@ -369,6 +396,7 @@ void main() {
     barrier();
 
     // Phase 2: the cull of run_course_program, and the viewport.
+    bool closes = false;  // the vertex ends a triangle the GS draws
     if (active_vertex) {
         // The strip starts at the highest start bit at or before this vertex.
         uint before_high = vertex >= 32u ? item.strip_start[1] & (bits_below(1u, vertex) | (1u << (vertex - 32u))) : 0u;
@@ -407,7 +435,8 @@ void main() {
         result.s = source.uv[0];
         result.t = source.uv[1];
         result.rgba = source.rgba;
-        result.q = q;
+        // The GIF parser never lets Q = +0 through (GifParser::SanitiseStQ).
+        result.q = q == 0u && (item.flags & kFrontEndCull) != 0u ? kHidden : q;
         result.xy = ((x - item.xy_offset) & 0xFFFFu) | ((y - (item.xy_offset >> 16)) << 16);
         result.z = (z >> 4) & 0xFFFFFFu;
         result.uv = 0u;
@@ -416,14 +445,27 @@ void main() {
 
         // The GS draws the triangle of every vertex without ADC once it holds three.
         uint word = vertex >> 5, bit = 1u << (vertex & 31u);
-        if (adc == 0u && vertex >= 2u) atomicOr(shared_drawn[word], bit);
+        closes = adc == 0u && vertex >= 2u;
+        shared_window[vertex] = ivec2(x & 0xFFFFu, y & 0xFFFFu) - ivec2(item.xy_offset & 0xFFFFu, item.xy_offset >> 16);
         if (cull == kClipped) atomicOr(shared_clipped[word], bit);
     }
+    memoryBarrierShared();
+    barrier();
+    if (closes && ((item.flags & kFrontEndCull) == 0u || front_end_draws(item, vertex)))
+        atomicOr(shared_drawn[vertex >> 5], 1u << (vertex & 31u));
     memoryBarrierShared();
     barrier();
 
     // Phase 3: the drawn triangles, packed. The place of one is the number of drawn ones before it.
     uvec2 drawn = uvec2(shared_drawn[0], shared_drawn[1]);
+    uint drawn_count = uint(bitCount(drawn.x) + bitCount(drawn.y));
+    // The places after them hold triangles without area, so a run of items can also be drawn as one plain index range.
+    if (active_vertex && vertex >= 2u && vertex - 2u >= drawn_count) {
+        uint at = item.first_index + 3u * (vertex - 2u);
+        indices[at] = item.first_vertex;
+        indices[at + 1u] = item.first_vertex;
+        indices[at + 2u] = item.first_vertex;
+    }
     if (active_vertex && ((drawn[vertex >> 5] >> (vertex & 31u)) & 1u) != 0u) {
         uint place = bitCount(drawn.x & bits_below(0u, vertex)) + bitCount(drawn.y & bits_below(1u, vertex));
         uint at = item.first_index + 3u * place, last = item.first_vertex + vertex;

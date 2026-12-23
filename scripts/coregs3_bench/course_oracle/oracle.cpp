@@ -68,6 +68,7 @@ int main(int argc, char **argv) {
     CourseStub stub;
     if (!decode_course_stub(0x1B08u + index * 0x28u, stub)) return 4;
     std::uint64_t vertices_seen = 0, polygons_seen = 0, polygon_vertices = 0, different = 0, cull[kCourseCullCount] = {};
+    std::uint64_t state_differs = 0;
     for (int n = 0; n < items; ++n) {
       std::memset(g_memory, 0, sizeof g_memory);
       g_registers = {};
@@ -122,7 +123,25 @@ int main(int argc, char **argv) {
       write(kTop + 0xC7, constants.limit);
       write(kTop + 0xC8, constants.guard);
       write(kTop + 0xD9, {0x8000u, 0, 0, 0});
+      // Whatever earlier programs left in the registers a stub does not load must not matter (step 3 leaves garbage there).
+      const std::vector<std::uint8_t> start(g_memory, g_memory + sizeof g_memory);
       run(0x1B08u + index * 0x28u);
+      const std::vector<std::vector<Qword>> clean = g_kicks;
+
+      std::memcpy(g_memory, start.data(), start.size());
+      g_kicks.clear();
+      for (unsigned r = 1; r < 32; ++r)
+        for (unsigned lane = 0; lane < 4; ++lane) g_registers.vf[r].w[lane] = static_cast<std::uint32_t>(random());
+      for (unsigned r = 1; r < 16; ++r) g_registers.vi[r] = static_cast<std::uint16_t>(random());
+      for (unsigned lane = 0; lane < 4; ++lane) g_registers.acc.w[lane] = static_cast<std::uint32_t>(random());
+      g_registers.q = static_cast<std::uint32_t>(random());
+      g_registers.i = static_cast<std::uint32_t>(random());
+      g_registers.mac = static_cast<std::uint32_t>(random()) & 0xFFFFu;
+      g_registers.clip = static_cast<std::uint32_t>(random()) & 0xFFFFFFu;
+      run(0x1B08u + index * 0x28u);
+      // Lane w of the STQ qwords (r.vf9) is among the compared bytes.
+      if (g_kicks != clean) state_differs += 1;
+
 
       CourseResult expected;
       std::string error;
@@ -159,7 +178,8 @@ int main(int argc, char **argv) {
                 static_cast<unsigned long long>(cull[3]), static_cast<unsigned long long>(cull[4]),
                 static_cast<unsigned long long>(polygons_seen), static_cast<unsigned long long>(polygon_vertices),
                 static_cast<unsigned long long>(different));
-    all_different += different;
+    all_different += different + state_differs;
+    if (state_differs != 0) std::printf("  %llu items kick other bytes from another register state\n", static_cast<unsigned long long>(state_differs));
   }
   return all_different == 0 ? 0 : 1;
 }

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace gt4::mtvu {
 
@@ -184,6 +185,12 @@ void vblank_sync();
 
 // Worker side, called by the donor GIF transfer when the worker produces GIF bytes (PATH1 XGKICK, PATH2 DIRECT).
 void worker_gif(int path, const std::uint8_t *data, std::uint32_t qwc);
+// TASK-090 course cutover: true on the worker while track items may leave as course records (GT4_COREGS3_COURSE=1, direct GS
+// intake). worker_course_item emits one in the place of the item's GIF packet.
+bool course_intake();
+void worker_course_item(const void *record, std::size_t bytes);
+// Its verify mode: PATH1 packets of this thread go to `kicks` instead of the GS (nullptr: back to the GS).
+void set_path1_capture(std::vector<std::vector<std::uint8_t>> *kicks);
 
 // Joins the worker after a final drain. Safe to call when not started.
 void stop();

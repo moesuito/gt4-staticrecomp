@@ -52,7 +52,8 @@ target_compile_definitions(gt4_hw_gpu PRIVATE _CRT_SECURE_NO_WARNINGS)
 add_library(gt4_hw_writeback STATIC writeback/hw_gs_writeback.cpp
     writeback/hw_gs_present_scheduler.cpp
     core2/core2_renderer.cpp core2/core2_gpu.cpp core2/core2_replace.cpp)
-target_link_libraries(gt4_hw_writeback PUBLIC gt4_hw_core gt4_hw_gpu hw_gs_lod hw_gs_replace)
+target_link_libraries(gt4_hw_writeback PUBLIC gt4_hw_core gt4_hw_gpu hw_gs_lod hw_gs_replace
+    gt4_coregs3_course_core gt4_hw_vulkan_loader)  # TASK-090: the CPU reference of the track program
 # CORE2 (the core rewrite, CORE2-DESIGN.md): its GPU file includes Vulkan headers.
 target_include_directories(gt4_hw_writeback PRIVATE "${GT4_HW_VULKAN_SDK}/Include" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(gt4_hw_writeback PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -171,6 +172,11 @@ add_executable(hw_coregs3_course_fixture coregs3/hw_coregs3_course_fixture.cpp)
 target_link_libraries(hw_coregs3_course_fixture PRIVATE gt4_hw_coregs3_course)
 target_compile_options(hw_coregs3_course_fixture PRIVATE /W4)
 add_test(NAME hw_coregs3_course_gpu COMMAND hw_coregs3_course_fixture)
+# Step 3: the GS front end on course items against the same items as GIF packets (no GPU).
+add_executable(hw_coregs3_course_front_end_fixture coregs3/hw_coregs3_course_front_end_fixture.cpp)
+target_link_libraries(hw_coregs3_course_front_end_fixture PRIVATE gt4_hw_core gt4_coregs3_course_core)
+target_compile_options(hw_coregs3_course_front_end_fixture PRIVATE /W4)
+add_test(NAME hw_coregs3_course_front_end COMMAND hw_coregs3_course_front_end_fixture)
 set_tests_properties(hw_coregs3_course_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 # IN-514: the deadline of the flare table read (CPU only).

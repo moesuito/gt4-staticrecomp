@@ -6,13 +6,6 @@
 
 namespace gt4::coregs3::course {
 
-void GpuCourseBatch::clear() {
-  items.clear();
-  vertices.clear();
-  constants.clear();
-  index_places = 0;
-}
-
 bool GpuCourseBatch::append(const CourseConstants &item_constants, const CourseStub &stub,
                             std::span<const CourseVertexInput> input, std::span<const std::uint32_t> strip_lengths,
                             std::uint32_t xy_offset, std::string &error) {

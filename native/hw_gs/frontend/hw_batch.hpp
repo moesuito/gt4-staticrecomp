@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "../../coregs3/coregs3_course_batch.hpp"
 #include "hw_clut.hpp"
 #include "hw_gs_counters.hpp"
 #include "hw_gs_registers.hpp"
@@ -119,6 +120,26 @@ struct PaletteSegment {
 // segment a palette row that must stay put until the batch is drawn (core 2 has 1024 rows).
 constexpr uint32_t kMaxPaletteSegments = 256;
 
+// TASK-090 course cutover: items of VU1's track program that the graphics card transforms. Item i is drawn after the first
+// primsBefore[i] primitives of the batch and before the next one, in item order. The CPU does not know their vertices, only a
+// rectangle that holds everything they draw (part of Batch::drawRect). Empty unless the front end was given course items.
+struct CourseItems {
+    gt4::coregs3::course::GpuCourseBatch data;  // items, input vertices and constants as the shader reads them
+    std::vector<uint32_t> primsBefore;
+    PixelRect rect;
+    gt4::coregs3::course::CourseDepths depths;  // of the first `scanned` items
+    uint32_t scanned = 0;
+
+    bool Empty() const { return data.items.empty(); }
+    void Clear() {
+        data.clear();
+        primsBefore.clear();
+        rect = PixelRect{};
+        depths = {};
+        scanned = 0;
+    }
+};
+
 struct Batch {
     BatchState state;
     PrimClass cls = PrimClass::Invalid;
@@ -131,8 +152,9 @@ struct Batch {
     // pending indexed batch without a segment or a flush). Otherwise every primitive's palette is its segment's copy,
     // the first segment starting at primitive 0.
     std::vector<PaletteSegment> paletteSegments;
+    CourseItems course;
 
-    bool Empty() const { return prims.empty(); }
+    bool Empty() const { return prims.empty() && course.Empty(); }
     void Clear();
 };
 

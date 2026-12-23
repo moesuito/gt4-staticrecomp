@@ -537,12 +537,25 @@ void Translate(const Batch& batch, const memory::LocalMemory& local, const clut:
     const bool segmentPerDraw = !out.segmentPalettes.empty();
     uint32_t segment = 0;
     uint32_t segmentEnd = PaletteSegmentEndPrim(batch, 0);
+    // TASK-090: the course items that come before primitive `primIndex` (all that are left at the end) join `out.courseRuns`.
+    uint32_t courseItem = 0;
+    const uint32_t courseItems = static_cast<uint32_t>(batch.course.data.items.size());
+    const auto courseRunsUpTo = [&](uint32_t primIndex) {
+        for (; courseItem < courseItems && batch.course.primsBefore[courseItem] <= primIndex; ++courseItem) {
+            const uint32_t drawsBefore = static_cast<uint32_t>(out.draws.size());
+            if (out.courseRuns.empty() || out.courseRuns.back().drawsBefore != drawsBefore) {
+                out.courseRuns.push_back(gpu::CourseRun{drawsBefore, courseItem, 0});
+            }
+            ++out.courseRuns.back().itemCount;
+        }
+    };
     for (uint32_t primIndex = 0; primIndex < batch.prims.size(); ++primIndex) {
         const PrimRecord& record = batch.prims[primIndex];
         while (primIndex >= segmentEnd && segment + 1u < PaletteSegmentCount(batch)) {
             ++segment;
             segmentEnd = PaletteSegmentEndPrim(batch, segment);
         }
+        if (courseItem < courseItems) courseRunsUpTo(primIndex);
         counters.primitives++;
         if (record.rect.Empty()) continue;
         // IN-391: never clip a primitive with its own draw rectangle. The reference computes one rectangle per DRAW and
@@ -661,6 +674,19 @@ void Translate(const Batch& batch, const memory::LocalMemory& local, const clut:
             haveRect = true;
         } else {
             out.rect = UnionRects(out.rect, PixelRect{clip.x0, clip.y0, clip.x1, clip.y1});
+        }
+    }
+    if (courseItems != 0) {
+        courseRunsUpTo(static_cast<uint32_t>(batch.prims.size()));
+        const PixelRect& box = batch.course.rect;
+        const Clip clip = Intersect(Intersect(ToClip(box), scissor), surface);
+        const Clip slack = Intersect(Intersect(ToClip(PixelRect{box.x0 - 1, box.y0 - 1, box.x1 + 1, box.y1 + 1}), scissor), surface);
+        if (Empty(clip)) {
+            out.courseRuns.clear();
+        } else {
+            const PixelRect drawn{clip.x0, clip.y0, clip.x1, clip.y1};
+            out.rect = haveRect ? UnionRects(out.rect, drawn) : drawn;
+            out.courseScissor = PixelRect{slack.x0, slack.y0, slack.x1, slack.y1};
         }
     }
 }
@@ -3084,6 +3110,10 @@ bool Renderer::Init(const gpu::VulkanHandles& handles, std::string& error) {
     if (!impl_->gpu_.Init(handles, error)) return false;
     impl_->UpdateClutCopies();
     return true;
+}
+
+bool Renderer::CourseItem(const std::uint8_t* bytes, std::size_t byteCount) {
+    return core2_ && core2_->CourseItem(bytes, byteCount);
 }
 
 bool Renderer::GifTransfer(std::uint32_t path, const std::uint8_t* bytes, std::size_t byteCount) {

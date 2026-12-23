@@ -37,6 +37,7 @@ void Batch::Clear() {
     trace = VertexTrace{};
     reason = FlushReason::Count;
     paletteSegments.clear();
+    if (!course.Empty()) course.Clear();
 }
 
 uint32_t PaletteSegmentCount(const Batch& batch) {

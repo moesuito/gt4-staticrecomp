@@ -549,8 +549,34 @@ void check_worker_protocol_error_is_reported() {
 
 }  // namespace
 
+// TASK-090: a course record keeps its place between the GIF records of its job, whole and byte for byte.
+void check_course_records_keep_their_place() {
+  Doorbell input_bell, output_bell;
+  SpscByteRing input(4096, input_bell), output(1u << 16, output_bell);
+  WorkerEnd end(input, output, input_bell, output_bell);
+  std::vector<std::uint8_t> before(32, 1), course(176 + 24 * 5, 2), after(48, 3);
+  end.emit_gif(1, 7, before.data(), before.size());
+  end.emit_course(7, course.data(), course.size());
+  end.emit_gif(1, 7, after.data(), after.size());
+  end.emit_job_done(7);
+  const struct {
+    RecordKind kind;
+    const std::vector<std::uint8_t> *bytes;
+  } wanted[] = {{RecordKind::Gif, &before}, {RecordKind::Course, &course}, {RecordKind::Gif, &after}};
+  RecordHeader header;
+  std::vector<std::uint8_t> payload;
+  for (const auto &want : wanted) {
+    if (!output.try_pop(header, payload) || header.kind != static_cast<std::uint16_t>(want.kind) || header.path != 1 || header.job != 7 ||
+        header.flags != 0 || payload != *want.bytes)
+      throw std::runtime_error("a course record lost its place or its bytes");
+  }
+  if (!output.try_pop(header, payload) || header.kind != static_cast<std::uint16_t>(RecordKind::JobDone))
+    throw std::runtime_error("no JobDone behind a course record");
+}
+
 int main() {
   try {
+    check_course_records_keep_their_place();
     const bool trace = std::getenv("MTVU_FIXTURE_TRACE") != nullptr;
     check_random_scripts();
     if (trace) std::fprintf(stderr, "tiny ring, loud\n");

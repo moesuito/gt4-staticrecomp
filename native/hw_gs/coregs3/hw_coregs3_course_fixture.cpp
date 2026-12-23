@@ -3,6 +3,7 @@
 // no tolerance, on every Vulkan device of the machine. Exit 77 (skipped) without one.
 #include "hw_coregs3_course.hpp"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace {
@@ -126,6 +127,68 @@ void test_device(CourseGpu &gpu, const std::vector<RandomCourseItem> &items) {
   }
 }
 
+// Step 3: with kFrontEndCull the index lists hold the triangles CoreGS 2.0's front end would keep (front_end_draws, which
+// hw_coregs3_course_front_end compares with the front end itself), and the places after them have no area.
+void test_front_end_cull(CourseGpu &gpu, const std::vector<RandomCourseItem> &items) {
+  std::mt19937 random(31);
+  GpuCourseBatch batch;
+  std::vector<CourseResult> expected;
+  std::vector<CourseWindow> windows;
+  std::string error;
+  for (const RandomCourseItem &item : items) {
+    RandomCourseItem placed = item;
+    if (random() % 2 == 0) placed.constants.offset[0] = placed.constants.offset[1] = 0x45000000u;  // 2048: GT4's centre
+    CourseWindow window;
+    window.offset_x = 1728 * 16 + static_cast<int>(random() % 16), window.offset_y = 1824 * 16 + static_cast<int>(random() % 16);
+    window.x0 = static_cast<int>(random() % 200), window.x1 = window.x0 + static_cast<int>(random() % 600) - 1;
+    window.y0 = static_cast<int>(random() % 100), window.y1 = window.y0 + static_cast<int>(random() % 400) - 1;
+    if (random() % 2 == 0) window.x0 = window.y0 = 0, window.x1 = 639, window.y1 = 447;
+    window.x1 = std::max(window.x1, 0), window.y1 = std::max(window.y1, 0);
+    window.cull_uncovered = random() % 2 == 0;
+    CourseResult result;
+    check(run_course_program(placed.constants, placed.stub, placed.vertices, placed.strips, result, error) &&
+              batch.append(placed.constants, placed.stub, placed.vertices, placed.strips,
+                           static_cast<std::uint32_t>(window.offset_x) | static_cast<std::uint32_t>(window.offset_y) << 16, error),
+          "an item for the front end's cull: " + error);
+    GpuCourseItem &packed = batch.items.back();
+    packed.scissor_x = static_cast<std::uint32_t>(window.x0) | static_cast<std::uint32_t>(window.x1) << 16;
+    packed.scissor_y = static_cast<std::uint32_t>(window.y0) | static_cast<std::uint32_t>(window.y1) << 16;
+    packed.flags = kFrontEndCull | (window.cull_uncovered ? kCullUncovered : 0u);
+    expected.push_back(std::move(result));
+    windows.push_back(window);
+  }
+  for (const CourseShader shader : {CourseShader::float_unit, CourseShader::integer}) {
+    if (shader == CourseShader::float_unit && !gpu.FloatUnitExact()) continue;
+    GpuCourseOutput output;
+    if (!gpu.Run(batch, shader, output, error)) return check(false, error);
+    std::uint64_t kept = 0, left_out = 0, wrong = 0;
+    for (std::size_t i = 0; i < batch.items.size(); ++i) {
+      const GpuCourseItem &item = batch.items[i];
+      std::vector<std::uint32_t> wanted;
+      for (std::uint32_t v = 0; v < item.vertex_count; ++v) {
+        const std::uint32_t q = expected[i].strip[v].stq[2];
+        wrong += output.vertices[item.first_vertex + v].q != (q == 0 ? 0x00800000u : q) ? 1 : 0;
+        if (v < 2 || expected[i].strip[v].adc()) continue;
+        const CourseVertex *corner = &expected[i].strip[v - 2];
+        const std::uint32_t x[3] = {corner[0].x(), corner[1].x(), corner[2].x()}, y[3] = {corner[0].y(), corner[1].y(), corner[2].y()};
+        CourseRect rect;
+        if (!front_end_draws(windows[i], x, y, rect)) {
+          ++left_out;
+          continue;
+        }
+        for (std::uint32_t corner_index = 0; corner_index < 3; ++corner_index) wanted.push_back(item.first_vertex + v - 2 + corner_index);
+      }
+      kept += wanted.size() / 3;
+      wrong += output.draws[i].index_count != wanted.size() ? 1 : 0;
+      for (std::uint32_t place = 0; place < (item.vertex_count - 2) * 3; ++place)
+        wrong += output.indices[item.first_index + place] != (place < wanted.size() ? wanted[place] : item.first_vertex) ? 1 : 0;
+    }
+    std::printf("  %-10s front end cull: %llu triangles kept, %llu left out, %llu wrong\n", gt4::hw::coregs3::course_shader_name(shader),
+                static_cast<unsigned long long>(kept), static_cast<unsigned long long>(left_out), static_cast<unsigned long long>(wrong));
+    check(wrong == 0 && kept > 1000 && left_out > 1000, "the front end's cull on the graphics card");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -147,6 +210,7 @@ int main() {
     std::printf("  %s\n", gpu.FloatControls().c_str());
     if (device == 0) test_comparison(gpu, items);
     test_device(gpu, items);
+    test_front_end_cull(gpu, items);
   }
   std::printf(g_failures == 0 ? "hw_coregs3_course_gpu: all checks passed\n" : "hw_coregs3_course_gpu: %d failures\n", g_failures);
   return g_failures == 0 ? 0 : 1;

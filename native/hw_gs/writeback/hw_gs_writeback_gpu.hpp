@@ -80,6 +80,12 @@ struct GpuDraw {
     std::int32_t scaledX1 = -1, scaledY1 = -1;
 };
 
+// TASK-090: consecutive course items of a batch, transformed on the graphics card (core 2 only).
+struct CourseRun {
+    std::uint32_t drawsBefore = 0;  // how many GpuDraw of the batch come first
+    std::uint32_t firstItem = 0, itemCount = 0;
+};
+
 // Pixel-stage state, the uniform block of hw_pixel_uber.frag (std140, all 4-byte fields).
 // Field order must match PixelStateBlock in shaders/hw_pixel_uber.frag.
 struct GpuPixelState {

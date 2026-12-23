@@ -7,7 +7,9 @@
 
 #include "core2_gpu.hpp"
 
+#include "core2_course_stage.hpp"
 #include "core2_variant_scale.hpp"
+#include "../hw_gs_vulkan_loader.hpp"
 #include "../writeback/hw_gs_vulkan_device_table.hpp"
 #include "../hw_queue_lock.hpp"
 #include "../shaders/hw_shader_blobs.hpp"
@@ -2325,6 +2327,7 @@ struct Gpu::Impl {
     VkRect2D scissor{};
     VkPipeline pipeline = VK_NULL_HANDLE;
     std::uint32_t first = 0, count = 0;
+    bool course = false;  // TASK-090: `first` and `count` are indices of the course stage's share
     bool barrierFirst = false;  // without the pixel interlock every primitive waits for the one before
   };
   struct DeferredDraw {
@@ -2349,6 +2352,8 @@ struct Gpu::Impl {
   bool deferDraws = lazyBarriers && (std::getenv("GT4_CORE2_DEFER_DRAWS") == nullptr ||
                                      std::strcmp(std::getenv("GT4_CORE2_DEFER_DRAWS"), "0") != 0);
   std::vector<DeferredDraw> deferred;
+  CourseStage course;                          // TASK-090 (core2_course_stage.hpp)
+  Buffer courseInput;
   std::vector<DeferredCommand> deferredCommands;
   // IN-466, IN-471: the shapes of the per-primitive commands since the last wait (Gpu::Draw), at most kDisjointGroupMax
   // before a wait anyway, and the images they draw into.
@@ -2369,6 +2374,7 @@ struct Gpu::Impl {
                              std::strcmp(std::getenv("GT4_CORE2_SKIP_REDUNDANT"), "0") != 0;
   struct PassState {
     bool vertexRing = false;  // the vertex ring bound at offset 0
+    bool courseShare = false;  // TASK-090: the course stage's vertices and indices of this recording bound instead
     VkDescriptorSet set = VK_NULL_HANDLE;
     std::uint32_t uniformOffset = 0;
     bool viewportSet = false;
@@ -2473,22 +2479,26 @@ struct Gpu::Impl {
       bound.set = draw.set;
       bound.uniformOffset = draw.uniformOffset;
     }
-    // IN-458: the ring is bound at offset 0 and the draws start at the batch's first vertex (its ring offset is a
-    // whole number of 32-byte vertices; no shader reads gl_VertexIndex).
-    std::uint32_t baseVertex = 0;
-    if (skipRedundant && draw.vertexOffset % sizeof(gpu::GpuVertex) == 0) {
-      if (!bound.vertexRing) {
-        const VkDeviceSize ringStart = 0;
-        gt4_hwd_vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &ringStart);
-        if (trace.on) ++trace.bindVertexBuffers;
-        bound.vertexRing = true;
+    // TASK-090: a run of course items draws from the course stage's buffers, a run of primitives after it from the ring again.
+    const auto bindRing = [&]() -> std::uint32_t {
+      bound.courseShare = false;
+      // IN-458: the ring is bound at offset 0 and the draws start at the batch's first vertex (its ring offset is a
+      // whole number of 32-byte vertices; no shader reads gl_VertexIndex).
+      if (skipRedundant && draw.vertexOffset % sizeof(gpu::GpuVertex) == 0) {
+        if (!bound.vertexRing) {
+          const VkDeviceSize ringStart = 0;
+          gt4_hwd_vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &ringStart);
+          if (trace.on) ++trace.bindVertexBuffers;
+          bound.vertexRing = true;
+        }
+        return static_cast<std::uint32_t>(draw.vertexOffset / sizeof(gpu::GpuVertex));
       }
-      baseVertex = static_cast<std::uint32_t>(draw.vertexOffset / sizeof(gpu::GpuVertex));
-    } else {
       gt4_hwd_vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &draw.vertexOffset);
       if (trace.on) ++trace.bindVertexBuffers;
       bound.vertexRing = false;
-    }
+      return 0;
+    };
+    std::uint32_t baseVertex = draw.commandCount != 0 && !deferredCommands[draw.firstCommand].course ? bindRing() : 0u;
     if (!skipRedundant || !bound.viewportSet || std::memcmp(&draw.viewport, &bound.viewport, sizeof draw.viewport) != 0) {
       gt4_hwd_vkCmdSetViewport(cmd, 0, 1, &draw.viewport);
       if (trace.on) ++trace.setViewports;
@@ -2517,6 +2527,21 @@ struct Gpu::Impl {
         if (trace.on) ++trace.bindPipelines;
         bound.pipeline = command.pipeline;
       }
+      if (command.course) {
+        if (!bound.courseShare) {
+          course.bind(cmd);
+          if (trace.on) ++trace.bindVertexBuffers;
+          bound.courseShare = true;
+          bound.vertexRing = false;
+        }
+        gt4_hwd_vkCmdDrawIndexed(cmd, command.count, 1, command.first, 0, 0);
+        stats.courseDraws++;
+        stats.draws++;
+        if (trace.on) ++trace.drawCalls;
+        drewSinceBarrier = true;
+        continue;
+      }
+      if (bound.courseShare) baseVertex = bindRing();
       if (pointQuads && command.pipeline == pipelines[0]) {
         // TASK-179: six corners per point, one instance per point record (the same records, read per instance).
         gt4_hwd_vkCmdDraw(cmd, 6, command.count, 0, baseVertex + command.first);
@@ -2777,6 +2802,11 @@ struct Gpu::Impl {
         stats.computeInvocations += counts[2];
       }
     }
+    if (const std::uint64_t ticks = course.take_ticks(index)) {  // TASK-090
+      const auto ns = static_cast<std::uint64_t>(static_cast<double>(ticks) * timestampNs);
+      stats.courseNs += ns;
+      stats.gpuNs += ns;
+    }
     for (Image &image : s.doomed) retire(image);
     s.doomed.clear();
     s.inFlight = false;
@@ -2820,6 +2850,7 @@ struct Gpu::Impl {
       buffer->used = 0;
       buffer->base = slot * ring_share(*buffer);
     }
+    course.begin(slot);  // TASK-090
     readback.used = 0;  // the readback buffer is only used by waited submissions
     readback.base = 0;
     recording = true;
@@ -2859,6 +2890,20 @@ struct Gpu::Impl {
     VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     info.commandBufferCount = 1;
     info.pCommandBuffers = &cmd;
+    VkCommandBuffer withCourse[2] = {VK_NULL_HANDLE, cmd};  // TASK-090: the dispatch the draws of `cmd` read from
+    if (course.ready()) {
+      std::string courseError;
+      withCourse[0] = course.record(limits.maxComputeWorkGroupCount[0], courseError);
+      if (!courseError.empty()) {
+        error = courseError;
+        return false;
+      }
+      if (withCourse[0] != VK_NULL_HANDLE) {
+        info.commandBufferCount = 2;
+        info.pCommandBuffers = withCourse;
+        stats.courseDispatches++;
+      }
+    }
     if (drainOpen) {  // TASK-178 diagnostics: the first submission after a drain
       stats.drainGapCpuNs += static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - drainEndCpu).count());
@@ -3076,9 +3121,10 @@ Gpu::~Gpu() {
   if (s.timestamps) gt4_hwd_vkDestroyQueryPool(s.device, s.timestamps, nullptr);
   if (s.catPool) gt4_hwd_vkDestroyQueryPool(s.device, s.catPool, nullptr);
   if (s.statistics) gt4_hwd_vkDestroyQueryPool(s.device, s.statistics, nullptr);
+  s.course.destroy();
   for (Impl::MemoryBlock &block : s.imageBlocks) gt4_hwd_vkFreeMemory(s.device, block.memory, nullptr);
   // IN-517: the rings and the descriptor pools, the largest objects, go with the renderer: a fixture makes dozens on one device.
-  for (Buffer *buffer : {&s.staging, &s.vertices, &s.uniforms, &s.readback, &s.later, &s.glmTables}) {
+  for (Buffer *buffer : {&s.staging, &s.vertices, &s.uniforms, &s.readback, &s.later, &s.glmTables, &s.courseInput}) {
     if (buffer->buffer) gt4_hwd_vkDestroyBuffer(s.device, buffer->buffer, nullptr);
     if (buffer->memory) gt4_hwd_vkFreeMemory(s.device, buffer->memory, nullptr);
   }
@@ -3089,6 +3135,65 @@ Gpu::~Gpu() {
 }
 
 bool Gpu::Ready() const { return impl_->ready; }
+
+// TASK-090 course cutover. The draws of course items carry no positions for the CPU to look at, so their order inside a pixel
+// must come from the pixel interlock (colour attachments, where that path is on, keep it too).
+bool Gpu::PrepareCourse(std::string &error) {
+  Impl &s = *impl_;
+  if (s.course.ready()) return true;
+  if (!s.interlock) {
+    error = "the device has no pixel interlock";
+    return false;
+  }
+  if (s.limits.maxPerStageDescriptorStorageBuffers < CourseStage::kBindings) {
+    error = "the device has fewer than six storage buffers per shader";
+    return false;
+  }
+  // The float build needs round to nearest and kept infinities declared; the integer build gives the same bits anywhere.
+  VkPhysicalDeviceFloatControlsProperties floats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+  if (s.instance != VK_NULL_HANDLE) {
+    const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gt4::hw::vulkan_loader::instance_proc(
+        s.instance, "vkGetPhysicalDeviceProperties2"));
+    if (properties2 != nullptr) {
+      VkPhysicalDeviceProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      query.pNext = &floats;
+      properties2(s.physical, &query);
+    }
+  }
+  const bool floatUnit = floats.shaderRoundingModeRTEFloat32 == VK_TRUE && floats.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE;
+  const VkShaderModule module =
+      floatUnit ? s.make_module(hwgs::shaders::coregs3_course_words, hwgs::shaders::coregs3_course_word_count, error)
+                : s.make_module(hwgs::shaders::coregs3_course_integer_words, hwgs::shaders::coregs3_course_integer_word_count, error);
+  if (!module) return false;
+  const VkDeviceSize inputBytes = s.slotCount * CourseStage::input_bytes(), outputBytes = s.slotCount * CourseStage::output_bytes();
+  if (!s.make_buffer(s.courseInput, inputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, s.integrated ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0, error))
+    return false;
+  VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  info.size = outputBytes;
+  info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+  VkBuffer output = VK_NULL_HANDLE;
+  if (!check(gt4_hwd_vkCreateBuffer(s.device, &info, nullptr, &output), "vkCreateBuffer", error)) return false;
+  VkMemoryRequirements requirements{};
+  gt4_hwd_vkGetBufferMemoryRequirements(s.device, output, &requirements);
+  VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  allocate.allocationSize = requirements.size;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  if (!s.memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, allocate.memoryTypeIndex) ||
+      gt4_hwd_vkAllocateMemory(s.device, &allocate, nullptr, &memory) != VK_SUCCESS ||
+      gt4_hwd_vkBindBufferMemory(s.device, output, memory, 0) != VK_SUCCESS) {
+    error = "no memory for the transformed vertices";
+    return false;
+  }
+  if (!s.course.create(s.device, s.pipelineCache, module, s.pool, {s.courseInput.buffer, s.courseInput.mapped}, output, memory, s.slotCount,
+                       s.timestamps != VK_NULL_HANDLE, error)) {
+    s.course.destroy();
+    return false;
+  }
+  std::fprintf(stderr, "[course] compute stage: %s arithmetic, %llu MiB in, %llu MiB out for %u recordings\n", floatUnit ? "float" : "integer",
+               static_cast<unsigned long long>(inputBytes >> 20), static_cast<unsigned long long>(outputBytes >> 20), s.slotCount);
+  if (s.recording) s.course.begin(s.slot);
+  return true;
+}
 
 bool Gpu::Integrated() const { return impl_->integrated; }
 bool Gpu::RoadSheenSkipped() const { return impl_->skipRoadSheen; }
@@ -3962,7 +4067,12 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     error = "CORE2 draw without a colour target";
     return false;
   }
-  if (batch.draws->empty() || batch.vertices->empty()) return true;
+  const bool hasCourse = batch.course != nullptr && batch.courseRuns != nullptr && !batch.courseRuns->empty();  // TASK-090
+  if (hasCourse && (!s.course.ready() || !s.course.can_ever_fit(*batch.course))) {
+    error = "CORE2 draw with course items the stage cannot take";
+    return false;
+  }
+  if (!hasCourse && (batch.draws->empty() || batch.vertices->empty())) return true;
   // IN-501: GT4's sheen on the road, a pass over the screen that adds a small target's picture weighted by destination
   // alpha (Cs Ad + Cd). Performance Mode leaves it out, the road gets darker.
   bool roadSheen = false;
@@ -3994,6 +4104,8 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     s.stats.selfTextureBatches++;
   }
   if (!s.begin_recording(error)) return false;
+  // Before anything of this batch is placed in the recording, so that the items and the draw land in the same one.
+  if (hasCourse && !s.course.fits(*batch.course) && (!s.submit(false, error) || !s.begin_recording(error))) return false;
   const VkDeviceSize vertexBytes = batch.vertices->size() * sizeof(gpu::GpuVertex);
   VkDeviceSize vertexOffset = 0, uniformOffset = 0;
   const VkDeviceSize uniformAlign = std::max<VkDeviceSize>(s.limits.minUniformBufferOffsetAlignment, 16);
@@ -4342,7 +4454,8 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     record.lowersDepth = writesDepth && !rising ? depth->serial : 0;
     record.frameSerial = frame->serial;
   }
-  if (s.profiling) {
+  if (s.profiling && batch.draws->empty()) record.profileLabel = "draw course items";
+  if (s.profiling && !batch.draws->empty()) {
     namespace g = gpu::gpufield;
     const auto &f = batch.state.fields;
     char label[240];
@@ -4406,7 +4519,58 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   }
   bool allTriangles = s.interlock || record.rop;
   for (const gpu::GpuDraw &draw : *batch.draws) allTriangles = allTriangles && draw.topology == gpu::GpuTopology::Triangles;
-  if (allTriangles) {
+  if (hasCourse) {
+    // TASK-090: runs of course items and of ordinary triangles in their order, one scissor over both as below.
+    if (!allTriangles) {
+      error = "CORE2 course items in a batch of lines or points";
+      return false;
+    }
+    if (!s.course.fits(*batch.course)) {  // a new recording began since the check above and is already full: it cannot be
+      error = "CORE2 course items do not fit a new recording";
+      return false;
+    }
+    std::int32_t x0 = batch.courseX0, y0 = batch.courseY0, x1 = batch.courseX1, y1 = batch.courseY1;
+    for (const gpu::GpuDraw &draw : *batch.draws) {
+      if (draw.count == 0 || draw.first + draw.count > vertexCount) continue;
+      std::int32_t a, b, c, d;
+      boundsOf(draw, a, b, c, d);
+      x0 = std::min(x0, a);
+      y0 = std::min(y0, b);
+      x1 = std::max(x1, c);
+      y1 = std::max(y1, d);
+    }
+    Impl::DeferredCommand command;
+    if (scissorOf(x0, y0, x1, y1, command.scissor)) {
+      command.pipeline = record.rop ? ropPipeline : s.triangle_pipeline(state.fields, record.push[7]);
+      const CourseStage::Place place = s.course.append(*batch.course);
+      s.stats.courseItems += batch.course->items.size();
+      std::uint32_t drawn = 0;
+      const auto ordinary = [&](std::uint32_t end) {  // draws [drawn, end): their vertices follow each other
+        std::uint32_t first = UINT32_MAX, last = 0;
+        for (; drawn < end; ++drawn) {
+          const gpu::GpuDraw &draw = (*batch.draws)[drawn];
+          if (draw.count == 0 || draw.first + draw.count > vertexCount) continue;
+          first = std::min(first, draw.first);
+          last = std::max(last, draw.first + draw.count);
+        }
+        if (last <= first) return;
+        command.course = false;
+        command.first = first;
+        command.count = last - first;
+        s.deferredCommands.push_back(command);
+      };
+      for (const gpu::CourseRun &run : *batch.courseRuns) {
+        ordinary(run.drawsBefore);
+        const auto &firstItem = batch.course->items[run.firstItem];
+        const auto &lastItem = batch.course->items[run.firstItem + run.itemCount - 1u];
+        command.course = true;
+        command.first = place.index + firstItem.first_index;
+        command.count = lastItem.first_index + 3u * (lastItem.vertex_count - 2u) - firstItem.first_index;
+        s.deferredCommands.push_back(command);
+      }
+      ordinary(static_cast<std::uint32_t>(batch.draws->size()));
+    }
+  } else if (allTriangles) {
     std::int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
     std::uint32_t first = UINT32_MAX, end = 0;
     for (const gpu::GpuDraw &draw : *batch.draws) {

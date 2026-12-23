@@ -198,6 +198,8 @@ public:
   // Feeds raw GIF qwords for path 1, 2 or 3. Transfers may split at any qword boundary.
   // M0 stub: counts bytes and returns true.
   bool gif_transfer(int path, const std::uint8_t *bytes, std::size_t byte_count);
+  // TASK-090 course cutover: one track item of VU1 (coregs3_course_item.hpp) in the place of its GIF packet on path 1.
+  bool course_item(const std::uint8_t *bytes, std::size_t byte_count);
   bool gif_busy(int path) const;
   void reset_gif_paths();
 

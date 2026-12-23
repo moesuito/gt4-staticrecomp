@@ -1,5 +1,7 @@
 #include "coregs3_course_program.hpp"
 
+#include "coregs3_course_item.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -245,9 +247,9 @@ bool keeps_positive(CourseOutput output) {
 // The facing of the triangle that ends at strip vertex `k`, on the projected positions before the viewport and the
 // fixed-point cut. The edge that starts at an even vertex is always the first operand, so the strip's alternating
 // winding cancels out. A zero area is culled on both sides.
-bool faces_away(CourseOutput output, const std::vector<Vec4> &projected, std::size_t first, std::size_t k) {
-  const Vec4 older = subtract(projected[first + k - 2], projected[first + k - 1]);
-  const Vec4 newer = subtract(projected[first + k - 1], projected[first + k]);
+bool faces_away(CourseOutput output, const Vec4 *triangle, std::size_t k) {
+  const Vec4 older = subtract(triangle[0], triangle[1]);
+  const Vec4 newer = subtract(triangle[1], triangle[2]);
   const Vec4 &even = k % 2 == 0 ? older : newer, &odd = k % 2 == 0 ? newer : older;
   if (output == CourseOutput::clip_keep_negative) return !(cross_z(odd, even) > 0.0f);  // 0x2C40
   const float area = cross_z(even, odd);                                                // 0x2910, 0x21B8
@@ -392,7 +394,7 @@ bool run_course_program(const CourseConstants &constants, const CourseStub &stub
         }
       }
       Vec4 viewport = to_viewport(registers, projected[i], cull == CourseCull::drawn ? 0.0f : adc_bias);
-      if (k >= 2 && has_facing(output) && faces_away(output, projected, first, k)) {
+      if (k >= 2 && has_facing(output) && faces_away(output, &projected[i - 2], k)) {
         if (one_sided_clip) {
           viewport.w = add(viewport.w, adc_bias);  // 0x2A38: on top of an ADC the clip test may have set already
         } else {
@@ -409,6 +411,50 @@ bool run_course_program(const CourseConstants &constants, const CourseStub &stub
     first += length;
   }
   return true;
+}
+
+// The cull of run_course_program without its polygons, one vertex at a time, up to the first two depths that differ. A
+// triangle that would go to the clipper counts as not drawn: such items never reach the graphics card.
+void scan_course_depths(const CourseConstants &constants, const GpuCourseItem &item, const GpuCourseInput *vertices,
+                        const CourseWindow &window, CourseDepths &depths) {
+  if (depths.varies) return;
+  const CourseOutput output = static_cast<CourseOutput>(item.program & 7u);
+  const Registers registers = load(constants);
+  Vec4 projected[3], clip[3];  // the last three vertices, oldest first
+  std::size_t in_strip = 0;
+  for (std::uint32_t v = 0; v < item.vertex_count; ++v) {
+    if (((item.strip_start[v / 32] >> (v % 32)) & 1u) != 0) in_strip = 0;
+    clip[0] = clip[1];
+    clip[1] = clip[2];
+    projected[0] = projected[1];
+    projected[1] = projected[2];
+    const Vec4 position{normal(vertices[v].position[0]), normal(vertices[v].position[1]), normal(vertices[v].position[2]), 0.0f};
+    clip[2] = to_clip_space(registers, position);
+    projected[2] = project(registers, clip[2], reciprocal(clip[2].w));
+    const std::size_t k = in_strip++;
+    if (k < 2) continue;
+    if (has_clipper(output)) {
+      const unsigned a = clip_flags(clip[0]), b = clip_flags(clip[1]), c = clip_flags(clip[2]);
+      if ((a & b & c) != 0) continue;
+      const auto guarded = [&](const Vec4 &p) { return clip_flags(multiply(p, registers.guard)); };
+      if ((a | b | c) != 0 && (guarded(clip[0]) | guarded(clip[1]) | guarded(clip[2])) != 0) continue;
+    }
+    if (has_facing(output) && faces_away(output, projected, k)) continue;
+    depths.closes = true;
+    std::uint32_t x[3], y[3], z[3];
+    for (std::size_t corner = 0; corner < 3; ++corner) {
+      const Qword xyzf = to_xyzf(to_viewport(registers, projected[corner], 0.0f));
+      x[corner] = xyzf[0], y[corner] = xyzf[1], z[corner] = (xyzf[2] >> 4) & 0xFFFFFFu;
+    }
+    CourseRect rect;
+    if (!front_end_draws(window, x, y, rect)) continue;
+    if (!depths.any) depths.first = z[0];
+    depths.any = true;
+    if (z[0] != depths.first || z[1] != depths.first || z[2] != depths.first) {
+      depths.varies = true;
+      return;
+    }
+  }
 }
 
 }  // namespace gt4::coregs3::course

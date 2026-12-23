@@ -60,12 +60,12 @@ void WorkerEnd::receive(RecordHeader &header, std::vector<std::uint8_t> &payload
   }
 }
 
-void WorkerEnd::emit_gif(std::uint8_t path, std::uint64_t job, const std::uint8_t *data, std::size_t bytes) {
+void WorkerEnd::emit(RecordKind kind, std::uint8_t path, std::uint64_t job, const std::uint8_t *data, std::size_t bytes) {
   std::size_t offset = 0;
   do {
     const std::size_t chunk = std::min(bytes - offset, output_.max_payload());
     RecordHeader header;
-    header.kind = static_cast<std::uint16_t>(RecordKind::Gif);
+    header.kind = static_cast<std::uint16_t>(kind);
     header.path = path;
     header.job = job;
     header.bytes = static_cast<std::uint32_t>(chunk);

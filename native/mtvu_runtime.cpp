@@ -13,6 +13,7 @@
 #include "fov_adjust.hpp"
 #include "perf_clock.hpp"
 #include "perf_probe.hpp"
+#include "coregs3/coregs3_course_item.hpp"
 #include "coregs3/coregs3_gsstream.hpp"
 #include "coregs3/coregs3_routing.hpp"
 #include "coregs3/coregs3_tap.hpp"
@@ -979,10 +980,29 @@ bool drop_path1() {
   return drop;
 }
 
+thread_local std::vector<std::vector<std::uint8_t>> *t_path1_capture = nullptr;
+
+void set_path1_capture(std::vector<std::vector<std::uint8_t>> *kicks) { t_path1_capture = kicks; }
+
+bool course_intake() {
+  static const bool requested = gt4::coregs3::course::course_requested();
+  return requested && t_on_worker && rt().direct;
+}
+
+void worker_course_item(const void *record, std::size_t bytes) {
+  Runtime &r = rt();
+  gt4::perf::Scope output(gt4::perf::Category::mtvu_output);
+  r.worker_end->emit_course(r.worker_job, static_cast<const std::uint8_t *>(record), bytes);
+}
+
 void worker_gif(int path, const std::uint8_t *data, std::uint32_t qwc) {
   Runtime &r = rt();
   if (!t_on_worker) throw std::logic_error("mtvu worker_gif called off the worker thread");
   if (qwc == 0) return;
+  if (path == 1 && t_path1_capture != nullptr) {
+    t_path1_capture->emplace_back(data, data + std::size_t{qwc} * 16);
+    return;
+  }
   if (path == 1) {
     // Invariant (docs/MTVU-PLAN.md section 5.3): PATH1 never carries SIGNAL/FINISH/LABEL. Count and report.
     PathCounts counts;
@@ -1038,6 +1058,7 @@ void report(std::FILE *output) {
   }
   std::fprintf(output, "[mtvu] path1_signal %llu\n", static_cast<unsigned long long>(r.path1_signals.load()));
   gt4::coregs3::routing::print_report(output);
+  gt4::coregs3::course::print_course_worker_report(output);
   if (r.path1_dropped_qwc.load() != 0) std::fprintf(output, "[mtvu] path1_dropped_qwc %llu\n", static_cast<unsigned long long>(r.path1_dropped_qwc.load()));
   for (const auto &[reason, count] : r.syncs)
     std::fprintf(output, "[mtvu] sync %s %llu\n", reason.c_str(), static_cast<unsigned long long>(count));

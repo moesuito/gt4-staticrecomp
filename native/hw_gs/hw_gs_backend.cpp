@@ -2184,6 +2184,11 @@ bool Backend::gif_transfer(int path, const std::uint8_t *bytes, std::size_t byte
   return impl_->renderer && impl_->renderer->GifTransfer(static_cast<std::uint32_t>(path), bytes, byte_count);
 }
 
+bool Backend::course_item(const std::uint8_t *bytes, std::size_t byte_count) {
+  impl_->stats.gif_bytes += byte_count;
+  return impl_->renderer && impl_->renderer->CourseItem(bytes, byte_count);
+}
+
 bool Backend::gif_busy(int path) const {
   return path >= 1 && path <= 3 && impl_->renderer &&
          impl_->renderer->GifBusy(static_cast<std::uint32_t>(path));

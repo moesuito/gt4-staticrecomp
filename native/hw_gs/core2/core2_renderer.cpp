@@ -4167,6 +4167,9 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         draws.swap(t.draws);
         segmentPalettes.swap(t.segmentPalettes);
         drawSegments.swap(t.drawSegments);
+        std::vector<gpu::CourseRun> courseRuns;
+        courseRuns.swap(t.courseRuns);
+        courseRuns.clear();
         t = writeback::BatchTranslation{};
         palette.clear();
         texels.clear();
@@ -4180,6 +4183,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         t.draws.swap(draws);
         t.segmentPalettes.swap(segmentPalettes);
         t.drawSegments.swap(drawSegments);
+        t.courseRuns.swap(courseRuns);
     }
 
     // ---- Texture replacement and dumping (chapter 11, Format P: the names of existing packs) --------------------
@@ -4802,7 +4806,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             counters.batchesSkippedTexture++;
             return;
         }
-        if (t.draws.empty()) {
+        if (t.draws.empty() && t.courseRuns.empty()) {
             counters.batchesEmpty++;
             return;
         }
@@ -4920,6 +4924,14 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         draw.state = t.state;
         draw.vertices = &t.vertices;
         draw.draws = &t.draws;
+        if (!t.courseRuns.empty()) {  // TASK-090 course cutover
+            draw.course = &batch.course.data;
+            draw.courseRuns = &t.courseRuns;
+            draw.courseX0 = t.courseScissor.x0;
+            draw.courseY0 = t.courseScissor.y0;
+            draw.courseX1 = t.courseScissor.x1;
+            draw.courseY1 = t.courseScissor.y1;
+        }
         draw.forceLinear = forcedBilinear_ == 1 || (forcedBilinear_ == 2 && batch.cls != PrimClass::Sprite);
         // TASK-090 2D overlay split: this batch writes the overlay target's RGBA8 coverage word through the storage
         // path (never the ROP or compute-fill paths, which pack GS frame words).
@@ -6417,6 +6429,20 @@ std::atomic<const void *> splitOwner{nullptr};
 
 }  // namespace
 
+// TASK-090 course cutover: what the front end did with VU1's track items, at the end of the session.
+void PrintCourseStats(const CourseFrontEndCounters &c, const Core2GpuStats &g) {
+    const auto n = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    std::fprintf(stderr, "[course] front end: items %llu vertices %llu off screen %llu; batches %llu, with ordinary primitives %llu; latches rebuilt %llu\n",
+                 n(c.items), n(c.vertices), n(c.offScreen), n(c.batches), n(c.mixedBatches), n(c.latchesRebuilt));
+    for (std::size_t why = 1; why < c.expandedItems.size(); ++why) {
+        if (c.expandedItems[why] == 0) continue;
+        std::fprintf(stderr, "[course] expanded on the CPU, %s: items %llu vertices %llu\n",
+                     CourseExpansionName(static_cast<CourseExpansion>(why)), n(c.expandedItems[why]), n(c.expandedVertices[why]));
+    }
+    std::fprintf(stderr, "[course] graphics card: items %llu in %llu draws, dispatches %llu, dispatch time %.3f ms in all\n", n(g.courseItems),
+                 n(g.courseDraws), n(g.courseDispatches), static_cast<double>(g.courseNs) / 1.0e6);
+}
+
 Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 Renderer::~Renderer() {
     const void *self = impl_.get();
@@ -6482,6 +6508,18 @@ bool Renderer::Init(const gpu::VulkanHandles &handles, std::string &error) {
         impl_->textureBudget_ = impl_->gpu_.Integrated() ? kTextureCacheBytesIntegrated : kTextureCacheBytes;
     }
     impl_->StartTextureReplacement();
+    if (gt4::coregs3::course::course_requested()) {  // TASK-090 course cutover
+        impl_->frontEnd_.SetCourseReference({&gt4::coregs3::course::run_course_record, &gt4::coregs3::course::scan_course_depths});
+        std::string courseError;
+        const bool courseReady = impl_->gpu_.PrepareCourse(courseError);
+        std::fprintf(stderr, "[course] CoreGS 2.0 %s%s\n", courseReady ? "takes VU1's track items" : "refuses VU1's track items: ",
+                     courseReady ? "" : courseError.c_str());
+        gt4::coregs3::course::set_course_consumer(courseReady);
+        std::atexit([] {
+            const auto *s = static_cast<const Impl *>(splitOwner.load(std::memory_order_acquire));
+            if (s != nullptr) PrintCourseStats(s->frontEnd_.CourseCounters(), s->gpu_.Stats());
+        });
+    }
     // TASK-186: the effect toggles this session took, one per item (Performance Mode is no bundle any more).
     // `on` means the effect is drawn; GT4_CORE2_PERF_<ITEM>=1 turns one off.
     std::fprintf(stderr,
@@ -6526,6 +6564,23 @@ bool Renderer::GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::s
     std::memcpy(s.gifScratch_.data(), bytes, byteCount);
     s.frontEnd_.GifTransfer(path, s.gifScratch_.data(), count);
     return true;
+}
+
+bool Renderer::CourseItem(const std::uint8_t *bytes, std::size_t byteCount) {
+    namespace course = gt4::coregs3::course;
+    Impl &s = *impl_;
+    ScopedUs gifTimer(s.clock_, &PhaseTimes::gif);
+    course::CourseRecord record;
+    if (byteCount < sizeof record) return false;
+    std::memcpy(&record, bytes, sizeof record);
+    if (record.vertex_count > course::kMaxItemVertices ||
+        byteCount != sizeof record + record.vertex_count * sizeof(course::GpuCourseInput)) {
+        return false;
+    }
+    // The VU1 output ring keeps every record at 16-byte steps.
+    if (s.frontEnd_.CourseItem(record, reinterpret_cast<const course::GpuCourseInput *>(bytes + sizeof record))) return true;
+    s.Fail("TASK-090: a course record that the front end cannot read");
+    return false;
 }
 
 bool Renderer::GifBusy(std::uint32_t path) const { return impl_->frontEnd_.GifBusy(path); }
@@ -6927,6 +6982,7 @@ void Renderer::SetCoregs3Overlay(bool enabled, bool replace3d) {
     // is meaningful only while the split asks for a checkpoint.
     s.replace3d_ = s.splitRequested_ && replace3d;
     if (!s.splitRequested_) s.RetireSplitOverlay();
+    if (s.splitRequested_) gt4::coregs3::course::set_course_consumer(false);  // the split follows every batch's vertices
     std::fprintf(stderr, "[core2] 2D overlay split %s%s, base 3D replace %s\n", s.splitRequested_ ? "on" : "off",
                  enabled && !allowed ? " (GT4_COREGS3_2D_OVERLAY=0)" : "", s.replace3d_ ? "on" : "off");
 }

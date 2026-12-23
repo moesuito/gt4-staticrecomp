@@ -32,6 +32,8 @@
 #define vkCmdCopyBuffer gt4_hwd_vkCmdCopyBuffer
 #define vkCmdCopyImageToBuffer gt4_hwd_vkCmdCopyImageToBuffer
 #define vkCmdDraw gt4_hwd_vkCmdDraw
+#define vkCmdDrawIndexed gt4_hwd_vkCmdDrawIndexed
+#define vkCmdBindIndexBuffer gt4_hwd_vkCmdBindIndexBuffer
 #define vkCmdEndRenderPass gt4_hwd_vkCmdEndRenderPass
 #define vkCmdPushConstants gt4_hwd_vkCmdPushConstants
 #define vkCmdSetScissor gt4_hwd_vkCmdSetScissor
@@ -96,6 +98,8 @@ inline PFN_vkCmdDispatch gt4_hwd_vkCmdDispatch = nullptr;
 inline PFN_vkCmdCopyBuffer gt4_hwd_vkCmdCopyBuffer = nullptr;
 inline PFN_vkCmdCopyImageToBuffer gt4_hwd_vkCmdCopyImageToBuffer = nullptr;
 inline PFN_vkCmdDraw gt4_hwd_vkCmdDraw = nullptr;
+inline PFN_vkCmdDrawIndexed gt4_hwd_vkCmdDrawIndexed = nullptr;
+inline PFN_vkCmdBindIndexBuffer gt4_hwd_vkCmdBindIndexBuffer = nullptr;
 inline PFN_vkCmdEndRenderPass gt4_hwd_vkCmdEndRenderPass = nullptr;
 inline PFN_vkCmdPushConstants gt4_hwd_vkCmdPushConstants = nullptr;
 inline PFN_vkCmdSetScissor gt4_hwd_vkCmdSetScissor = nullptr;

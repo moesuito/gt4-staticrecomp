@@ -180,6 +180,8 @@ public:
     bool ApplyGraphics(const gt4::live::Graphics &wanted, float shift);
 
     bool GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::size_t byteCount);
+    // TASK-090 course cutover: one record of coregs3_course_item.hpp in the place of the item's GIF packet on path 1.
+    bool CourseItem(const std::uint8_t *bytes, std::size_t byteCount);
     bool GifBusy(std::uint32_t path) const;
     void GifReset(std::uint32_t pathMask);
     bool WritePrivileged(std::uint32_t address, std::uint64_t value);

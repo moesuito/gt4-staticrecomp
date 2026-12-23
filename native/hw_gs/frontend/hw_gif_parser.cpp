@@ -323,6 +323,12 @@ uint32_t GifParser::SanitiseAdQ(uint32_t bits) {
     return bits;
 }
 
+void GifParser::NoteCoursePacket(uint32_t vertices) {
+    counters_.Add(Counter::GifTags);
+    counters_.Add(Counter::PackedItems, 3u * vertices);
+    counters_.Add(Counter::GifPacketsEnded);
+}
+
 bool GifParser::Busy(uint32_t path) const {
     if (path < 1 || path > 3) {
         return false;

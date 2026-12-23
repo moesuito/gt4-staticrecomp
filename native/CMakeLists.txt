@@ -506,10 +506,17 @@ target_compile_options(mtvu_journal_fixture PRIVATE /W4)
 # TASK-090: the VU1 tap lives with the worker that emits PATH1 (coregs3_tap.cpp); an unconfigured tap is one branch.
 # TASK-090 S1: the `.gt4gs` PATH2/PATH3 recorder lives next to it (coregs3_gsstream.cpp), written from the same EE
 # acceptance points; the file is written at shutdown from a preallocated ring.
+# TASK-090 course cutover: VU1's track program on the CPU, the shader's buffers and the item reader. A library of its own,
+# because the VU1 worker, the CORE2 renderer and the CoreGS 3.0 tools all use it. Pure C++.
+add_library(gt4_coregs3_course_core STATIC coregs3/coregs3_course_program.cpp coregs3/coregs3_course_batch.cpp
+    coregs3/coregs3_course_item.cpp)
+target_include_directories(gt4_coregs3_course_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
+target_compile_options(gt4_coregs3_course_core PRIVATE /W4)
 add_library(gt4_mtvu_runtime STATIC mtvu_runtime.cpp coregs3/coregs3_tap.cpp coregs3/coregs3_gsstream.cpp
     coregs3/coregs3_routing.cpp)
 target_include_directories(gt4_mtvu_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
-target_link_libraries(gt4_mtvu_runtime PUBLIC gt4_mtvu_journal gt4_mtvu_measure gt4_perf_probe gt4_quickfix)
+target_link_libraries(gt4_mtvu_runtime PUBLIC gt4_mtvu_journal gt4_mtvu_measure gt4_perf_probe gt4_quickfix
+    gt4_coregs3_course_core)
 target_compile_options(gt4_mtvu_runtime PRIVATE /W4)
 # TASK-035: GS stream protocol, shared-memory transport and .gscap v2 files (MIT, no donor or renderer code), the
 # game-side client (linked into the runtime by the slice191 capsule only) and their host-only controls.
@@ -536,8 +543,8 @@ add_library(gt4_coregs3 STATIC
     coregs3/coregs3_host_clock.cpp coregs3/coregs3_present.cpp
     coregs3/coregs3_sampler.cpp coregs3/coregs3_tap_file.cpp coregs3/coregs3_reflection.cpp
     coregs3/coregs3_vram.cpp coregs3/coregs3_world.cpp coregs3/coregs3_gsstream_file.cpp
-    coregs3/coregs3_gsdecode.cpp coregs3/coregs3_wet_composite.cpp coregs3/coregs3_live_world.cpp
-    coregs3/coregs3_course_program.cpp coregs3/coregs3_course_batch.cpp)
+    coregs3/coregs3_gsdecode.cpp coregs3/coregs3_wet_composite.cpp coregs3/coregs3_live_world.cpp)
+target_link_libraries(gt4_coregs3 PUBLIC gt4_coregs3_course_core)
 target_include_directories(gt4_coregs3 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
 target_compile_options(gt4_coregs3 PRIVATE /W4)
 # TASK-027 (CoreGS 2.0, development branch only): GT4_HW_GS=ON builds the HWR libraries, tools and tests (native/hw_gs)
@@ -894,6 +901,20 @@ if(GT4_VU1_GENERATED_DIR)
     # Suppressed for generated sources only, so warnings in hand-written code stay visible.
     set_source_files_properties("${GT4_VU1_GENERATED_DIR}/vu1_generated.cpp" ${vu1_generated_parts}
         PROPERTIES COMPILE_OPTIONS "-Wno-unused-label")
+    # TASK-090 course cutover: the 48 entries of VU1's track stubs in that table call coregs3_course_stub.cpp, which calls the
+    # generated functions unless GT4_COREGS3_COURSE=1 (scripts/coregs3_course_stubs.py says how). Needs the MTVU runtime.
+    if(GT4_PERF_RUNTIME_SOURCE MATCHES "slice26[0-9]-[a-z0-9-]+-runtime$|slice27[0-9]-[a-z0-9-]+-runtime$" AND TARGET gt4_mtvu_runtime)
+        set(course_stub_dir "${CMAKE_CURRENT_BINARY_DIR}/course_stubs")
+        execute_process(COMMAND "${GT4_PYTHON}" -I "${GT4_ROOT}/scripts/coregs3_course_stubs.py"
+                        "${GT4_VU1_GENERATED_DIR}" "${course_stub_dir}" COMMAND_ERROR_IS_FATAL ANY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GT4_ROOT}/scripts/coregs3_course_stubs.py"
+                     "${GT4_VU1_GENERATED_DIR}/manifest.json")
+        set_source_files_properties("${GT4_VU1_GENERATED_DIR}/vu1_generated.cpp" PROPERTIES
+            COMPILE_OPTIONS "-Wno-unused-label;/FI${course_stub_dir}/course_stub_rename.hpp;-Wno-undefined-internal")
+        target_sources(ps2runtime_vulkan PRIVATE coregs3/coregs3_course_stub.cpp)
+        set_source_files_properties(coregs3/coregs3_course_stub.cpp PROPERTIES
+            COMPILE_OPTIONS "/W4" INCLUDE_DIRECTORIES "${course_stub_dir}")
+    endif()
 elseif(GT4_PERF_RUNTIME_SOURCE AND GT4_PERF_RUNTIME_SOURCE MATCHES "slice151-vu1-aot-runtime$|slice154-vu1-flags-runtime$|slice155-vu1-full-runtime$|slice156-quickfix-runtime$|slice157-vu1-all-runtime$|slice158-quickfix2-runtime$|slice160-vu0-runtime$|slice164-quickfix3-runtime$|slice169-mtvu-measure-runtime$|slice170-mtvu-runtime$|slice172-mtvu-runtime$|slice178-main-runtime$|slice191-gs-stream-runtime$|slice181-license-runtime$|slice204-halt-runtime$|slice26[0-9]-[a-z0-9-]+-runtime$|slice27[0-9]-[a-z0-9-]+-runtime$")
     message(FATAL_ERROR "The VU1 AOT capsule requires GT4_VU1_GENERATED_DIR")
 endif()
@@ -1179,6 +1200,11 @@ add_executable(coregs3_course_program_fixture coregs3/coregs3_course_program_fix
 target_link_libraries(coregs3_course_program_fixture PRIVATE gt4_coregs3)
 target_compile_options(coregs3_course_program_fixture PRIVATE /W4)
 add_test(NAME native_coregs3_course_program COMMAND $<TARGET_FILE:coregs3_course_program_fixture>)
+# TASK-090 course cutover, step 3: the reader that takes a track item from VU1 memory, on made-up items.
+add_executable(coregs3_course_item_fixture coregs3/coregs3_course_item_fixture.cpp)
+target_link_libraries(coregs3_course_item_fixture PRIVATE gt4_coregs3_course_core)
+target_compile_options(coregs3_course_item_fixture PRIVATE /W4)
+add_test(NAME native_coregs3_course_item COMMAND $<TARGET_FILE:coregs3_course_item_fixture>)
 # TASK-090: the measured VU1 vertex transform (docs/COREGS3-HOOKS.md §10.2), on hand-checked pairs and synthetic cases.
 add_executable(coregs3_vertex_fixture coregs3/coregs3_vertex_fixture.cpp)
 target_link_libraries(coregs3_vertex_fixture PRIVATE gt4_coregs3)

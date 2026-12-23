@@ -90,6 +90,9 @@ public:
 
     float QLatch() const { return qLatch_; }
 
+    // TASK-090: what the counters say about a PACKED strip packet that the front end took as a course item instead.
+    void NoteCoursePacket(uint32_t vertices);
+
     // IN-366 A/B switch: PACKED STQ, RGBA, XYZF2 runs decoded in one loop (default on).
     void SetFastStrips(bool enabled) { fastStrips_ = enabled; }
     uint64_t FastStripVertices() const { return fastStripVertices_; }

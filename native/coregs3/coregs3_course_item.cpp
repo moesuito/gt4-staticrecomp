@@ -1,0 +1,349 @@
+#define _CRT_SECURE_NO_WARNINGS  // getenv
+#include "coregs3_course_item.hpp"
+
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define GT4_COURSE_SSE2 1
+#endif
+
+namespace gt4::coregs3::course {
+namespace {
+
+const std::uint8_t *qword_at(const std::uint8_t *memory, std::uint32_t index) { return memory + (index & (kVu1Qwords - 1)) * 16u; }
+
+Qword read_qword(const std::uint8_t *memory, std::uint32_t index) {
+  Qword value;
+  std::memcpy(value.data(), qword_at(memory, index), 16);
+  return value;
+}
+
+bool infinite(std::uint32_t bits) { return (bits & 0x7F800000u) == 0x7F800000u; }
+double value_of(std::uint32_t bits) { return (bits & 0x7F800000u) == 0 ? 0.0 : static_cast<double>(std::bit_cast<float>(bits)); }
+
+struct Bounds {
+  float low[4], high[4];
+};
+
+// Positions, UVs and colours of the item into the shader's records, as floats, and the bounds of the positions. `infinities`
+// is set when float input holds an infinity or a NaN.
+void read_vertices(const std::uint8_t *memory, std::uint32_t top, std::uint32_t count, bool integers, GpuCourseInput *out,
+                   Bounds &bounds, bool &infinities) {
+#ifdef GT4_COURSE_SSE2
+  __m128 low = _mm_set1_ps(3.0e38f), high = _mm_set1_ps(-3.0e38f);
+  const __m128i exponent = _mm_set1_epi32(0x7F800000);
+  __m128i large = _mm_setzero_si128(), odd = _mm_setzero_si128();
+  for (std::uint32_t v = 0; v < count; ++v) {
+    const __m128i position = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qword_at(memory, top + v)));
+    const __m128i uv = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qword_at(memory, top + 0x40u + v)));
+    const __m128i colour = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qword_at(memory, top + 0x80u + v)));
+    __m128 p, t;
+    if (integers) {
+      p = _mm_cvtepi32_ps(position);
+      t = _mm_mul_ps(_mm_cvtepi32_ps(uv), _mm_set1_ps(1.0f / 4096.0f));
+      // Beyond 24 bits the host rounds and the VU cuts: those items take the exact scalar conversion below.
+      large = _mm_or_si128(large, _mm_xor_si128(position, _mm_srai_epi32(position, 31)));
+      large = _mm_or_si128(large, _mm_and_si128(_mm_xor_si128(uv, _mm_srai_epi32(uv, 31)), _mm_setr_epi32(-1, -1, 0, 0)));
+    } else {
+      p = _mm_castsi128_ps(position);
+      t = _mm_castsi128_ps(uv);
+      odd = _mm_or_si128(odd, _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(position, exponent), exponent), _mm_setr_epi32(-1, -1, -1, 0)));
+      odd = _mm_or_si128(odd, _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(uv, exponent), exponent), _mm_setr_epi32(-1, -1, 0, 0)));
+    }
+    low = _mm_min_ps(low, p);
+    high = _mm_max_ps(high, p);
+    // position.xyz, uv.x | uv.y, rgba
+    const __m128 uuzz = _mm_shuffle_ps(p, t, _MM_SHUFFLE(0, 0, 2, 2));
+    _mm_storeu_ps(reinterpret_cast<float *>(&out[v]), _mm_shuffle_ps(p, uuzz, _MM_SHUFFLE(2, 0, 1, 0)));
+    out[v].uv[1] = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_shuffle_epi32(_mm_castps_si128(t), 0x55)));
+    const __m128i bytes = _mm_and_si128(colour, _mm_set1_epi32(0xFF));
+    const __m128i halves = _mm_packs_epi32(bytes, bytes);
+    out[v].rgba = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(halves, halves)));
+  }
+  _mm_storeu_ps(bounds.low, low);
+  _mm_storeu_ps(bounds.high, high);
+  alignas(16) std::uint32_t lanes[4];
+  _mm_store_si128(reinterpret_cast<__m128i *>(lanes), large);
+  const bool exact = ((lanes[0] | lanes[1] | lanes[2]) >> 24) == 0;
+  _mm_store_si128(reinterpret_cast<__m128i *>(lanes), odd);
+  infinities = (lanes[0] | lanes[1] | lanes[2]) != 0;
+  if (exact) return;
+#endif
+  // The same, one lane at a time, with the reference's own conversion.
+  infinities = false;
+  for (int axis = 0; axis < 3; ++axis) {
+    bounds.low[axis] = 3.0e38f;
+    bounds.high[axis] = -3.0e38f;
+  }
+  for (std::uint32_t v = 0; v < count; ++v) {
+    const Qword position = read_qword(memory, top + v), uv = read_qword(memory, top + 0x40u + v), colour = read_qword(memory, top + 0x80u + v);
+    CourseVertexInput vertex{{position[0], position[1], position[2]}, {uv[0], uv[1]}, colour};
+    if (integers) convert_course_input(vertex);
+    out[v].position = vertex.position;
+    out[v].uv = vertex.uv;
+    out[v].rgba = (colour[0] & 0xFFu) | (colour[1] & 0xFFu) << 8 | (colour[2] & 0xFFu) << 16 | (colour[3] & 0xFFu) << 24;
+    for (int axis = 0; axis < 3; ++axis) {
+      infinities = infinities || infinite(vertex.position[axis]) || (axis < 2 && infinite(vertex.uv[axis]));
+      const float value = std::bit_cast<float>(vertex.position[axis]);
+      bounds.low[axis] = std::min(bounds.low[axis], value);
+      bounds.high[axis] = std::max(bounds.high[axis], value);
+    }
+  }
+}
+
+// The eight corners of the item's box in clip space decide for all its vertices, because clip space is linear in the position.
+// The margin is far above single rounding (1e-5 of the largest term, single rounds at 6e-8).
+CourseRefusal place_box(const CourseConstants &constants, CourseOutput output, const Bounds &bounds, CourseRecord &record) {
+  const bool clips = output >= CourseOutput::clip_two_sided;
+  double base[4], size[4], low[3][4], high[3][4];
+  for (int lane = 0; lane < 4; ++lane) {
+    base[lane] = value_of(constants.column[3][lane]);
+    size[lane] = std::fabs(base[lane]);
+    for (int axis = 0; axis < 3; ++axis) {
+      const double column = value_of(constants.column[axis][lane]);
+      low[axis][lane] = column * bounds.low[axis];
+      high[axis][lane] = column * bounds.high[axis];
+      size[lane] += std::max(std::fabs(low[axis][lane]), std::fabs(high[axis][lane]));
+    }
+  }
+  const double margin = 1.0e-5 * std::max({size[0], size[1], size[2], size[3]});
+  const double guard[3] = {value_of(constants.guard[0]), value_of(constants.guard[1]), value_of(constants.guard[2])};
+  const double limit[3] = {infinite(constants.limit[0]) ? 3.4e38 : value_of(constants.limit[0]),
+                           infinite(constants.limit[1]) ? 3.4e38 : value_of(constants.limit[1]),
+                           infinite(constants.limit[2]) ? 3.4e38 : value_of(constants.limit[2])};
+  const double guard_w = value_of(constants.guard[3]);
+  const double scale_x = value_of(constants.scale[0]), scale_y = value_of(constants.scale[1]);
+  const double offset_x = value_of(constants.offset[0]), offset_y = value_of(constants.offset[1]);
+  bool inside = true, projects = true;
+  unsigned beyond = 0x3Fu;  // planes every corner so far is beyond, against |w| as CLIP does
+  double x0 = 1.0e30, y0 = 1.0e30, x1 = -1.0e30, y1 = -1.0e30;
+  for (unsigned corner = 0; corner < 8; ++corner) {
+    double clip[4];
+    for (int lane = 0; lane < 4; ++lane) {
+      clip[lane] = base[lane] + ((corner & 1u) != 0 ? high : low)[0][lane] + ((corner & 2u) != 0 ? high : low)[1][lane] +
+                   ((corner & 4u) != 0 ? high : low)[2][lane];
+    }
+    const double w = std::fabs(clip[3]);
+    for (int lane = 0; lane < 3; ++lane) {
+      if (clips) {
+        inside = inside && std::fabs(clip[lane] * guard[lane]) <= clip[3] * guard_w - margin;
+        if (!(clip[lane] > w + margin)) beyond &= ~(1u << (2 * lane));
+        if (!(clip[lane] < -w - margin)) beyond &= ~(2u << (2 * lane));
+      }
+      projects = projects && clip[lane] < limit[lane];
+    }
+    // The projection's own error is then below a thousandth of the picture.
+    projects = projects && clip[3] > 1000.0 * margin;
+    if (!projects) continue;
+    const double x = offset_x + clip[0] / clip[3] * scale_x, y = offset_y + clip[1] / clip[3] * scale_y;
+    x0 = std::min(x0, x);
+    x1 = std::max(x1, x);
+    y0 = std::min(y0, y);
+    y1 = std::max(y1, y);
+  }
+  if (clips) {
+    if (beyond != 0) {
+      record.draws_nothing = 1;
+      record.box = {0, 0, -1, -1};
+      return CourseRefusal::none;
+    }
+    if (!inside) return CourseRefusal::clipper;
+    if (!projects) {  // still inside the guard band, which bounds the picture
+      if (!(guard[0] > 0.0 && guard[1] > 0.0 && guard_w > 0.0)) return CourseRefusal::clipper;
+      const double wide = std::fabs(scale_x) * guard_w / guard[0], tall = std::fabs(scale_y) * guard_w / guard[1];
+      x0 = offset_x - wide, x1 = offset_x + wide, y0 = offset_y - tall, y1 = offset_y + tall;
+    }
+  } else if (!projects) {
+    return CourseRefusal::behind_eye;
+  }
+  // Two pixels for the projection's error and the cut to 12.4.
+  const double slack = 2.0 + 0.002 * std::max(std::fabs(scale_x), std::fabs(scale_y));
+  x0 -= slack, y0 -= slack, x1 += slack, y1 += slack;
+  if (!(x0 >= 0.0 && y0 >= 0.0 && x1 < 4095.0 && y1 < 4095.0)) return CourseRefusal::window;
+  record.box = {static_cast<std::int32_t>(x0 * 16.0), static_cast<std::int32_t>(y0 * 16.0), static_cast<std::int32_t>(x1 * 16.0) + 1,
+                static_cast<std::int32_t>(y1 * 16.0) + 1};
+  return CourseRefusal::none;
+}
+
+// ADC is a bias of 2048 or 3072 on the fog lane that sets bit 15 of XYZF2's last word. It only means "no triangle ends here"
+// while the lane itself, offset.w + scale.w * min(w, limit.w) / w, stays in 0..1024; GT4's fog is in 0..255.1 (0x4A40B0).
+bool usual_fog(const CourseConstants &constants) {
+  const double offset = value_of(constants.offset[3]), scale = value_of(constants.scale[3]), limit = value_of(constants.limit[3]);
+  return offset >= 0.0 && scale >= 0.0 && offset + scale <= 1000.0 && (constants.limit[3] & 0x80000000u) == 0 && limit >= 0.0;
+}
+
+bool finite(const CourseConstants &constants) {
+  std::uint32_t worst = 0;
+  const auto look = [&](const Qword &q) {
+    for (const std::uint32_t bits : q) worst = std::max(worst, bits & 0x7F800000u);
+  };
+  for (const Qword &column : constants.column) look(column);
+  look(constants.scale);
+  look(constants.offset);
+  look(constants.guard);
+  return worst != 0x7F800000u;
+}
+
+}  // namespace
+
+const char *course_refusal_name(CourseRefusal refusal) noexcept {
+  switch (refusal) {
+  case CourseRefusal::none: return "graphics card";
+  case CourseRefusal::other_program: return "other program";
+  case CourseRefusal::not_ready: return "renderer not ready";
+  case CourseRefusal::tag: return "GIF tag";
+  case CourseRefusal::strips: return "strip table";
+  case CourseRefusal::numbers: return "unusual numbers";
+  case CourseRefusal::clipper: return "may reach the clipper";
+  case CourseRefusal::behind_eye: return "reaches the eye plane";
+  case CourseRefusal::window: return "leaves the window";
+  }
+  return "?";
+}
+
+CourseRefusal read_course_item(const std::uint8_t *memory, std::uint32_t top, const CourseStub &stub, const CourseConstants &held,
+                               CourseItemRead &out) noexcept {
+  CourseRecord &record = out.record;
+  record = CourseRecord{};
+  const Qword tag = read_qword(memory, top + 0xC0u);
+  const std::uint32_t count = tag[0] & 0x7FFFu, prim = (tag[1] >> 15) & 0x7FFu;
+  const bool strip_tag = (tag[0] & 0x8000u) != 0 && ((tag[1] >> 14) & 1u) != 0 &&   // EOP, PRE
+                         ((tag[1] >> 26) & 3u) == 0 && (tag[1] >> 28) == 3u &&      // PACKED, three registers
+                         (tag[2] & 0xFFFu) == 0x412u;                               // STQ, RGBAQ, XYZF2
+  // A Gouraud triangle strip; a textured one with STQ coordinates.
+  const bool gouraud_strip = (prim & 7u) == 4u && (prim & 8u) != 0 && ((prim & 0x10u) == 0 || (prim & 0x100u) == 0);
+  if (!strip_tag || !gouraud_strip || count < 3 || count > kMaxItemVertices) return CourseRefusal::tag;
+
+  // Lane w of the UVs: how many strips, then 3 * (length - 2) of each. The program reads the low 16 bits.
+  const auto table = [&](std::uint32_t at) {
+    std::uint16_t value;
+    std::memcpy(&value, qword_at(memory, top + 0x40u + at) + 12, 2);
+    return static_cast<std::uint32_t>(value);
+  };
+  const std::uint32_t strips = table(0);
+  if (strips == 0 || strips > kMaxItemVertices / 3) return CourseRefusal::strips;
+  std::uint32_t covered = 0;
+  for (std::uint32_t s = 0; s < strips; ++s) {
+    const std::uint32_t size = table(1 + s);
+    if (size == 0 || size % 3 != 0 || covered + size / 3 + 2 > count) return CourseRefusal::strips;
+    record.strip_start[covered / 32] |= 1u << (covered % 32);
+    covered += size / 3 + 2;
+  }
+  if (covered != count) return CourseRefusal::strips;
+
+  if (stub.loads_constants) {
+    CourseConstants &c = record.constants;
+    for (std::uint32_t i = 0; i < 4; ++i) c.column[i] = read_qword(memory, top + 0xC1u + i);
+    c.scale = read_qword(memory, top + 0xC5u);
+    c.offset = read_qword(memory, top + 0xC6u);
+    c.limit = read_qword(memory, top + 0xC7u);
+    c.guard = read_qword(memory, top + 0xC8u);
+  } else {
+    record.constants = held;
+  }
+  if (!finite(record.constants) || !usual_fog(record.constants)) return CourseRefusal::numbers;
+  record.prim = prim;
+  record.vertex_count = count;
+  record.output = static_cast<std::uint32_t>(stub.output);
+  Bounds bounds;
+  bool infinities = false;
+  read_vertices(memory, top, count, stub.dispatches_itop, out.vertices.data(), bounds, infinities);
+  if (infinities) return CourseRefusal::numbers;
+  return place_box(record.constants, stub.output, bounds, record);
+}
+
+void convert_item_in_place(std::uint8_t *memory, std::uint32_t top, const CourseItemRead &item) noexcept {
+  for (std::uint32_t v = 0; v < item.record.vertex_count; ++v) {
+    std::memcpy(memory + ((top + v) & (kVu1Qwords - 1)) * 16u, item.vertices[v].position.data(), 12);
+    std::memcpy(memory + ((top + 0x40u + v) & (kVu1Qwords - 1)) * 16u, item.vertices[v].uv.data(), 8);
+  }
+}
+
+bool run_course_record(const CourseRecord &record, const GpuCourseInput *vertices, CourseResult &result, std::string &error) {
+  if (record.vertex_count < 3 || record.vertex_count > kMaxItemVertices || record.output > 5) {
+    error = "a damaged course record";
+    return false;
+  }
+  std::array<CourseVertexInput, kMaxItemVertices> input;
+  std::array<std::uint32_t, kMaxItemVertices> strips{};
+  std::size_t strip_count = 0;
+  for (std::uint32_t v = 0; v < record.vertex_count; ++v) {
+    input[v].position = vertices[v].position;
+    input[v].uv = vertices[v].uv;
+    for (std::size_t lane = 0; lane < 4; ++lane) input[v].colour[lane] = (vertices[v].rgba >> (8 * lane)) & 0xFFu;
+    if (((record.strip_start[v / 32] >> (v % 32)) & 1u) != 0) ++strip_count;
+    if (strip_count == 0) {
+      error = "a course record without a first strip";
+      return false;
+    }
+    ++strips[strip_count - 1];
+  }
+  CourseStub stub;
+  stub.output = static_cast<CourseOutput>(record.output);
+  return run_course_program(record.constants, stub, {input.data(), record.vertex_count}, {strips.data(), strip_count}, result, error);
+}
+
+bool course_requested() {
+  static const bool requested = [] {
+    const char *value = std::getenv("GT4_COREGS3_COURSE");
+    if (value == nullptr || std::strcmp(value, "0") == 0) return false;
+    if (std::strcmp(value, "1") != 0) {
+      std::fprintf(stderr, "[course] GT4_COREGS3_COURSE must be unset, 0 or 1: off\n");
+      return false;
+    }
+    for (const char *name : {"GT4_COREGS3_TAP", "GT4_COREGS3_VRAM", "GT4_COREGS3_GSSTREAM", "GT4_COREGS3_PASS_COST", "GT4_COREGS3_DROP_PASSES",
+                             "GT4_CEILING_DROP_PATH1", "GT4_VU1_VERIFY"}) {
+      const char *other = std::getenv(name);
+      if (other == nullptr || *other == '\0' || std::strcmp(other, "0") == 0) continue;
+      std::fprintf(stderr, "[course] off: %s needs every PATH1 packet\n", name);
+      return false;
+    }
+    const char *mode = std::getenv("GT4_COREGS3");
+    if (mode != nullptr && std::strcmp(mode, "present") == 0) {
+      std::fprintf(stderr, "[course] off: GT4_COREGS3=present reads the PATH1 packets\n");
+      return false;
+    }
+    std::fprintf(stderr, "[course] GT4_COREGS3_COURSE=1: the graphics card runs VU1's track program\n");
+    return true;
+  }();
+  return requested;
+}
+
+namespace {
+std::atomic<bool> g_consumer{false};
+CourseWorkerCounters g_worker_counters;
+}  // namespace
+
+void set_course_consumer(bool ready) noexcept { g_consumer.store(ready, std::memory_order_release); }
+bool course_consumer() noexcept { return g_consumer.load(std::memory_order_acquire); }
+CourseWorkerCounters &course_worker_counters() noexcept { return g_worker_counters; }
+
+void print_course_worker_report(std::FILE *out) {
+  if (!course_requested()) return;
+  const CourseWorkerCounters &c = g_worker_counters;
+  std::uint64_t items = 0, vertices = 0;
+  for (std::size_t i = 0; i < kCourseRefusalCount; ++i) {
+    if (static_cast<CourseRefusal>(i) == CourseRefusal::other_program) continue;
+    items += c.items[i];
+    vertices += c.vertices[i];
+  }
+  const auto number = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+  std::fprintf(out, "[course] track items %llu, vertices %llu; items that draw nothing %llu; state packets %llu\n", number(items), number(vertices),
+               number(c.draws_nothing), number(c.state_packets));
+  for (std::size_t i = 0; i < kCourseRefusalCount; ++i) {
+    if (c.items[i] == 0) continue;
+    const bool track = static_cast<CourseRefusal>(i) != CourseRefusal::other_program;
+    std::fprintf(out, "[course] %-22s items %llu (%.2f%%) vertices %llu (%.2f%%)\n", course_refusal_name(static_cast<CourseRefusal>(i)), number(c.items[i]),
+                 track && items != 0 ? 100.0 * static_cast<double>(c.items[i]) / static_cast<double>(items) : 0.0, number(c.vertices[i]),
+                 track && vertices != 0 ? 100.0 * static_cast<double>(c.vertices[i]) / static_cast<double>(vertices) : 0.0);
+  }
+  if (c.verified != 0)
+    std::fprintf(out, "[course] verified %llu items against the microcode: %llu differ; register lanes filled with garbage %llu\n", number(c.verified),
+                 number(c.verify_differences), number(c.poisoned_lanes));
+}
+
+}  // namespace gt4::coregs3::course

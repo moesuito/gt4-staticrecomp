@@ -52,6 +52,8 @@ bool load_device_entry_points(VkInstance instance, std::vector<std::string> &mis
   resolve(gt4_hwd_vkCmdEndQuery, proc, instance, "vkCmdEndQuery", missing);
   resolve(gt4_hwd_vkCmdCopyImageToBuffer, proc, instance, "vkCmdCopyImageToBuffer", missing);
   resolve(gt4_hwd_vkCmdDraw, proc, instance, "vkCmdDraw", missing);
+  resolve(gt4_hwd_vkCmdDrawIndexed, proc, instance, "vkCmdDrawIndexed", missing);
+  resolve(gt4_hwd_vkCmdBindIndexBuffer, proc, instance, "vkCmdBindIndexBuffer", missing);
   resolve(gt4_hwd_vkCmdEndRenderPass, proc, instance, "vkCmdEndRenderPass", missing);
   resolve(gt4_hwd_vkCmdPushConstants, proc, instance, "vkCmdPushConstants", missing);
   resolve(gt4_hwd_vkCmdSetScissor, proc, instance, "vkCmdSetScissor", missing);
