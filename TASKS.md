@@ -4862,21 +4862,11 @@ TASK-213; the studies on `task/213-native-settings` stay as the map of what can 
 - Changes settings on the fly. The first example is the 360 camera on the right stick: on by default, and off gives the
   stick back to the throttle and brake. Each option carries a short explanation.
 
-**Plan (proposal, for the owner's word before the code).**
-1. **The layer.** One panel drawn over the finished picture, from the CoreGS 2.0 HUD layer of TASK-135
-   (`native/hw_gs/hud/`: our own, MIT, 26.6 us per presentation). While it is open the game reads a neutral pad and the
-   wheel's forces stop; closed, it costs nothing. GSdx draws in another process, so its menu is a second step.
-2. **The model.** One table of options (name, help, values, live or next start) with fixtures for navigation and both
-   languages, apart from the drawing and the input.
-3. **First options, all live:** 360 camera, field of view, full trigger range, performance display, fullscreen, wheel force
-   strength; then Quit Game with a confirmation (the goal of TASK-212). Options that need a restart say so.
-4. **Saving.** The game writes its changes to a small file and the launcher merges them, so the launcher and the menu never
-   disagree (the `game-changes.toml` idea of TASK-213).
+**Decided (owner, 2026-12-22):** Select + Start held for a second, or F1; the race pauses while the menu is open; it should look
+good and move, in Portuguese and English.
 
-**Open questions for the owner:** the shortcut on the controller (proposal: hold Select + Start for one second; F1 on the
-keyboard), and whether a single-player race pauses while the menu is open (proposal: yes, by opening the game's own pause).
-
-**Acceptance:** with the menu closed every identity gate is unchanged; with it open the race clock is identical; the owner's
-test with a controller, a keyboard and a wheel in both games.
-
-**State:** planned for rc18.
+**State: in progress** on `task/218-overlay-menu`; design, files and acceptance in `docs/tasks/RC18-OVERLAY-MENU.md`.
+- Done: the menu, its animated look drawn by the graphics card, the pause, controller, wheel, keyboard and mouse, the rows (360
+  camera, zoom, full trigger range, wheel force, performance display, fullscreen, language, quit), and saving through the launcher
+  or a direct start.
+- Open: a run in the game's window, the Spec II build, the owner's test, the rc18 notes. With GSdx the menu does not open yet.
