@@ -350,11 +350,26 @@ void check_config() {
   check(menu.values.at("camera_360") == "0" && menu.values.at("fullscreen") == "0" && menu.values.at("trigger_full_range") == "1" &&
             menu.values.at("hw_hud") == "fps" && menu.values.size() == 8,
         "the menu's choices win over game.ini");
-  check(has(sa::config_environment(menu), "GT4_CAMERA_ZOOM", "125") && has(sa::config_environment(menu), "GT4_STEERING_CURVE", "quadratic"),
+  check(has(sa::config_environment(menu), "GT4_CAMERA_ZOOM", "125") && has(sa::config_environment(menu), "GT4_ANALOG", "lstick_curve=quadratic"),
         "TASK-220, TASK-221: the steering response and the zoom of the last session");
   sa::apply_menu_changes(menu, {{"camera_zoom", "400"}, {"lstick_curve", "steep"}});
-  check(menu.values.at("camera_zoom") == "125" && menu.values.at("steering_curve") == "quadratic", "a wrong zoom or curve changes nothing");
+  check(menu.values.at("camera_zoom") == "125" && menu.values.at("analog") == "lstick_curve=quadratic", "a wrong zoom or curve changes nothing");
   check(sa::parse_config("camera_zoom=49\ncamera_zoom=201\ncamera_zoom=1.5\ncamera_zoom=\n").warnings.size() == 4, "camera_zoom takes 50 to 200");
+  // TASK-222: the graphics settings, in the launcher's words, over the ones it wrote.
+  sa::Config live = sa::parse_config("renderer=coregs20\npresent_mode=fifo\nhw_scale=4\nhw_effect_flares=0\nhw_frame_skip_adaptive=1\nhw_postfx=fxaa\n"
+                                     "menu_render_scales=50:2,75:3,100:4,125:5\nmenu_textures=C:\\Textures\n");
+  check(live.warnings.empty() && has(sa::config_environment(live), "GT4_MENU_RENDER_SCALES", "50:2,75:3,100:4,125:5") &&
+            has(sa::config_environment(live), "GT4_MENU_TEXTURES", "C:\\Textures"), "what the menu offers");
+  check(sa::parse_config("menu_render_scales=high\n").warnings.size() == 1, "steps that are none are refused");
+  sa::apply_menu_changes(live, {{"render_scale", "75"}, {"vsync", "off"}, {"frame_rate", "30"}, {"effect_flares", "false"}, {"effect_road_sheen", "true"},
+                                {"effect_targets", "1x"}, {"fxaa", "false"}, {"coregs_sharpening", "medium"}, {"texture_load", "true"}, {"r2_deadzone", "5"}});
+  const auto &now = live.values;
+  check(now.at("hw_scale") == "3" && now.at("present_mode") == "immediate" && now.at("hw_frame_skip") == "2" && now.count("hw_frame_skip_adaptive") == 0, "scale, VSync and 30 FPS");
+  check(now.at("hw_effect_flares") == "1" && now.at("hw_effect_road_sheen") == "0" && now.at("hw_effect_targets") == "1", "the effects, by the variables that turn them off");
+  check(now.count("hw_postfx") == 0 && now.at("hw_sharpening") == "0.2" && now.at("hw_textures") == "C:\\Textures" && now.at("analog") == "r2_deadzone=5", "the picture and the triggers");
+  sa::apply_menu_changes(live, {{"render_scale", "99"}, {"frame_rate", "60"}, {"coregs_sharpening", "off"}, {"texture_load", "false"}, {"vsync", "on"}, {"fxaa", "true"}});
+  check(now.at("hw_scale") == "3" && now.at("hw_frame_skip_adaptive") == "1" && now.count("hw_frame_skip") == 0 && now.count("hw_sharpening") == 0 &&
+            now.count("hw_textures") == 0 && now.at("present_mode") == "fifo" && now.at("hw_postfx") == "fxaa", "and back; a step that does not exist changes nothing");
   sa::apply_menu_changes(menu, {{"performance_hud", "off"}, {"fullscreen", "banana"}});
   check(menu.values.count("hw_hud") == 0 && menu.values.at("fullscreen") == "0", "no performance display; a wrong value changes nothing");
 

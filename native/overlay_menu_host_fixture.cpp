@@ -41,6 +41,7 @@ struct Game {
   int frames = 0, frames_until_window_closes = -1;
   int width = 1280, height = 720;
   bool may_open = true;
+  gt4::live::Graphics graphics;
   std::unique_ptr<Host> host;
 
   void event(const char *name) {
@@ -78,7 +79,15 @@ struct Game {
     controls.remember = [this](const std::string &id, const std::string &value) { host->remember(id, value); };
     controls.fullscreen = [] { return false; };
     controls.set_fullscreen = [this](bool on) { event(on ? "fullscreen" : "windowed"); };
-    controls.set_steering_curve = [this](gt4::controls::Curve curve) { event(gt4::controls::curve_name(curve)); };
+    controls.analog = gt4::controls::default_controls();
+    controls.set_analog = [this](const std::string &id, const std::string &value) { event((id + "=" + value).c_str()); };
+    controls.graphics = gt4::live::Graphics{};
+    controls.set_graphics = [this](const gt4::live::Graphics &wanted) { graphics = wanted; event("graphics"); };
+    controls.scales = parse_render_scales("50:2,75:3,100:4,125:5,150:6,175:7,200:8");
+    controls.graphics->scale = 4;
+    controls.has_textures = true;
+    controls.frame_rate = 60;
+    controls.set_frame_rate = [this](int rate) { event(rate == 30 ? "30" : "60"); };
     controls.force_strength = [] { return 1.0; };
     controls.set_force_strength = [](double) {};
     controls.language = [] { return Language::pt_br; };
@@ -86,7 +95,7 @@ struct Game {
     controls.quit = [this] { event("quit"); frames_until_window_closes = frames; };
     return controls;
   }
-  Game() { host = std::make_unique<Host>(game_rows(controls()), Language::pt_br, ports()); }
+  Game() { host = std::make_unique<Host>(game_rows(controls()), Language::pt_br, ports(), game_pages()); }
 
   void press(const char *keys) {
     TestScript script;
@@ -110,7 +119,9 @@ struct Game {
 std::string down_to(const std::string &id) {
   Game game;
   std::string keys;
+  int page = 0;
   for (const Row &row : game_rows(game.controls())) {
+    if (row.page != page) keys = std::string(static_cast<std::size_t>(page = row.page), 'n');
     if (row.id == id) return keys;
     keys += 'd';
   }
@@ -172,7 +183,7 @@ void test_changes() {
   if (has_camera) {
     Game game;
     gt4::camera360::set_enabled(true);
-    game.host = std::make_unique<Host>(game_rows(game.controls()), Language::en_us, game.ports());
+    game.host = std::make_unique<Host>(game_rows(game.controls()), Language::en_us, game.ports(), game_pages());
     game.host->keep({{"performance_hud", "fps"}});
     game.press((down_to("camera_360") + "ab").c_str());
     game.open();
@@ -189,7 +200,7 @@ void test_changes() {
   Game game;
   gt4::trigger_range::set_enabled(false);
   game.press((down_to("trigger_full_range") + "a").c_str());
-  for (const char key : down_to("performance_hud").substr(down_to("trigger_full_range").size()) + "rr.b") {
+  for (const char key : "p" + down_to("performance_hud").substr(1) + "rr.b") {
     TestScript script;
     script.parse((std::string("0:") + key).c_str());
     Inputs now;
@@ -203,8 +214,13 @@ void test_changes() {
   Game steered;
   steered.press((down_to(kSteeringRow) + "rrb").c_str());
   steered.open();
-  check(steered.has("quadratic") && steered.has("cubic") && gt4::menu_changes::from_text(steered.saved).at("lstick_curve") == "cubic",
+  check(steered.has("lstick_curve=quadratic") && steered.has("lstick_curve=cubic") && gt4::menu_changes::from_text(steered.saved).at("lstick_curve") == "cubic",
         "the steering response, at once and for the launcher");
+
+  Game zone;
+  zone.press((down_to("r2_deadzone") + "lb").c_str());
+  zone.open();
+  check(zone.has("r2_deadzone=11") && gt4::menu_changes::from_text(zone.saved).at("r2_deadzone") == "11", "a dead zone, one percent at a time");
 
   Game zoomed;
   zoomed.press((down_to(kZoomRow) + "rb").c_str());
@@ -217,6 +233,58 @@ void test_changes() {
   }
   set_zoom_percent(100);
   check(gt4::fov_adjust::current_steps() == 0, "1.00x is the game's own camera");
+}
+
+// TASK-222: the graphics rows share one copy of the settings; the scale waits for the menu to close.
+void test_graphics() {
+  Game game;
+  game.press((down_to("fxaa") + "a" + "d" + "rr" + "dd" + "a" + "b").c_str());  // anti-aliasing, sharpening twice, and the light flares off
+  game.open();
+  const gt4::menu_changes::Changes saved = gt4::menu_changes::from_text(game.saved);
+  check(game.graphics.fxaa && game.graphics.sharpening == 2 && !game.graphics.flares && game.graphics.road_sheen && game.graphics.scale == 4, "each row changes its own part");
+  check(saved == gt4::menu_changes::Changes{{"coregs_sharpening", "medium"}, {"effect_flares", "false"}, {"fxaa", "true"}}, "in the launcher's words");
+
+  Game slower;
+  slower.press((down_to("frame_rate") + "rb").c_str());
+  slower.open();
+  check(slower.has("30") && gt4::menu_changes::from_text(slower.saved).at("frame_rate") == "30", "30 FPS");
+
+  // The scale: the work after the menu closed holds the game, says how far it is, and Back leaves it.
+  for (const bool impatient : {false, true}) {
+    Game scaled;
+    int asked = 0;
+    bool skipped = false, shown_progress = false;
+    Ports ports = scaled.ports();
+    ports.finish = [&]() -> std::optional<Ports::Work> {
+      check(!scaled.host->menu().is_open(), "nothing is made ready while the menu is open");
+      if (scaled.graphics.scale == 4) return std::nullopt;
+      ++asked;
+      if (skipped || asked > 200) return std::nullopt;
+      return Ports::Work{asked / 2, asked < 4 ? 0 : 100};
+    };
+    ports.skip = [&] { skipped = true; };
+    ports.show = [&](const Scene &scene) { shown_progress |= scene.places().empty() && !scene.shapes().empty(); };
+    scaled.host = std::make_unique<Host>(game_rows(scaled.controls()), Language::en_us, ports, game_pages());
+    scaled.press((down_to(kScaleRow) + "rrb").c_str());
+    if (impatient) {
+      Inputs back;
+      back.keys[static_cast<std::size_t>(Key::back)] = true;
+      scaled.inputs.insert(scaled.inputs.end(), 40, Inputs{});
+      scaled.inputs.push_back(back);
+      scaled.inputs.push_back({});
+    }
+    scaled.open();
+    check(scaled.graphics.scale == 6 && gt4::menu_changes::from_text(scaled.saved).at("render_scale") == "150", "two steps up, saved as the launcher's percentage");
+    check(shown_progress && skipped == impatient && (impatient ? asked < 100 : asked > 200), impatient ? "Back leaves the preparation" : "the game waits for the preparation");
+    check(scaled.events.back() == "released", "and goes on");
+  }
+  // The picture of a card that has none of the launcher's steps, and a text that is no list.
+  GameControls odd = Game().controls();
+  odd.graphics->scale = 9;
+  check(scale_choices(odd).back().multiplier == 9 && scale_choices(odd).back().percent == 0, "a scale that is no step is offered too");
+  check(parse_render_scales("50:2,75:2,100:3,125:3").size() == 2 && parse_render_scales("50:2,75:2,100:3,125:3")[0].percent == 75, "the same scale once, by the step closest to 100");
+  check(parse_render_scales("").empty() && parse_render_scales(nullptr).empty() && parse_render_scales("4").empty() && parse_render_scales("50:3,75:2").empty() &&
+            parse_render_scales("100:13").empty(), "a text that is no list of scales");
 }
 
 void test_leaving() {
@@ -235,25 +303,38 @@ void test_leaving() {
 void test_mouse() {
   Game game;
   Scene scene;
-  Menu same(game_rows(game.controls()), Language::pt_br);
+  Menu same(game_rows(game.controls()), Language::pt_br, game_pages());
   same.open();
   scene.open();
   scene.draw(same.view(), Buttons::xbox, game.width, game.height, 1.0f / 60.0f);
-  const std::size_t row = down_to("fullscreen").size();
+  const Rect tab = scene.page_places()[1];
+  same.press(Key::next_page);
+  std::size_t row = 0;
+  for (const View::Item &item : same.view().items) {
+    if (item.id == "performance_hud") break;
+    ++row;
+  }
+  scene.draw(same.view(), Buttons::xbox, game.width, game.height, 1.0f / 60.0f);
   const Rect place = scene.places()[row].row;
-  Inputs away, over, click;
+  check(down_to("performance_hud").size() == row + 1, "the rows are where the keys find them");
+  Inputs away, over, click, on_tab, tab_click;
+  on_tab.mouse_x = tab.left + 4;
+  on_tab.mouse_y = (tab.top + tab.bottom) / 2;
+  tab_click = on_tab;
+  tab_click.mouse_button = true;
+  gt4::overlay::performance_display_request().store(gt4::overlay::kFromStart);
   away.mouse_button = true;  // down since before the menu opened: not a click
   over.mouse_x = place.left + 4;
   over.mouse_y = (place.top + place.bottom) / 2;
   click = over;
   click.mouse_button = true;
-  game.inputs = {away, over, click, click, over};
+  game.inputs = {away, on_tab, tab_click, on_tab, over, click, click, over};
   Inputs back;
   back.keys[static_cast<std::size_t>(Key::back)] = true;
   game.inputs.push_back(back);
   game.open();
   check(place.right > place.left, "the row is in sight");
-  check(game.has("fullscreen") && !game.has("windowed"), "one click changes the row under the mouse once");
+  check(gt4::overlay::performance_display_request().load() == gt4::overlay::kHudFps, "a click on a page's name, then one click changes the row under the mouse once");
 }
 
 void test_texts() {
@@ -272,8 +353,8 @@ void test_texts() {
     for (const Row &row : game_rows(game.controls())) check(!row.label.in(language).empty() && !row.help.in(language).empty(), row.id.c_str());
   }
   Inputs inputs;
-  add_wheel_keys(1u << 2, 5, inputs);  // Circle, hat down-left
-  check(inputs.keys == std::array<bool, KeyRepeat::kKeys>{false, true, true, false, false, true}, "the wheel's hat and buttons");
+  add_wheel_keys((1u << 2) | (1u << 4), 5, inputs);  // Circle, R1, hat down-left
+  check(inputs.keys == std::array<bool, KeyRepeat::kKeys>{false, true, true, false, false, true, false, true}, "the wheel's hat and buttons");
 }
 
 }  // namespace
@@ -283,6 +364,7 @@ int main() {
   test_opening();
   test_function_key();
   test_changes();
+  test_graphics();
   test_leaving();
   test_mouse();
   test_texts();

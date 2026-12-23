@@ -7,6 +7,7 @@
 // implement the backend include Vulkan headers.
 #pragma once
 
+#include "../live_graphics.hpp"
 #include "hw_gs_options.hpp"
 
 #include <cstddef>
@@ -179,6 +180,11 @@ public:
   // expanded over the session's scale (GT4_HW_SCALE) and `added` receives how many keys that added beyond the 1x shapes.
   bool prepare_shaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
                        std::size_t *recorded = nullptr, std::size_t *added = nullptr);
+  // TASK-222: the same for the scale the player chose in a running game, on a thread of its own while the menu is open.
+  void prepare_scale(int scale, gt4::live::ShaderWork &work);
+  // TASK-222: the graphics settings of a running game, between two frames. The picture on screen is composed again with them. Returns
+  // what holds now: a scale that does not fit the card stays as it was.
+  gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted);
 
   void set_stream_event_handler(StreamEventHandler handler, void *context);
 

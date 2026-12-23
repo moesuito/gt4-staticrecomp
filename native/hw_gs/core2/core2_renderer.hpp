@@ -9,6 +9,7 @@
 // GT4_HW_CORE=2.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -16,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "../../live_graphics.hpp"
 #include "../writeback/hw_gs_writeback.hpp"
 
 namespace hwgs::core2 {
@@ -141,7 +143,11 @@ public:
     std::uint32_t Scale() const;
     bool Init(const gpu::VulkanHandles &handles, std::string &error);
     bool PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
-                        std::size_t *recorded = nullptr, std::size_t *added = nullptr);  // IN-507; TASK-204 `recorded`, TASK-206 `added`
+                        std::size_t *recorded = nullptr, std::size_t *added = nullptr, std::uint32_t atScale = 0,
+                        const std::atomic<bool> *stop = nullptr);  // IN-507; TASK-204 `recorded`, TASK-206 `added`, TASK-222 the rest
+    // TASK-222: the player changed the graphics settings in the menu, with the game held between two frames. `shift` is SetScale's for
+    // the wanted scale. False: the scale did not fit and the old one stays (Scale()), or the renderer failed.
+    bool ApplyGraphics(const gt4::live::Graphics &wanted, float shift);
 
     bool GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::size_t byteCount);
     bool GifBusy(std::uint32_t path) const;

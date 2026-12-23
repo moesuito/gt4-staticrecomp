@@ -88,14 +88,36 @@ std::optional<int> proposed_value(const Row &row, Key key) {
 
 }  // namespace
 
-Menu::Menu(std::vector<Row> rows, Language language) : rows_(std::move(rows)), language_(language) {
+Menu::Menu(std::vector<Row> rows, Language language, std::vector<Text> pages) : rows_(std::move(rows)), pages_(std::move(pages)), language_(language) {
   if (rows_.empty()) throw std::invalid_argument("overlay menu: no rows");
-  for (const Row &row : rows_) validate_row(row);
+  const int count = std::max(static_cast<int>(pages_.size()), 1);
+  for (const Row &row : rows_) {
+    validate_row(row);
+    if (row.page < 0 || row.page >= count) throw std::invalid_argument("overlay menu: row " + row.id + " is on a page that does not exist");
+  }
+  for (int page = 0; page < count; ++page) {
+    if (first_row(page) < 0) throw std::invalid_argument("overlay menu: a page has no rows");
+    row_of_page_.push_back(first_row(page));
+  }
+}
+
+int Menu::first_row(int page) const {
+  for (std::size_t i = 0; i < rows_.size(); ++i)
+    if (rows_[i].page == page) return static_cast<int>(i);
+  return -1;
+}
+
+int Menu::row_of_item(int item) const {
+  for (std::size_t i = 0; i < rows_.size() && item >= 0; ++i)
+    if (rows_[i].page == page_ && item-- == 0) return static_cast<int>(i);
+  return -1;
 }
 
 void Menu::open() {
   open_ = true;
-  selected_ = 0;
+  page_ = 0;
+  for (std::size_t page = 0; page < row_of_page_.size(); ++page) row_of_page_[page] = first_row(static_cast<int>(page));
+  selected_ = row_of_page_[0];
   asking_ = false;
   yes_selected_ = false;
   ++revision_;
@@ -136,6 +158,9 @@ void Menu::press(Key key) {
         yes_selected_ = false;
         ++revision_;
         return;
+      case Key::previous_page:
+      case Key::next_page:
+        return;
     }
     return;
   }
@@ -145,7 +170,9 @@ void Menu::press(Key key) {
     case Key::up:
     case Key::down: {
       const int delta = key == Key::up ? -1 : 1;
-      const int next = ((selected_ + delta) % count + count) % count;  // wraps both ways
+      int next = selected_;
+      do next = ((next + delta) % count + count) % count;  // wraps both ways, within the page
+      while (rows_[static_cast<std::size_t>(next)].page != page_);
       if (next != selected_) {
         selected_ = next;
         ++revision_;
@@ -155,6 +182,12 @@ void Menu::press(Key key) {
     case Key::back:
       close();
       return;
+    case Key::previous_page:
+    case Key::next_page: {
+      const int pages = static_cast<int>(row_of_page_.size());
+      show_page((page_ + (key == Key::next_page ? 1 : pages - 1)) % pages);
+      return;
+    }
     case Key::left:
     case Key::right:
     case Key::accept:
@@ -181,19 +214,27 @@ void Menu::change(Row &row, int value) {
   if (row.apply) row.apply(value);
 }
 
-void Menu::point_at(int row) {
+void Menu::show_page(int page) {
+  if (!open_ || asking_ || page == page_ || page < 0 || page >= static_cast<int>(row_of_page_.size())) return;
+  row_of_page_[static_cast<std::size_t>(page_)] = selected_;
+  page_ = page;
+  selected_ = row_of_page_[static_cast<std::size_t>(page)];
+  ++revision_;
+}
+
+void Menu::point_at(int item) {
   if (!open_ || asking_) return;
-  if (row < 0 || row >= static_cast<int>(rows_.size())) return;
+  const int row = row_of_item(item);
+  if (row < 0) return;
   if (row != selected_) {
     selected_ = row;
     ++revision_;
   }
 }
 
-void Menu::click(int row, bool on_left_arrow, bool on_right_arrow) {
-  if (!open_ || asking_) return;
-  if (row < 0 || row >= static_cast<int>(rows_.size())) return;
-  point_at(row);
+void Menu::click(int item, bool on_left_arrow, bool on_right_arrow) {
+  if (!open_ || asking_ || row_of_item(item) < 0) return;
+  point_at(item);
   if (on_left_arrow) {
     press(Key::left);
   } else if (on_right_arrow) {
@@ -240,9 +281,13 @@ View Menu::view() const {
   view.change = words.change;
   view.leave = words.leave;
   view.language = language_;
+  for (std::size_t page = 0; page < pages_.size(); ++page) view.pages.push_back({pages_[page].in(language_), static_cast<int>(page) == page_});
+  for (int page = 0; page < static_cast<int>(row_of_page_.size()); ++page)
+    view.most_rows = std::max(view.most_rows, static_cast<int>(std::count_if(rows_.begin(), rows_.end(), [page](const Row &row) { return row.page == page; })));
   view.items.reserve(rows_.size());
   for (std::size_t i = 0; i < rows_.size(); ++i) {
     const Row &row = rows_[i];
+    if (row.page != page_) continue;
     View::Item item;
     item.id = row.id;
     item.section = row.section.in(language_);
@@ -284,6 +329,21 @@ View Menu::view() const {
     question.yes_selected = yes_selected_;
     view.question = std::move(question);
   }
+  return view;
+}
+
+View Menu::busy_view(int done, int total) const {
+  const bool portuguese = language_ == Language::pt_br;
+  View view;
+  view.title = kTitle;
+  view.language = language_;
+  View::Progress progress;
+  progress.title = portuguese ? "Preparando os gráficos" : "Preparing the graphics";
+  progress.text = std::to_string(done) + (portuguese ? " de " : " of ") + std::to_string(total) +
+                  (portuguese ? ". Isso acontece só na primeira vez de cada resolução." : ". This happens only the first time for each resolution.");
+  progress.skip = portuguese ? "Pular: a imagem é a mesma, só mais pesada desta vez" : "Skip: the same picture, only heavier this time";
+  progress.share = total > 0 ? std::clamp(static_cast<double>(done) / total, 0.0, 1.0) : 0.0;
+  view.progress = std::move(progress);
   return view;
 }
 

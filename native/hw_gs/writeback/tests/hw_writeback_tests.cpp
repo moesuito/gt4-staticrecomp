@@ -7052,7 +7052,7 @@ int TestCore2GpuClut(const gpu::VulkanHandles& handles) {
 // equivalence checks below. The switches are read at init, so they are cleared as soon as the renderer exists.
 bool ReplayWithEnv(const gpu::VulkanHandles& handles, const cpuref::CaptureWriter& capture,
                    const std::vector<std::pair<const char*, const char*>>& env, Core2AbRun& out, std::string& error,
-                   uint32_t scale = 2) {
+                   uint32_t scale = 2, const std::function<void(writeback::Renderer&)>& between = {}) {
     for (const auto& [name, value] : env) _putenv_s(name, value);
     _putenv_s("GT4_HW_CORE", "2");
     writeback::Renderer renderer;
@@ -7068,6 +7068,7 @@ bool ReplayWithEnv(const gpu::VulkanHandles& handles, const cpuref::CaptureWrite
         error = "GT4_HW_CORE=2 did not select core 2";
         return false;
     }
+    if (between) between(renderer);
     writeback::WritebackReplayTarget target(renderer);
     cpuref::ReplaySummary summary;
     const bool ok = cpuref::ReplayCapture(capture.Bytes(), target, summary,
@@ -7081,11 +7082,84 @@ bool ReplayWithEnv(const gpu::VulkanHandles& handles, const cpuref::CaptureWrite
                                               out.images.push_back(std::move(rgb));
                                               const uint8_t* slm = renderer.Slm();
                                               out.memory.emplace_back(slm, slm + kGsMemoryBytes);
+                                              if (between) between(renderer);
                                           },
                                           error);
     if (const core2::Core2Counters* stats = renderer.Core2Stats()) out.stats = *stats;
     if (renderer.Failed()) error += " " + renderer.LastError();
     return ok && !renderer.Failed();
+}
+
+// hw_core2_live_graphics (TASK-222): the settings the game's menu changes between two frames.
+//   - to twice or three times the scale and back: every pixel comes back as itself, so images and memory are those of a run left alone;
+//   - an effect switched off in a running renderer is the effect switched off at the start;
+//   - switched off and on again within one gap, nothing changed.
+int TestCore2LiveGraphics(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    const auto same = [](const Core2AbRun& a, const Core2AbRun& b) { return !a.images.empty() && a.images == b.images && a.memory == b.memory; };
+    const auto report = [&](bool good, const std::string& what) {
+        std::printf("  %s: %s\n", what.c_str(), good ? "ok" : "FAILED");
+        if (!good) ++failures;
+    };
+    const auto apply = [](writeback::Renderer& renderer, gt4::live::Graphics wanted) {
+        return renderer.ApplyGraphics(wanted, static_cast<float>(wanted.scale));
+    };
+    struct Named {
+        const char* name;
+        cpuref::CaptureWriter capture;
+    };
+    std::vector<Named> captures;
+    captures.push_back({"cache stream", CacheFixtureCapture()});
+    captures.push_back({"texture from a target", Core2TargetTextureCapture(3)});
+    captures.push_back({"stream over a GPU-read render", Core2StreamOverRenderCapture(6)});
+    captures.push_back({"GPU palettes", Core2GpuPaletteCapture(4)});
+    captures.push_back({"road sheen", Core2RoadSheenCapture()});
+    for (const Named& named : captures) {
+        for (const auto& [scale, other] : {std::pair{1, 3}, std::pair{2, 4}, std::pair{2, 6}}) {
+            Core2AbRun alone, moved;
+            std::string error;
+            const uint32_t start = static_cast<uint32_t>(scale);
+            bool accepted = true;
+            const bool ran = ReplayWithEnv(handles, named.capture, {}, alone, error, start) &&
+                             ReplayWithEnv(handles, named.capture, {}, moved, error, start, [&](writeback::Renderer& renderer) {
+                                 gt4::live::Graphics graphics;
+                                 graphics.scale = other;
+                                 accepted &= apply(renderer, graphics) && renderer.Scale() == static_cast<uint32_t>(other);
+                                 graphics.scale = scale;
+                                 accepted &= apply(renderer, graphics) && renderer.Scale() == start;
+                             });
+            report(ran && accepted && same(alone, moved),
+                   std::string(named.name) + ", " + std::to_string(scale) + "x to " + std::to_string(other) + "x and back" + (error.empty() ? "" : " (" + error + ")"));
+        }
+        Core2AbRun alone, switched;
+        std::string error;
+        const bool ran = ReplayWithEnv(handles, named.capture, {}, alone, error) &&
+                         ReplayWithEnv(handles, named.capture, {}, switched, error, 2, [&](writeback::Renderer& renderer) {
+                             gt4::live::Graphics off;
+                             off.scale = 2;
+                             off.flares = off.road_sheen = false;
+                             apply(renderer, off);
+                             gt4::live::Graphics on;
+                             on.scale = 2;
+                             apply(renderer, on);
+                         });
+        report(ran && same(alone, switched), std::string(named.name) + ", the effects off and on again");
+    }
+    {
+        Core2AbRun fromStart, live;
+        std::string error;
+        const bool ran = ReplayWithEnv(handles, captures.back().capture,
+                                       {{"GT4_CORE2_PERF_ROAD_SHEEN", "1"}, {"GT4_CORE2_EFFECTS_1X", "1"}, {"GT4_CORE2_PERF_FLARES", "1"}}, fromStart, error) &&
+                         ReplayWithEnv(handles, captures.back().capture, {}, live, error, 2, [&](writeback::Renderer& renderer) {
+                             gt4::live::Graphics graphics;
+                             graphics.scale = 2;
+                             graphics.flares = graphics.road_sheen = graphics.full_effect_targets = false;
+                             apply(renderer, graphics);
+                         });
+        report(ran && same(fromStart, live) && live.stats.roadSheensSkipped != 0, "the effects off in the menu are the effects off at the start");
+    }
+    std::printf("hw_core2_live_graphics: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
 }
 
 // hw_core2_effect_toggles (TASK-186, owner 2026-11-06): Performance Mode is a set of independent effect switches now.
@@ -7844,6 +7918,7 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_overlap_order") return TestCore2OverlapOrder(handles);
     if (name == "hw_core2_point_quads") return TestCore2PointQuads(handles);
     if (name == "hw_core2_effect_toggles") return TestCore2EffectToggles(handles);
+    if (name == "hw_core2_live_graphics") return TestCore2LiveGraphics(handles);
     if (name == "hw_core2_present_scale") return TestCore2PresentScale(handles);
     if (name == "hw_core2_forced_bilinear") return TestCore2ForcedBilinear(handles);
     std::printf("unknown test: %s\n", name.c_str());

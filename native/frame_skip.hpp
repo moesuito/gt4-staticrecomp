@@ -129,6 +129,14 @@ public:
   static constexpr std::uint32_t kGateFrames = 60;
 
   void configure(const Guest &guest, int forcePattern, bool adaptive, std::FILE *log);
+  // TASK-222: another mode in a running game, from its next frame.
+  void set_mode(int forcePattern, bool adaptive) {
+    forcePattern_ = forcePattern;
+    adaptive_ = adaptive;
+    policy_ = Policy{};
+    forceCounter_ = 0;
+  }
+  int force_pattern() const { return forcePattern_; }
 
   // On the EE, from dispatch: true means this functor returns at once.
   bool on_functor(std::uint32_t pc, std::uint32_t object, std::uint8_t *ram, std::size_t ramSize);

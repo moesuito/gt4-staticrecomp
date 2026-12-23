@@ -325,37 +325,8 @@ pub fn set_setting_of(id: String, value: Value, shared: &Shared) -> Result<(), S
                 }
             }
         }
-    } else if let Some((trigger, field)) = id.split_once('_').filter(|(name, _)| ["l2", "r2"].contains(name)) {
-        let current = state.controls.trigger_tuning(trigger);
-        let (deadzone, curve) = match field {
-            "deadzone" => (
-                value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))? as f32,
-                current.curve.as_str().to_string(),
-            ),
-            "curve" => (
-                current.deadzone * 100.0,
-                value.as_str().ok_or_else(|| format!("'{id}' needs a curve name"))?.to_string(),
-            ),
-            _ => return Err(format!("unknown setting '{id}'")),
-        };
-        let tuning = model::trigger_tuning(deadzone, &curve)?;
-        return change_controls(&mut state, |controls| {
-            controls.set_trigger_tuning(trigger, tuning).map_err(|error| error.to_string())
-        });
-    } else if id == model::STEERING_CURVE {
-        let name = value.as_str().ok_or_else(|| format!("'{id}' needs a curve name"))?;
-        let curve = model::curve_from_name(name).ok_or_else(|| format!("unknown curve '{name}'"))?;
-        return change_controls(&mut state, |controls| {
-            controls.set_stick_curve(controls_file::Stick::Left, curve).map_err(|error| error.to_string())
-        });
-    } else if let Some(stick) = model::stick_setting(&id) {
-        let percent = value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))?;
-        if !(0.0..=100.0).contains(&percent) {
-            return Err("the deadzone must be between 0 and 100 percent".into());
-        }
-        return change_controls(&mut state, |controls| {
-            controls.set_stick_deadzone(stick, percent as f32 / 100.0).map_err(|error| error.to_string())
-        });
+    } else if model::is_analog(&id) {
+        return change_controls(&mut state, |controls| model::set_analog(controls, &id, &value));
     } else if let Some(row) = model::pcsx2_table_rows().into_iter().find(|row| row.id == id) {
         let text = model::gs_value_text(row, &value).ok_or_else(|| format!("'{id}' needs a plain value"))?;
         state.config.settings.set_gs(&id, &text).map_err(|error| error.to_string())?;
@@ -1986,11 +1957,13 @@ mod settings_table_probe_tests {
             state.take_game_changes();
             assert!(!path.exists());
         };
-        changes("camera_zoom = \"125\"\nlstick_curve = \"cubic\"\n");
+        changes("camera_zoom = \"125\"\nlstick_curve = \"cubic\"\nr2_deadzone = \"7\"\n");
+        assert!((lock(&shared).controls.trigger_tuning("r2").deadzone - 0.07).abs() < 1e-4);
         assert_eq!(on_disk(&shared), Curve::Cubic);
         assert_eq!(lock(&shared).controls.stick_curve(Stick::Left), Curve::Cubic);
         assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
-        changes("camera_zoom = \"500\"\nlstick_curve = \"steep\"\n");
+        changes("camera_zoom = \"500\"\nlstick_curve = \"steep\"\nr2_deadzone = \"wide\"\n");
+        assert!((lock(&shared).controls.trigger_tuning("r2").deadzone - 0.07).abs() < 1e-4);
         assert_eq!(on_disk(&shared), Curve::Cubic);
         assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
         lock(&shared).controls_locked = true;

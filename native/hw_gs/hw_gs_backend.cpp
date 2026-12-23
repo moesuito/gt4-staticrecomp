@@ -358,8 +358,8 @@ struct Backend::Impl {
   bool menu_failed = false;
 
   void make_hud_layer() {
-    const char *scale = std::getenv("GT4_HW_SCALE");
-    auto layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale != nullptr ? scale : "", hud_mode);
+    const std::string scale = renderer != nullptr ? std::to_string(renderer->Scale()) : std::string();
+    auto layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale, hud_mode);
     const std::lock_guard<std::mutex> lock(hud_present_mutex);
     hud_layer = std::move(layer);
   }
@@ -467,7 +467,8 @@ struct Backend::Impl {
   // TASK-145: why the swapchain is rebuilt (logged with each rebuild), and a VK_SUBOPTIMAL_KHR seen since the last frame
   // end. A suboptimal swapchain still presents; it is rebuilt only when the surface size changed, since every rebuild
   // makes the compositor show what lies behind the window for a frame.
-  enum class Rebuild : int { none, window_size, acquire_out_of_date, present_out_of_date, suboptimal_size };
+  enum class Rebuild : int { none, window_size, acquire_out_of_date, present_out_of_date, suboptimal_size, present_mode };
+  gt4::live::Graphics graphics;  // TASK-222: what holds now
   std::atomic<int> rebuild_reason{static_cast<int>(Rebuild::none)};
   std::atomic<bool> suboptimal_seen{false};
   std::uint64_t suboptimal_kept = 0;
@@ -1814,6 +1815,11 @@ static float scale_offset_normal(std::uint32_t scale) {
   return static_cast<float>(scale) + 0.1f;
 }
 
+static float scale_shift(std::uint32_t scale, HalfPixel mode) {
+  if (mode == HalfPixel::off) return 1.0f;
+  return mode == HalfPixel::normal ? scale_offset_normal(scale) : static_cast<float>(scale);
+}
+
 Backend::Backend() : impl_(std::make_unique<Impl>()) {}
 Backend::~Backend() = default;
 
@@ -1857,13 +1863,9 @@ bool Backend::init(const Options &options, std::string &error) {
                    ceiling);
       scale = ceiling;
     }
-    float shift = static_cast<float>(scale);
-    if (options.half_pixel == HalfPixel::off) {
-      shift = 1.0f;
-    } else if (options.half_pixel == HalfPixel::normal) {
-      shift = scale_offset_normal(scale);
-    }
-    s.renderer->SetScale(scale, shift);
+    s.renderer->SetScale(scale, scale_shift(scale, options.half_pixel));
+    s.graphics = gt4::live::from_environment();
+    s.graphics.scale = static_cast<int>(scale);
   }
   if (!s.renderer->Init(handles, error)) {
     s.shutdown();
@@ -1915,6 +1917,50 @@ void Backend::set_stream_event_handler(StreamEventHandler handler, void *context
 bool Backend::prepare_shaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
                               std::size_t *recorded, std::size_t *added) {
   return impl_->renderer->PrepareCore2Shaders(progress, error, recorded, added);
+}
+
+void Backend::prepare_scale(int scale, gt4::live::ShaderWork &work) {
+  std::string error;
+  const bool ready = impl_->renderer->PrepareCore2Shaders(
+      [&work](std::size_t done, std::size_t total) {
+        work.total = static_cast<int>(total);
+        work.done = static_cast<int>(done);
+      },
+      error, nullptr, nullptr, static_cast<std::uint32_t>(scale), &work.stop);
+  if (!ready) std::fprintf(stderr, "[hw] shaders of scale %d not prepared: %s\n", scale, error.c_str());
+}
+
+gt4::live::Graphics Backend::apply_graphics(const gt4::live::Graphics &wanted) {
+  Impl &s = *impl_;
+  gt4::live::Graphics next = wanted;
+  next.scale = std::clamp(wanted.scale, 1, static_cast<int>(std::max<std::uint32_t>(1u, s.report.max_image_dimension_2d / 1280u)));
+  if (!s.renderer || next == s.graphics) return s.graphics;
+  // Nothing on the way to the screen may still use an image that goes.
+  s.pacer_drain();
+  s.device_wait_idle();
+  if (next.vsync != s.graphics.vsync) {
+    s.present_mode = next.vsync ? gt4::pacing::PresentMode::fifo : gt4::pacing::PresentMode::immediate;
+    if (s.swapchain) s.request_rebuild(Impl::Rebuild::present_mode);
+  }
+  const std::uint32_t scale = static_cast<std::uint32_t>(next.scale);
+  s.renderer->ApplyGraphics(next, scale_shift(scale, s.options.half_pixel));
+  next.scale = static_cast<int>(s.renderer->Scale());
+  const bool rescaled = next.scale != s.graphics.scale;
+  s.graphics = next;
+  if (rescaled && s.hud_layer) s.make_hud_layer();  // it names the scale
+  hwgs::writeback::GpuFrame composed;
+  if (s.window && s.shownFrame.valid && s.renderer->ComposeFrameGpu(composed)) {
+    s.gpuImage = reinterpret_cast<VkImage>(composed.image);
+    s.shownFrame.width = composed.width;
+    s.shownFrame.height = composed.height;
+    s.shownOnGpu = true;
+  } else if (rescaled && s.shownOnGpu) {
+    s.shownFrame.valid = false;  // its image is gone
+    s.gpuImage = VK_NULL_HANDLE;
+  }
+  std::fprintf(stderr, "[hw] graphics changed: scale %d, flares %d, road sheen %d, full effect targets %d, fxaa %d, sharpening %d, textures %d, vsync %d\n",
+               next.scale, next.flares, next.road_sheen, next.full_effect_targets, next.fxaa, next.sharpening, next.textures, next.vsync);
+  return next;
 }
 
 bool Backend::gif_transfer(int path, const std::uint8_t *bytes, std::size_t byte_count) {
@@ -2106,10 +2152,10 @@ bool Backend::swapchain_ready() {
   if (s.resize_pending || !s.swapchain) {
     static constexpr const char *kReasons[] = {"first or after a minimised window", "window size changed",
                                                "acquire out of date", "present out of date",
-                                               "suboptimal at a new surface size"};
+                                               "suboptimal at a new surface size", "vsync changed in the menu"};
     const int reason = s.rebuild_reason.exchange(static_cast<int>(Impl::Rebuild::none));
     if (s.swapchain) {
-      std::fprintf(stderr, "[hw] swapchain rebuilt: %s (was %ux%u)\n", kReasons[std::clamp(reason, 0, 4)], s.extent.width,
+      std::fprintf(stderr, "[hw] swapchain rebuilt: %s (was %ux%u)\n", kReasons[std::clamp(reason, 0, 5)], s.extent.width,
                    s.extent.height);
     }
     std::string error;

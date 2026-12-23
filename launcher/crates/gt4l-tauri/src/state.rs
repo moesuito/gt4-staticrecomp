@@ -334,8 +334,8 @@ impl AppState {
         if !merge.changes.is_empty() {
             self.save_config();
         }
-        if let Some(name) = merge.steering_curve.as_deref().filter(|_| !self.controls_locked) {
-            self.store_steering_curve(name);
+        if !merge.analog.is_empty() && !self.controls_locked {
+            self.store_analog(&merge.analog);
         }
         let Some(strength) = merge.wheel_force.filter(|_| !self.wheel_locked && self.wheel_path().exists()) else {
             return;
@@ -353,23 +353,18 @@ impl AppState {
         }
     }
 
-    /// TASK-220: the steering response chosen in the game's own menu, into `controls.toml`.
-    fn store_steering_curve(&mut self, name: &str) {
-        let Some(curve) = gt4controls::Curve::from_name(name) else {
-            log_warn(&self.dirs, &format!("controls from the game: '{name}' is not a curve; ignored"));
-            return;
-        };
+    /// TASK-220, TASK-222: the dead zones and curves chosen in the game's own menu, into `controls.toml`.
+    fn store_analog(&mut self, changes: &[(String, String)]) {
         let mut controls = self.controls.clone();
-        let saved = controls
-            .set_stick_curve(gt4controls::Stick::Left, curve)
-            .map_err(|error| error.to_string())
-            .and_then(|()| gt4controls::save(&self.controls_path(), &controls).map_err(|error| error.to_string()));
-        match saved {
-            Ok(()) => {
-                self.controls = controls;
-                log(&self.dirs, &format!("controls from the game: steering response = {name}"));
+        for (id, value) in changes {
+            match crate::model::set_analog(&mut controls, id, &serde_json::json!(value)) {
+                Ok(()) => log(&self.dirs, &format!("controls from the game: {id} = {value}")),
+                Err(error) => log_warn(&self.dirs, &format!("controls from the game: {error}; ignored")),
             }
-            Err(error) => log_error(&self.dirs, &format!("controls from the game: steering response not saved: {error}")),
+        }
+        match gt4controls::save(&self.controls_path(), &controls) {
+            Ok(()) => self.controls = controls,
+            Err(error) => log_error(&self.dirs, &format!("controls from the game: not saved: {error}")),
         }
     }
 

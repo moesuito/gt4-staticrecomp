@@ -30,6 +30,7 @@ public:
   // The menu closed: the scene goes out by itself; gone() says when.
   void close();
   bool gone() const { return !open_ && openness_ <= 0.0f; }
+  bool closing() const { return !open_; }
 
   // One picture, `seconds` after the last one (long pauses count as one frame).
   void draw(const View &view, Buttons buttons, int window_width, int window_height, float seconds);
@@ -41,6 +42,8 @@ public:
     Rect row, left_arrow, right_arrow;
   };
   const std::vector<ItemPlace> &places() const { return places_; }
+  // The names of the pages; empty without pages.
+  const std::vector<Rect> &page_places() const { return page_places_; }
   // The answers of a question, while one is asked.
   const Rect &yes_place() const { return yes_place_; }
   const Rect &no_place() const { return no_place_; }
@@ -71,6 +74,8 @@ private:
   float words(const std::string &text, gt4::overlay::Face face, float size, float x, float y, const Colour &colour, Align align = Align::left, float spacing = 0);
   float words_width(const std::string &text, gt4::overlay::Face face, float size, float spacing = 0);
 
+  void tabs(const View &view, Buttons buttons, const Area &area);
+  void progress(const View::Progress &progress, Buttons buttons, float width, float height);
   void rows(const View &view, const Area &area);
   void row(const View::Item &item, Motion &motion, const Area &area, float selected);
   void footer(const View &view, Buttons buttons, const Area &area);
@@ -82,6 +87,9 @@ private:
   std::vector<Shape> shapes_;
   std::vector<ItemPlace> places_;
   Rect yes_place_, no_place_;
+  std::vector<Rect> page_places_;
+  int page_ = 0;                 // the page of the last picture
+  float page_for_ = 10.0f, page_way_ = 1, tab_ = 0, share_ = 0, busy_for_ = 0;
   std::map<std::string, Motion> motions_;
   int window_height_ = 0;
   float unit_ = 1;               // pixels per unit

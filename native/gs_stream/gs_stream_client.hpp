@@ -31,6 +31,7 @@
 #include <string>
 
 #include "gs_stream/gs_stream_protocol.h"
+#include "live_graphics.hpp"
 
 namespace gt4::mtvu {
 class SpscByteRing;
@@ -113,6 +114,9 @@ void set_after_vsync(void (*hook)());
 // Shows the last picture again with the overlays as they are now (CoreGS 2.0 only: false for the other renderers).
 bool can_repaint();
 void repaint();
+// TASK-222: the in-process renderer's live settings (gs_stream_sink.hpp). Only when can_repaint().
+gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted);
+void prepare_scale(int scale, gt4::live::ShaderWork &work);
 // TASK-084 step 3 (slice263): VBlank as an MTVU journal entry. With deferral on, on_vsync() holds the field instead
 // of posting; post_pending_vsync() (called from the journal drain, EE thread) posts it after the frame's GIF output,
 // so the GS process sees the frame complete before its VSYNC. Without deferral both calls behave as before.

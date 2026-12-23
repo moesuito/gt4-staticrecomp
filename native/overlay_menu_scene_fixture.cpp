@@ -36,6 +36,14 @@ GameControls controls(Language language, Menu *menu) {
   all.set_language = [menu](Language chosen) { menu->set_language(chosen); };
   all.quit = [] {};
   all.performance_display = 2;
+  all.analog = gt4::controls::default_controls();
+  all.set_analog = [](const std::string &, const std::string &) {};
+  all.graphics = gt4::live::Graphics{};
+  all.graphics->scale = 3;
+  all.set_graphics = [](const gt4::live::Graphics &) {};
+  all.has_textures = true;
+  all.frame_rate = 60;
+  all.set_frame_rate = [](int) {};
   return all;
 }
 
@@ -44,7 +52,7 @@ struct Stage {
   Scene scene;
   int width, height;
   Buttons buttons = Buttons::xbox;
-  Stage(Language language, int w, int h) : menu(game_rows(controls(language, &menu)), language), width(w), height(h) {
+  Stage(Language language, int w, int h) : menu(game_rows(controls(language, &menu)), language, game_pages()), width(w), height(h) {
     menu.open();
     scene.open();
   }
@@ -80,12 +88,19 @@ void test_layouts() {
       Stage stage(language, window[0], window[1]);
       stage.buttons = window[0] % 3 == 0 ? Buttons::keyboard : Buttons::playstation;
       const std::string name = std::to_string(window[0]) + "x" + std::to_string(window[1]);
-      const std::size_t rows = stage.menu.view().items.size();
-      for (std::size_t row = 0; row < rows; ++row) {
-        stage.run(40);
-        check_layout(stage, name + " row " + std::to_string(row));
-        stage.menu.press(Key::down);
+      for (std::size_t page = 0; page < game_pages().size(); ++page) {
+        const std::size_t rows = stage.menu.view().items.size();
+        for (std::size_t row = 0; row < rows; ++row) {
+          stage.run(40);
+          check_layout(stage, name + " page " + std::to_string(page) + " row " + std::to_string(row));
+          stage.menu.press(Key::down);
+        }
+        stage.menu.press(Key::next_page);
       }
+      check(stage.scene.page_places().size() == game_pages().size(), name + ": a place for every page's name");
+      const View busy = stage.menu.busy_view(41, 245);
+      for (int frame = 0; frame < 30; ++frame) stage.scene.draw(busy, stage.buttons, stage.width, stage.height, 1.0f / 60.0f);
+      check(stage.scene.places().empty() && !stage.scene.shapes().empty(), name + ": the progress stands alone");
     }
   }
 }
@@ -173,15 +188,20 @@ void write_pictures(const std::filesystem::path &folder) {
   for (const Language language : {Language::pt_br, Language::en_us}) {
     const std::string tag = language == Language::pt_br ? "pt" : "en";
     Stage stage(language, 1600, 900);
-    for (const View::Item &item : stage.menu.view().items) {
-      stage.run(75);
-      write_picture(folder / (tag + "-" + item.id + ".bmp"), stage);
-      stage.menu.press(Key::down);
+    for (std::size_t page = 0; page < game_pages().size(); ++page) {
+      for (const View::Item &item : stage.menu.view().items) {
+        stage.run(75);
+        write_picture(folder / (tag + "-" + item.id + ".bmp"), stage);
+        stage.menu.press(Key::down);
+      }
+      stage.menu.press(Key::next_page);
     }
     stage.menu.press(Key::up);
     stage.menu.press(Key::accept);
     stage.run(40);
     write_picture(folder / (tag + "-question.bmp"), stage);
+    for (int frame = 0; frame < 90; ++frame) stage.scene.draw(stage.menu.busy_view(97, 245), stage.buttons, stage.width, stage.height, 1.0f / 60.0f);
+    write_picture(folder / (tag + "-progress.bmp"), stage);
   }
   for (const auto &window : {std::pair{640, 360}, std::pair{1024, 768}, std::pair{2560, 1080}}) {
     Stage stage(Language::pt_br, window.first, window.second);
@@ -210,9 +230,11 @@ void write_film(const std::filesystem::path &folder) {
     }
   };
   roll(24);
-  for (const char *step = "d a d r r r r d a d r r r d l d d l r d"; *step != '\0'; ++step) {
+  for (const char *step = "d a d r r r r n r r d a d d a d r r r p d l d"; *step != '\0'; ++step) {
     switch (*step) {
       case 'd': stage.menu.press(Key::down); roll(26); break;
+      case 'n': stage.menu.press(Key::next_page); roll(30); break;
+      case 'p': stage.menu.press(Key::previous_page); roll(30); break;
       case 'a': stage.menu.press(Key::accept); roll(34); break;
       case 'r': stage.menu.press(Key::right); roll(7); break;
       case 'l': stage.menu.press(Key::left); roll(22); break;

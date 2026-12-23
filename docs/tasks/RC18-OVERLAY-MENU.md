@@ -28,7 +28,10 @@ Start for one second on the controller, F1 on the keyboard; the race pauses whil
 - The footer names the buttons of the device used last: Xbox, PlayStation or keyboard. The mouse works too.
 - English and Portuguese, from the launcher or Windows, and changed in the menu itself.
 
-## First rows
+## Rows
+
+In three pages, Game, Picture and Controls, changed with L1 and R1, Q and E, or a click (TASK-222, `RC18-LIVE-SETTINGS.md`, which also
+lists the graphics rows). The first ones:
 
 | Row | Values | Launcher id |
 |---|---|---|
@@ -56,7 +59,7 @@ Start for one second on the controller, F1 on the keyboard; the race pauses whil
 | `native/overlay_menu_host.{hpp,cpp}` | opening, holding the game, input, applying, saving |
 | `native/overlay_menu_fixture.cpp`, `_scene_fixture.cpp`, `_host_fixture.cpp` | CTest `native_overlay_menu`, `_scene`, `_host`; `overlay_menu_scene_fixture --pictures <folder>` writes the menu as pictures |
 
-`GT4_MENU_TEST=<vblank>:<keys>` opens the menu in a bench and presses keys (`u d l r a b`, a dot waits).
+`GT4_MENU_TEST=<vblank>:<keys>` opens the menu in a bench and presses keys (`u d l r a b`, `p` and `n` for the pages, a dot waits).
 
 ## Acceptance
 

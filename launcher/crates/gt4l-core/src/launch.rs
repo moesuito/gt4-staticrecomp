@@ -235,6 +235,19 @@ pub fn uses_coregs20(settings: &Settings) -> bool {
 /// Performance Mode's items is its own switch. Custom textures: the same Textures folder and the same row as GSdx. The card
 /// is passed by name; the game takes the best card when no card has that name, and `GT4_HW_ADAPTER` is left out when no
 /// card is known.
+/// TASK-222: "50:2,75:3,100:4": every step of the Render scale slider and its internal multiplier on this display.
+fn menu_render_scales(display: Option<&DisplayTarget>) -> String {
+    let output = display.map(|target| target.output).unwrap_or(display::FALLBACK_OUTPUT);
+    let steps: Vec<String> = display::render_scale_steps()
+        .into_iter()
+        .filter_map(|percent| {
+            let plan = display::display_plan(output.width, output.height, percent, display::CORE_GS_CAPS).ok()?;
+            Some(format!("{percent}:{}", display::multiplier_text(plan.multiplier)))
+        })
+        .collect();
+    steps.join(",")
+}
+
 pub fn coregs20_environment(
     settings: &Settings,
     display: Option<&DisplayTarget>,
@@ -278,6 +291,12 @@ pub fn coregs20_environment(
     // still writes it for a bench (scripts/coregs2_bench/frametime_plot.py).
     if settings.gs_value("texture_load") == "true" {
         variables.insert("GT4_HW_TEXTURES", textures.folder.display().to_string());
+    }
+    // TASK-222: what the game's own menu offers while it runs: the Render scale steps with what each is on this display, and the
+    // texture packs, also while they are off.
+    variables.insert("GT4_MENU_RENDER_SCALES", menu_render_scales(display));
+    if std::fs::read_dir(&textures.folder).is_ok_and(|mut entries| entries.next().is_some()) {
+        variables.insert("GT4_MENU_TEXTURES", textures.folder.display().to_string());
     }
     if settings.gs_value("fxaa") == "true" {
         variables.insert("GT4_HW_POSTFX", "fxaa".to_string());
@@ -538,6 +557,8 @@ pub fn coregs20_section(settings: &Settings, display: Option<&DisplayTarget>, te
             "GT4_HW_POSTFX" => "hw_postfx",
             "GT4_CORE2_FSR_SHARPNESS" => "hw_sharpening",
             "GT4_HW_ADAPTER" => "hw_adapter",
+            "GT4_MENU_RENDER_SCALES" => "menu_render_scales",
+            "GT4_MENU_TEXTURES" => "menu_textures",
             _ => continue,
         };
         text.push_str(&format!("{key}={value}\n"));

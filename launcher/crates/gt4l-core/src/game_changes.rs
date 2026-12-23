@@ -19,7 +19,7 @@
 //!
 //! The value forms are the launcher's stored forms (`on`/`off` for toggles, the stored text for choices), not the
 //! environment forms. `wheel_force` is the force feedback strength in percent: it belongs to `wheel.toml`, so it is only
-//! handed back here ([`Merge::wheel_force`]), as is `lstick_curve` for `controls.toml` ([`Merge::steering_curve`]). A TOML boolean is accepted for a toggle only; anything else must be a string.
+//! handed back here ([`Merge::wheel_force`]), as are the dead zones and curves for `controls.toml` ([`Merge::analog`]). A TOML boolean is accepted for a toggle only; anything else must be a string.
 
 use std::path::{Path, PathBuf};
 
@@ -34,8 +34,9 @@ pub const VARIABLE: &str = "GT4_SETTINGS_FEEDBACK";
 /// The id of the force feedback strength, 0 to 200 percent.
 pub const WHEEL_FORCE: &str = "wheel_force";
 
-/// The id of the left stick's response curve, a name of `controls.toml`.
-pub const STEERING_CURVE: &str = "lstick_curve";
+/// The ids of the Controls page's dead zones (percent) and response curves (names of `controls.toml`).
+pub const ANALOG: [&str; 7] =
+    ["lstick_curve", "l2_curve", "r2_curve", "lstick_deadzone", "rstick_deadzone", "l2_deadzone", "r2_deadzone"];
 
 /// The only format version this launcher understands.
 pub const VERSION: i64 = 1;
@@ -49,8 +50,8 @@ pub struct Merge {
     pub changes: Vec<(String, String)>,
     /// The force feedback strength chosen in the game (1.0 is 100%), for `wheel.toml`.
     pub wheel_force: Option<f64>,
-    /// The steering response chosen in the game, for `controls.toml`; the caller knows the names.
-    pub steering_curve: Option<String>,
+    /// The dead zones and curves chosen in the game, for `controls.toml`; the caller checks the values.
+    pub analog: Vec<(String, String)>,
     /// Lines for the launcher log: refused ids, refused values, an unreadable or unknown-version file.
     pub warnings: Vec<String>,
 }
@@ -97,9 +98,9 @@ pub fn apply_text(text: &str, settings: &mut Settings) -> Result<Merge, String> 
             }
             continue;
         }
-        if id == STEERING_CURVE {
+        if ANALOG.contains(&id.as_str()) {
             match value.as_str() {
-                Some(name) => merge.steering_curve = Some(name.to_string()),
+                Some(text) => merge.analog.push((id.clone(), text.to_string())),
                 None => merge.warnings.push(format!("{FILE_NAME}: '{id}' cannot take the value {value}; ignored")),
             }
             continue;
@@ -243,10 +244,29 @@ mod tests {
         assert_eq!(merge.changes.len(), 5);
         assert_eq!(settings.get("camera_360"), "off");
         assert_eq!(settings.get("camera_zoom"), "85");
-        assert_eq!(merge.steering_curve.as_deref(), Some("cubic"));
+        assert_eq!(merge.analog, vec![("lstick_curve".to_string(), "cubic".to_string())]);
         assert_eq!(settings.get("performance_hud"), "fps");
         assert_eq!(settings.get("trigger_full_range"), "on");
         assert_eq!(merge.wheel_force, Some(1.2));
+    }
+
+    #[test]
+    fn the_graphics_rows_of_the_game_menu_are_stored() {
+        // TASK-222: native/overlay_menu_rows.cpp, the picture page.
+        let (merge, settings) = apply(
+            "version = 1\n\n[changes]\ncoregs_sharpening = \"medium\"\neffect_flares = \"false\"\neffect_road_sheen = \"false\"\n\
+             effect_targets = \"1x\"\nframe_rate = \"30\"\nfxaa = \"true\"\nl2_deadzone = \"5\"\nrender_scale = \"75\"\n\
+             texture_load = \"false\"\nvsync = \"off\"\n",
+        );
+        assert!(merge.warnings.is_empty(), "{:?}", merge.warnings);
+        assert_eq!(merge.changes.len(), 9);
+        for (id, value) in [("coregs_sharpening", "medium"), ("frame_rate", "30"), ("render_scale", "75"), ("vsync", "off")] {
+            assert_eq!(settings.get(id), value, "{id}");
+        }
+        for (id, value) in [("effect_flares", "false"), ("effect_road_sheen", "false"), ("effect_targets", "1x"), ("fxaa", "true"), ("texture_load", "false")] {
+            assert_eq!(settings.gs_value(id), value, "{id}");
+        }
+        assert_eq!(merge.analog, vec![("l2_deadzone".to_string(), "5".to_string())]);
     }
 
     #[test]

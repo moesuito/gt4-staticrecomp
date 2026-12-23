@@ -138,10 +138,19 @@ public:
   using std::runtime_error::runtime_error;
 };
 
-// TASK-220: the response curve of the left stick, which steers. The launcher's Controls page and the game's own menu set it on both
-// axes, on every controller axis bound to them; the other options of a binding stay.
-Curve steering_curve(const ControlMap &map);
-void set_steering_curve(ControlMap &map, Curve curve);
+// TASK-220, TASK-222: the analog settings that change while the game runs, by the ids of the launcher's Controls page:
+// lstick_curve, l2_curve, r2_curve (a curve's name) and lstick_deadzone, rstick_deadzone, l2_deadzone, r2_deadzone (whole percent,
+// 0 to 95). They hold for every controller source bound to that stick or trigger; the other options of a binding stay.
+struct AnalogTuning {
+  double deadzone = 0.0;  // a fraction of the travel
+  Curve curve = Curve::linear;
+};
+// `input`: "lstick", "rstick", "l2" or "r2". What its first controller source has.
+AnalogTuning analog_tuning(const ControlMap &map, std::string_view input);
+// False for an unknown id or a wrong value: nothing changes.
+bool set_analog(ControlMap &map, std::string_view id, std::string_view value);
+// "id=value;id=value" (GT4_ANALOG): a direct start with changes the launcher has not stored yet. False when one was refused.
+bool set_analogs(ControlMap &map, std::string_view list);
 
 // Built-in bindings: the XInput map and the keyboard map of slice 157 and earlier.
 const ControlMap &default_controls();

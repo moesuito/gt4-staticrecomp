@@ -71,6 +71,41 @@ void Scene::picture(const View::Item &item, const Motion &motion, Language langu
     arc(kx, ky, 33, 2.5f, 0, 2 * kPi, faded(kWhite, 0.35f));
     words(name, Face::label, 22, kx, ky, kWhite, Align::centre);
   };
+  // A trigger of the controller, seen from the side.
+  const auto trigger = [&](float x, float squeeze, const char *name) {
+    turned({x - 46, cy - 62, 92, 128}, 0.16f + 0.24f * squeeze, x - 30, cy - 62, 30, kSteel);
+    turned({x - 36, cy - 52, 72, 106}, 0.16f + 0.24f * squeeze, x - 30, cy - 62, 24, mix(rgb(0x272D39), kBlue, squeeze));
+    words(name, Face::label, 30, x - 8 - 16 * squeeze, cy + 6, kWhite, Align::centre);
+  };
+  // The curve the row stands at, on its way from one to the next.
+  const auto answer = [&](float push) {
+    const auto &curves = gt4::controls::curves;
+    const float at = std::clamp(motion.value, 0.0f, static_cast<float>(curves.size() - 1));
+    const std::size_t from = static_cast<std::size_t>(at), to = std::min(from + 1, curves.size() - 1);
+    const float first = static_cast<float>(gt4::controls::shape_curve(push, curves[from])), second = static_cast<float>(gt4::controls::shape_curve(push, curves[to]));
+    return first + (second - first) * (at - static_cast<float>(from));
+  };
+  const auto graph = [&](float left, float side, float amount) {
+    const float bottom = cy + side / 2;
+    add(box({left - 12, bottom - side - 12, side + 24, side + 24}, 12, faded(rgb(0x05070C), 0.55f)));
+    line(left, bottom, left + side, bottom - side, 2, faded(kWhite, 0.16f));  // linear, to compare with
+    constexpr int kPieces = 28;
+    for (int piece = 0; piece < kPieces; ++piece) {
+      const float a = static_cast<float>(piece) / kPieces, b = static_cast<float>(piece + 1) / kPieces;
+      line(left + side * a, bottom - side * answer(a), left + side * b, bottom - side * answer(b), 4.5f, a <= amount ? kLight : faded(kLight, 0.35f));
+    }
+    dot(left + side * amount, bottom - side * answer(amount), 9, kWhite);
+    dot(left + side * amount, bottom - side * answer(amount), 5.5f, kBlue);
+  };
+  // A disc drawn with `cells` pixels across.
+  const auto pixel_disc = [&](float x, float y, float radius, int cells, const Colour &top, const Colour &bottom) {
+    const float size = 2 * radius / static_cast<float>(cells);
+    for (int row = 0; row < cells; ++row) {
+      const float middle = (static_cast<float>(row) + 0.5f) * size - radius;
+      const float half = std::round(std::sqrt(std::max(radius * radius - middle * middle, 0.0f)) / size) * size;
+      if (half > 0) add(box({x - half, y - radius + static_cast<float>(row) * size, 2 * half, size + 0.4f}, 0, mix(top, bottom, static_cast<float>(row) / static_cast<float>(cells))));
+    }
+  };
   const float all = fade_;
 
   if (item.id == "camera_360") {
@@ -142,13 +177,6 @@ void Scene::picture(const View::Item &item, const Motion &motion, Language langu
     }
   } else if (item.id == "lstick_curve") {
     // The stick moves from side to side; the graph shows how much of it the car gets.
-    const auto &curves = gt4::controls::curves;
-    const float at = std::clamp(motion.value, 0.0f, static_cast<float>(curves.size() - 1));
-    const std::size_t from = static_cast<std::size_t>(at), to = std::min(from + 1, curves.size() - 1);
-    const auto answer = [&](float push) {
-      const float first = static_cast<float>(gt4::controls::shape_curve(push, curves[from])), second = static_cast<float>(gt4::controls::shape_curve(push, curves[to]));
-      return first + (second - first) * (at - static_cast<float>(from));
-    };
     const float push = std::sin(t * 1.3f), amount = std::fabs(push), steer = (push < 0 ? -1.0f : 1.0f) * answer(amount);
     const float stick_x = area.x + 104, car_x = cx - 16;
     stick(stick_x, cy, push, 0, amount, "L");
@@ -156,26 +184,141 @@ void Scene::picture(const View::Item &item, const Motion &motion, Language langu
     chevron(stick_x + 72, cy, 9, 4, true, faded(kLight, 0.35f + 0.65f * std::max(push, 0.0f)));
     for (const float side : {-1.0f, 1.0f}) turned({car_x + side * 24 - 6, cy - 46, 12, 32}, steer * 0.62f, car_x + side * 24, cy - 30, 4, kSilver);
     car(car_x, cy, 0.84f, kBlue);
-    constexpr float kSide = 168;
-    const float left = area.x + area.w - kSide - 34, bottom = cy + kSide / 2;
-    add(box({left - 12, bottom - kSide - 12, kSide + 24, kSide + 24}, 12, faded(rgb(0x05070C), 0.55f)));
-    line(left, bottom, left + kSide, bottom - kSide, 2, faded(kWhite, 0.16f));  // linear, to compare with
-    constexpr int kPieces = 28;
-    for (int piece = 0; piece < kPieces; ++piece) {
-      const float a = static_cast<float>(piece) / kPieces, b = static_cast<float>(piece + 1) / kPieces;
-      line(left + kSide * a, bottom - kSide * answer(a), left + kSide * b, bottom - kSide * answer(b), 4.5f, a <= amount ? kLight : faded(kLight, 0.35f));
+    graph(area.x + area.w - 202, 168, amount);
+  } else if (item.id == "l2_curve" || item.id == "r2_curve") {
+    const float squeeze = swing(t, 3.4f);
+    trigger(area.x + 118, squeeze, item.id == "l2_curve" ? "L2" : "R2");
+    const float x = area.x + 236;
+    add(box({x, cy - 84, 22, 168}, 11, faded(kWhite, 0.10f)));
+    const float level = std::max(168 * answer(squeeze), 22.0f);
+    add(box({x, cy + 84 - level, 22, level}, 11, mix(kBlue, kGreen, answer(squeeze))));
+    graph(area.x + area.w - 202, 168, squeeze);
+  } else if (item.id == "lstick_deadzone" || item.id == "rstick_deadzone") {
+    // The stick drifts out of the middle; the game feels it only outside the grey disc.
+    const float zone = 0.95f * std::clamp(motion.value, 0.0f, 1.0f), reach = 112, push = swing(t, 4.2f);
+    const bool felt = push > zone + 0.01f;
+    dot(cx, cy, reach, faded(kBlue, felt ? 0.32f : 0.16f));
+    arc(cx, cy, reach, 3, 0, 2 * kPi, faded(kWhite, 0.35f));
+    dot(cx, cy, std::max(reach * zone, 4.0f), rgb(0x2B313D));
+    arc(cx, cy, std::max(reach * zone, 4.0f), 2.5f, 0, 2 * kPi, faded(kSilver, 0.6f));
+    const float angle = t * 0.5f, x = cx + reach * push * std::cos(angle), y = cy + reach * push * std::sin(angle);
+    line(cx, cy, x, y, 4, faded(felt ? kLight : kSilver, 0.7f));
+    dot(x, y, 17, kWhite);
+    dot(x, y, 12, felt ? kBlue : kSteel);
+    words(item.id[0] == 'l' ? "L" : "R", Face::label, 24, area.x + 40, area.y + 40, kSilver, Align::centre);
+    words(item.value, Face::title, 25, area.x + area.w - 34, area.y + area.h - 38, kWhite, Align::right);
+  } else if (item.id == "l2_deadzone" || item.id == "r2_deadzone") {
+    const float zone = 0.95f * std::clamp(motion.value, 0.0f, 1.0f), squeeze = swing(t, 3.8f);
+    const bool felt = squeeze > zone + 0.01f;
+    trigger(area.x + 118, squeeze, item.id == "l2_deadzone" ? "L2" : "R2");
+    const Area track{area.x + 226, cy - 18, area.w - 266, 36};
+    add(box(track, 12, faded(kWhite, 0.12f)));
+    add(box({track.x, track.y, std::max(track.w * squeeze, 24.0f), track.h}, 12, felt ? kBlue : kSteel));
+    add(box({track.x, track.y, std::max(track.w * zone, 6.0f), track.h}, zone > 0.06f ? 12.0f : 3.0f, faded(rgb(0x5A6270), 0.85f)));
+    line(track.x + track.w * zone, track.y - 12, track.x + track.w * zone, track.y + track.h + 12, 3, kWhite);
+    words(item.value, Face::title, 25, track.x + track.w, cy + 62, kWhite, Align::right);
+  } else if (item.id == "render_scale") {
+    // The same disc in more and more pixels.
+    pixel_disc(cx, cy - 18, 104, 9 + static_cast<int>(std::lround(motion.value * 5)), kBlue, kLight);
+    words(item.value, Face::title, 25, cx, area.y + area.h - 34, kWhite, Align::centre);
+  } else if (item.id == "effect_targets") {
+    const int cells = motion.value > 0.5f ? 44 : 10;
+    Shape glow = box({cx - 130, cy - 130, 260, 260}, 130, faded(rgb(0xFFB347), 0.35f));
+    glow.blur = motion.value > 0.5f ? 40.0f : 18.0f;
+    add(glow);
+    pixel_disc(cx, cy, 88, cells, rgb(0xFF9A3C), rgb(0xFFE3A6));
+  } else if (item.id == "frame_rate") {
+    // A strip of pictures; at 30 every second one is left out.
+    const float half = std::clamp(motion.value, 0.0f, 1.0f), wide = 42, gap = 8, run = std::fmod(t * 3.0f, 10.0f);
+    const float left = cx - (10 * wide + 9 * gap) / 2;
+    for (int frame = 0; frame < 10; ++frame) {
+      const bool left_out = frame % 2 == 1;
+      const float there = left_out ? 1 - half : 1.0f, x = left + frame * (wide + gap), now = std::max(0.0f, 1 - std::fabs(run - frame - 0.5f) * 1.4f);
+      add(box({x, cy - 60, wide, 78}, 7, mix(faded(kWhite, 0.07f), mix(kSteel, kBlue, now), there)));
+      if (there > 0.05f) line(x + 8 + 26 * std::fmod(frame / 10.0f + 0.05f, 1.0f), cy + 6, x + 14 + 20 * std::fmod(frame / 10.0f + 0.05f, 1.0f), cy - 38, 4, faded(kWhite, 0.8f * there));
     }
-    dot(left + kSide * amount, bottom - kSide * answer(amount), 9, kWhite);
-    dot(left + kSide * amount, bottom - kSide * answer(amount), 5.5f, kBlue);
+    words(item.value, Face::title, 30, cx, cy + 74, half > 0.5f ? kLight : kGreen, Align::centre);
+  } else if (item.id == "vsync") {
+    // The picture moves sideways; without VSync the screen shows parts of two of them.
+    const float torn = 1 - std::clamp(motion.value, 0.0f, 1.0f), move = 120 * std::sin(t * 1.2f), cut = cy - 90 + std::fmod(t * 46, 170.0f);
+    const Area screen{cx - 190, cy - 106, 380, 204};
+    add(box({screen.x - 7, screen.y - 7, screen.w + 14, screen.h + 14}, 14, rgb(0x2B313D)));
+    add(box(screen, 8, rgb(0x0C1220)));
+    add(box({cx - 78, screen.y + screen.h + 20, 156, 8}, 4, rgb(0x2B313D)));
+    for (int part = 0; part < 2; ++part) {
+      const float top = part == 0 ? screen.y : cut, bottom = part == 0 ? cut : screen.y + screen.h, shift = part == 0 ? 0 : 34 * torn * std::cos(t * 1.2f);
+      for (int bar = -1; bar <= 1; ++bar) add(box({cx + bar * 74 - 17 + move * 0.55f + shift, top, 34, bottom - top}, 0, bar == 0 ? kBlue : faded(kLight, 0.7f)));
+    }
+    if (torn > 0.05f) line(screen.x, cut, screen.x + screen.w, cut, 1.5f, faded(kRed, 0.7f * torn));
+  } else if (item.id == "fxaa") {
+    const float smooth = std::clamp(motion.value, 0.0f, 1.0f), cell = 26;
+    for (int step = 0; step < 12; ++step) {
+      const float x = cx + (step - 6) * cell, y = cy + 44 - std::floor(step * 0.42f) * cell, partly = step * 0.42f - std::floor(step * 0.42f);
+      add(box({x, y, cell + 0.5f, area.y + area.h - y}, 0, kBlue));
+      add(box({x, y - cell, cell + 0.5f, cell + 0.5f}, 0, faded(kBlue, partly * smooth)));
+    }
+  } else if (item.id == "coregs_sharpening") {
+    const float soft = 9.0f * (1 - std::clamp(motion.value / 3.0f, 0.0f, 1.0f));
+    for (int bar = 0; bar < 9; ++bar) {
+      const float high = 60 + 26 * static_cast<float>((bar * 5) % 4), x = cx + (bar - 4) * 44.0f - 13;
+      Shape shape = box({x, cy - high / 2, 26, high}, 4, mix(kBlue, kLight, bar / 8.0f));
+      shape.blur = soft;
+      add(shape);
+      if (soft < 6) add(box({x + 3, cy - high / 2 + 3, 3, high - 6}, 1, faded(kWhite, 0.55f * (1 - soft / 6))));
+    }
+  } else if (item.id == "effect_flares") {
+    const float on = std::clamp(motion.value, 0.0f, 1.0f), beat = 0.85f + 0.15f * std::sin(t * 3);
+    add(box({cx - 118, cy - 6, 236, 74}, 30, rgb(0x1D4FB8)));  // a car from the front, at night
+    add(box({cx - 84, cy - 62, 168, 72}, 26, rgb(0x16398A)));
+    add(box({cx - 70, cy - 50, 140, 50}, 18, rgb(0x0A0F1B)));
+    for (const float side : {-1.0f, 1.0f}) {
+      const float x = cx + side * 82, y = cy + 24;
+      Shape glow = box({x - 74, y - 74, 148, 148}, 74, faded(rgb(0xFFF1C2), 0.62f * on * beat));
+      glow.blur = 46;
+      add(glow);
+      for (int ray = 0; ray < 6; ++ray) {
+        const float angle = ray * kPi / 6 + 0.2f, reach = (ray % 2 == 0 ? 92.0f : 58.0f) * beat;
+        line(x - reach * std::cos(angle), y - reach * std::sin(angle), x + reach * std::cos(angle), y + reach * std::sin(angle), 2.5f, faded(rgb(0xFFF1C2), 0.38f * on));
+      }
+      dot(x, y, 17, rgb(0xFFF9E6));
+    }
+  } else if (item.id == "effect_road_sheen") {
+    const float on = std::clamp(motion.value, 0.0f, 1.0f), horizon = cy - 34;
+    add(box({area.x, horizon, area.w, area.y + area.h - horizon}, 0, rgb(0x171C27)));
+    for (int lamp = -2; lamp <= 2; ++lamp) {
+      const float x = cx + lamp * 104.0f, beat = 0.8f + 0.2f * std::sin(t * 1.6f + lamp);
+      line(x, horizon, x, horizon - 62, 4, kSteel);
+      dot(x, horizon - 66, 9, rgb(0xFFE9B0));
+      Shape shine = box({x - 17, horizon + 10, 34, 142}, 17, faded(rgb(0xFFDf9A), 0.55f * on * beat));
+      shine.colour_end = faded(rgb(0xFFDF9A), 0.0f);
+      shine.gradient_y = 1;
+      shine.blur = 9;
+      add(shine);
+    }
+    for (const float side : {-1.0f, 1.0f}) line(cx + side * 40, horizon, cx + side * 290, area.y + area.h, 4, faded(kWhite, 0.55f));
+  } else if (item.id == "texture_load") {
+    const float on = std::clamp(motion.value, 0.0f, 1.0f);
+    for (int row = 0; row < 5; ++row) {
+      for (int brick = -1; brick < 5; ++brick) {
+        const float x = cx - 210 + brick * 98 + (row % 2 == 0 ? 0 : 49.0f), y = cy - 122 + row * 49.0f, tone = static_cast<float>((row * 7 + brick * 3 + 8) % 5) / 5;
+        const Area place{std::max(x, cx - 210), y, std::min(x + 94, cx + 230) - std::max(x, cx - 210), 45};
+        if (place.w < 8) continue;
+        add(box(place, 5, mix(rgb(0x5D3A31), rgb(0x8A5141), tone)));
+        if (on < 0.05f) continue;
+        for (int grain = 0; grain < 4; ++grain) {  // the detail of the pack
+          const float at = std::fmod(grain * 0.31f + tone, 0.9f);
+          if (place.w > 40) line(place.x + 8 + (place.w - 30) * at, y + 9 + 8.0f * grain, place.x + 20 + (place.w - 30) * at, y + 8 + 8.0f * grain, 2.2f, faded(rgb(0xE8B49F), 0.55f * on));
+        }
+        line(place.x + 4, y + 2, place.x + place.w - 4, y + 2, 2, faded(rgb(0xF2C9B8), 0.5f * on));
+      }
+    }
   } else if (item.id == "trigger_full_range") {
     // The same squeeze of the trigger, in the game's 46 levels or in 255.
     const float full = std::clamp(motion.value, 0.0f, 1.0f), squeeze = swing(t, 3.6f);
     const float shown_steps = full > 0.5f ? 255.0f : 11.0f;  // the stock steps drawn wider than they are, to be seen
     const float reached = std::round(squeeze * shown_steps) / shown_steps;
     const float pad_x = area.x + 118;
-    turned({pad_x - 46, cy - 62, 92, 128}, 0.16f + 0.24f * squeeze, pad_x - 30, cy - 62, 30, kSteel);
-    turned({pad_x - 36, cy - 52, 72, 106}, 0.16f + 0.24f * squeeze, pad_x - 30, cy - 62, 24, mix(rgb(0x272D39), kBlue, squeeze));
-    words("R2", Face::label, 30, pad_x - 8 - 16 * squeeze, cy + 6, kWhite, Align::centre);
+    trigger(pad_x, squeeze, "R2");
     const float x = area.x + 226, w = area.w - 266, top = cy - 62, height = 84;
     constexpr int kBars = 33;
     for (int bar = 0; bar < kBars; ++bar) {

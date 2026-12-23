@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -838,14 +839,15 @@ gt4::overlay_menu::Inputs read_menu_inputs() {
   const auto down = [](int virtual_key) { return (GetAsyncKeyState(virtual_key) & 0x8000) != 0; };
   constexpr struct { int virtual_key; Key key; } fixed_keys[] = {
       {VK_UP, Key::up},       {VK_DOWN, Key::down},   {VK_LEFT, Key::left},   {VK_RIGHT, Key::right},
-      {VK_RETURN, Key::accept}, {VK_SPACE, Key::accept}, {VK_ESCAPE, Key::back}, {VK_BACK, Key::back}};
+      {VK_RETURN, Key::accept}, {VK_SPACE, Key::accept}, {VK_ESCAPE, Key::back}, {VK_BACK, Key::back},
+      {'Q', Key::previous_page}, {VK_PRIOR, Key::previous_page}, {'E', Key::next_page}, {VK_NEXT, Key::next_page}, {VK_TAB, Key::next_page}};
   // The keys the player bound to the pad work too, except the ones that already mean something here.
   PadState bound;
   if (focused) {
     const bool alt_held = down(VK_MENU);
     const bool before = any_key();
     for (const auto &fixed : fixed_keys)
-      if (down(fixed.virtual_key) && !(alt_held && fixed.virtual_key == VK_RETURN))
+      if (down(fixed.virtual_key) && !(alt_held && (fixed.virtual_key == VK_RETURN || fixed.virtual_key == VK_TAB)))
         inputs.keys[static_cast<std::size_t>(fixed.key)] = true;
     for (const auto &binding : keyboard_keys) {
       const bool taken = std::any_of(std::begin(fixed_keys), std::end(fixed_keys),
@@ -922,6 +924,69 @@ float wait_menu_frame() {
   return seconds;
 }
 
+// TASK-222: the graphics settings the menu changes. Everything acts at once, on the picture behind the menu too, except the scale: the
+// menu closes first, its shaders are compiled on a thread while the game is still held, and then the renderer takes it.
+class LiveGraphics {
+public:
+  void start(gt4::overlay_menu::GameControls &controls) {
+    wanted_ = now_ = gt4::live::from_environment();
+    controls.graphics = now_;
+    controls.scales = gt4::overlay_menu::parse_render_scales(std::getenv("GT4_MENU_RENDER_SCALES"));
+    controls.set_graphics = [this](const gt4::live::Graphics &wanted) { set(wanted); };
+    const char *textures = std::getenv("GT4_MENU_TEXTURES");
+    controls.has_textures = textures != nullptr && *textures != '\0';
+    scales_ = gt4::overlay_menu::scale_choices(controls);
+  }
+
+  std::optional<gt4::overlay_menu::Ports::Work> finish() {
+    if (wanted_.scale == now_.scale) return std::nullopt;
+    if (!work_) {
+      work_ = std::make_unique<gt4::live::ShaderWork>();
+      over_ = false;
+      thread_ = std::thread([this, scale = wanted_.scale] {
+        gt4::gs_stream::prepare_scale(scale, *work_);
+        over_ = true;
+      });
+    }
+    if (!over_) return gt4::overlay_menu::Ports::Work{work_->done, work_->total};
+    stop();
+    now_ = gt4::gs_stream::apply_graphics(wanted_);
+    if (now_.scale != wanted_.scale) {  // it did not fit the card: the menu says what holds
+      wanted_.scale = now_.scale;
+      for (std::size_t index = 0; index < scales_.size(); ++index) {
+        if (scales_[index].multiplier != now_.scale) continue;
+        menu_host->menu().set_value(gt4::overlay_menu::kScaleRow, static_cast<int>(index));
+        if (scales_[index].percent > 0) menu_host->remember(gt4::overlay_menu::kScaleRow, std::to_string(scales_[index].percent));
+      }
+    }
+    return std::nullopt;
+  }
+  void skip() {
+    if (work_) work_->stop = true;
+  }
+  // The window closes while shaders are compiled.
+  void stop() {
+    skip();
+    if (thread_.joinable()) thread_.join();
+    work_.reset();
+  }
+
+private:
+  void set(const gt4::live::Graphics &wanted) {
+    wanted_ = wanted;
+    gt4::live::Graphics at_once = wanted;
+    at_once.scale = now_.scale;
+    if (at_once != now_) now_ = gt4::gs_stream::apply_graphics(at_once);
+  }
+
+  gt4::live::Graphics now_, wanted_;
+  std::vector<gt4::overlay_menu::RenderScale> scales_;
+  std::unique_ptr<gt4::live::ShaderWork> work_;
+  std::thread thread_;
+  std::atomic<bool> over_{false};
+};
+LiveGraphics live_graphics;
+
 int starting_performance_display() {
   const char *asked = std::getenv("GT4_HW_HUD");
   if (asked == nullptr) return gt4::overlay::kHudOff;
@@ -941,7 +1006,10 @@ void use_ports_without_window(gt4::overlay_menu::Ports &ports) {
     inputs.toggle_key = !menu_test.next(inputs);
     return inputs;
   };
-  ports.wait = [] { return 1.0f / 60.0f; };
+  ports.wait = [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));  // shaders may be compiling meanwhile
+    return 1.0f / 60.0f;
+  };
   ports.held = [](bool held) {
     std::fprintf(stderr, "[menu] %s at VBlank %llu\n", held ? "open" : "closed", static_cast<unsigned long long>(input_vblank));
   };
@@ -951,7 +1019,7 @@ void use_ports_without_window(gt4::overlay_menu::Ports &ports) {
 void start_menu(bool with_window = true) {
   namespace menu = gt4::overlay_menu;
   const char *test = std::getenv("GT4_MENU_TEST");
-  if (test != nullptr && !menu_test.parse(test)) std::fprintf(stderr, "[menu] GT4_MENU_TEST=%s is not <vblank>:<keys u d l r a b .>, ignored\n", test);
+  if (test != nullptr && !menu_test.parse(test)) std::fprintf(stderr, "[menu] GT4_MENU_TEST=%s is not <vblank>:<keys u d l r a b p n .>, ignored\n", test);
   if ((input_player || !ps2::g_options.presses.empty()) && !menu_test.active()) return;  // the input comes from a script
   if (!gt4::gs_stream::can_repaint()) {
     std::fprintf(stderr, "[menu] not available with this renderer (CoreGS 2.0 only)\n");
@@ -964,13 +1032,18 @@ void start_menu(bool with_window = true) {
   controls.remember = [](const std::string &id, const std::string &value) { menu_host->remember(id, value); };
   controls.fullscreen = [] { return fullscreen_state.fullscreen(); };
   controls.set_fullscreen = [](bool on) { set_fullscreen(on); };
-  controls.steering_curve = gt4::controls::steering_curve(active_controls);
-  controls.set_steering_curve = [](gt4::controls::Curve curve) {
-    if (controller) controller->set_steering_curve(curve);
+  controls.analog = active_controls;
+  controls.set_analog = [](const std::string &id, const std::string &value) {
+    if (controller) controller->set_analog(id, value);
 #ifdef GT4_SECOND_PAD
-    if (second_controller) second_controller->set_steering_curve(curve);
+    if (second_controller) second_controller->set_analog(id, value);
 #endif
   };
+  live_graphics.start(controls);
+  if (gt4::frame_skip::g_enabled) {
+    controls.frame_rate = gt4::frame_skip::controller().force_pattern() >= 2 ? 30 : 60;
+    controls.set_frame_rate = [](int rate) { gt4::frame_skip::controller().set_mode(rate == 30 ? 2 : 0, rate != 30); };
+  }
   if (wheel_controller && wheel_controller->enabled()) {
     controls.force_strength = [] { return wheel_controller->force_strength(); };
     controls.set_force_strength = [](double strength) { wheel_controller->set_force_strength(strength); };
@@ -1005,10 +1078,12 @@ void start_menu(bool with_window = true) {
   ports.repaint = gt4::gs_stream::repaint;
   ports.wait = wait_menu_frame;
   ports.held = hold_game;
+  ports.finish = [] { return live_graphics.finish(); };
+  ports.skip = [] { live_graphics.skip(); };
   ports.may_open = gt4::achievements::may_hold;
   ports.save = save_menu_changes;
   if (!with_window) use_ports_without_window(ports);
-  menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), language, std::move(ports));
+  menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), language, std::move(ports), menu::game_pages());
   menu_host->keep(saved_menu_changes());
   gt4::gs_stream::set_after_vsync([] { menu_host->after_frame(); });
   std::fprintf(stderr, "[menu] ready: Select + Start for a second%s\n", menu_key_free ? ", or F1" : " (F1 is bound to the game)");
@@ -1016,6 +1091,7 @@ void start_menu(bool with_window = true) {
 
 void stop_menu() {
   gt4::gs_stream::set_after_vsync(nullptr);
+  live_graphics.stop();
   menu_host.reset();
 }
 
@@ -1113,11 +1189,9 @@ bool open_window(bool fullscreen) {
                  error.what());
     return false;
   }
-  // TASK-220: a curve chosen in the menu that the launcher has not stored yet (a direct start, standalone.cpp).
-  if (const char *name = std::getenv("GT4_STEERING_CURVE"); name != nullptr && name[0] != '\0') {
-    if (const auto curve = gt4::controls::curve_from_name(name)) gt4::controls::set_steering_curve(active_controls, *curve);
-    else std::fprintf(stderr, "[controls] GT4_STEERING_CURVE=%s is not a curve, ignored\n", name);
-  }
+  // TASK-220, TASK-222: changes made in the menu that the launcher has not stored yet (a direct start, standalone.cpp).
+  if (const char *changes = std::getenv("GT4_ANALOG"); changes != nullptr && !gt4::controls::set_analogs(active_controls, changes))
+    std::fprintf(stderr, "[controls] GT4_ANALOG=%s: what is not a dead zone or a curve was ignored\n", changes);
   keyboard_keys = gt4::controls::keyboard_bindings(active_controls);
   // A wheel file the parser refuses never stops the game: the error is logged and the game runs without the wheel.
   const gt4::wheel::WheelFileResult wheel_file = gt4::wheel::load_wheel_from_environment();

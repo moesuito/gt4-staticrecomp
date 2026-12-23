@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 
 namespace gt4::overlay_menu {
@@ -23,6 +24,7 @@ constexpr float kPi = 3.14159265f;
 constexpr float kSmallestUnit = 0.5f;
 constexpr float kPanelWidth = 800, kCardWidth = 580, kCardGap = 28;
 constexpr float kHeaderHeight = 124, kFooterHeight = 76, kInnerHelpHeight = 104;
+constexpr float kTabsHeight = 64;
 constexpr float kRowHeight = 60, kRowStep = 65, kSectionHeight = 44, kSide = 24;
 
 gt4::overlay::Colour faded(gt4::overlay::Colour colour, float alpha) {
@@ -127,6 +129,10 @@ void Scene::open() {
   question_ = 0;
   explained_.clear();
   motions_.clear();
+  page_ = 0;
+  page_for_ = 10.0f;
+  tab_ = 0;
+  share_ = busy_for_ = 0;
 }
 
 void Scene::close() { open_ = false; }
@@ -156,12 +162,34 @@ void Scene::draw(const View &view, Buttons buttons, int window_width, int window
   shade.gradient_y = 1;
   add(shade);
 
+  if (view.progress) {
+    page_places_.clear();
+    places_.clear();
+    progress(*view.progress, buttons, width, height);
+    return;
+  }
+
+  // Another page: its rows come in from the side it is on.
+  int page = 0;
+  for (std::size_t index = 0; index < view.pages.size(); ++index)
+    if (view.pages[index].selected) page = static_cast<int>(index);
+  page_for_ += seconds_;
+  if (page != page_) {
+    page_way_ = page > page_ ? 1.0f : -1.0f;
+    page_ = page;
+    page_for_ = 0;
+    highlight_ = -1;
+    scroll_ = 0;
+  }
+
+  const float tabs_height = view.pages.empty() ? 0 : kTabsHeight;
   float list_height = 0;
   for (const View::Item &item : view.items) list_height += kRowStep + (item.section.empty() ? 0 : kSectionHeight);
+  if (!view.pages.empty()) list_height = std::max(list_height, kRowStep * static_cast<float>(view.most_rows));
   list_height -= kRowStep - kRowHeight;
   const bool has_card = width >= kPanelWidth + kCardGap + kCardWidth + 80;
   const float below = kFooterHeight + (has_card ? 0 : kInnerHelpHeight);
-  const float panel_height = std::min(kHeaderHeight + list_height + 10 + below, height - 48);
+  const float panel_height = std::min(kHeaderHeight + tabs_height + list_height + 10 + below, height - 48);
   const float whole_width = kPanelWidth + (has_card ? kCardGap + kCardWidth : 0);
   const Area panel{(width - whole_width) / 2, (height - panel_height) / 2, kPanelWidth, panel_height};
 
@@ -199,7 +227,9 @@ void Scene::draw(const View &view, Buttons buttons, int window_width, int window
   light.gradient_x = 1;
   add(light);
 
-  rows(view, {panel.x + kSide, panel.y + kHeaderHeight, panel.w - 2 * kSide, panel.h - kHeaderHeight - below - 10});
+  tabs(view, buttons, {left, panel.y + kHeaderHeight - 18, rule_width, kTabsHeight - 14});
+  const float list_top = kHeaderHeight + tabs_height;
+  rows(view, {panel.x + kSide, panel.y + list_top, panel.w - 2 * kSide, panel.h - list_top - below - 10});
   if (!has_card) {
     const Area help{left, panel.y + panel.h - below, rule_width, kInnerHelpHeight};
     clip_ = {0, 0, width, height};
@@ -228,6 +258,73 @@ void Scene::draw(const View &view, Buttons buttons, int window_width, int window
   if (view.question) asked_ = *view.question;
   approach(question_, view.question ? 1.0f : 0.0f, 20, seconds_);
   if (question_ > 0.01f) question(asked_, width, height);
+}
+
+// The names of the pages, with the buttons that change them at the ends.
+void Scene::tabs(const View &view, Buttons buttons, const Area &area) {
+  page_places_.clear();
+  if (view.pages.empty()) return;
+  const float middle = area.y + area.h / 2, cap = 46;
+  const auto button = [&](float x, const char *name) {
+    Shape edge = box({x, middle - 15, cap, 30}, 8, faded(kWhite, 0.45f));
+    edge.border = 1.6f;
+    add(edge);
+    words(name, Face::label, 17, x + cap / 2, middle, kSilver, Align::centre);
+  };
+  button(area.x, buttons == Buttons::xbox ? "LB" : buttons == Buttons::playstation ? "L1" : "Q");
+  button(area.x + area.w - cap, buttons == Buttons::xbox ? "RB" : buttons == Buttons::playstation ? "R1" : "E");
+  const float from = area.x + cap + 14, each = (area.w - 2 * (cap + 14)) / static_cast<float>(view.pages.size());
+  approach(tab_, static_cast<float>(page_), 18, seconds_);
+  Shape pill = box({from + each * tab_ + 5, area.y, each - 10, area.h}, 13, faded(kAccent, 0.95f));
+  pill.colour_end = faded(rgb(0x5B8DF7), 0.95f);
+  pill.gradient_x = 1;
+  Shape glow = box({pill.x + 8, pill.y + 8, pill.w - 16, pill.h - 6}, 14, faded(kAccent, 0.5f));
+  glow.blur = 14;
+  add(glow);
+  add(pill);
+  for (std::size_t index = 0; index < view.pages.size(); ++index) {
+    const float x = from + each * static_cast<float>(index), near = std::clamp(1.0f - std::fabs(tab_ - static_cast<float>(index)), 0.0f, 1.0f);
+    words(view.pages[index].name, Face::label, 21, x + each / 2, middle, mix(kDim, kWhite, near), Align::centre, 1.6f);
+    page_places_.push_back({static_cast<int>(x * unit_), static_cast<int>(area.y * unit_), static_cast<int>((x + each) * unit_), static_cast<int>((area.y + area.h) * unit_)});
+  }
+}
+
+// The menu is gone and the game still waits: how far the work is.
+void Scene::progress(const View::Progress &progress, Buttons buttons, float width, float height) {
+  busy_for_ += seconds_;
+  const float shown = ease_out(busy_for_ / 0.25f), before = fade_;
+  fade_ = before * shown;
+  const Area area{(width - 720) / 2, (height - 250) / 2 + 16 * (1 - shown), 720, 250};
+  Shape shadow = box({area.x, area.y + 14, area.w, area.h}, 24, faded(rgb(0x000000), 0.6f));
+  shadow.blur = 36;
+  add(shadow);
+  Shape pane = box(area, 24, faded(kInk, 0.78f));
+  pane.kind = static_cast<float>(ShapeKind::glass);
+  pane.colour_end = faded(rgb(0x1B2130), 0.72f);
+  pane.gradient_y = 1;
+  add(pane);
+  const float left = area.x + 40, wide = area.w - 80;
+  words(progress.title, Face::strong, 29, left, area.y + 52, kWhite);
+  char percent[8];
+  std::snprintf(percent, sizeof percent, "%d%%", static_cast<int>(progress.share * 100.0));
+  words(percent, Face::strong, 25, left + wide, area.y + 52, rgb(0x8FB3FF), Align::right);
+  approach(share_, static_cast<float>(progress.share), 8, seconds_);
+  const Area track{left, area.y + 90, wide, 10};
+  add(box(track, 5, faded(kWhite, 0.14f)));
+  Shape fill = box({track.x, track.y, std::max(track.w * share_, 10.0f), track.h}, 5, kAccent);
+  fill.colour_end = rgb(0x7FA8FF);
+  fill.gradient_x = 1;
+  add(fill);
+  const float gleam = std::fmod(clock_ * 0.7f, 1.0f);  // it is alive between two steps
+  dot(track.x + track.w * share_ * gleam, track.y + 5, 5, faded(kWhite, 0.8f * (1 - gleam)));
+  words(progress.text, Face::text, 21, left, area.y + 136, kSilver);
+  const char *back = buttons == Buttons::keyboard ? "Esc" : buttons == Buttons::xbox ? "B" : "O";
+  Shape cap = box({left, area.y + 183, 46, 30}, 8, faded(kWhite, 0.45f));
+  cap.border = 1.6f;
+  add(cap);
+  words(back, Face::label, 17, left + 23, area.y + 198, kSilver, Align::centre);
+  words(progress.skip, Face::text, 19, left + 60, area.y + 198, kDim);
+  fade_ = before;
 }
 
 void Scene::rows(const View &view, const Area &area) {
@@ -281,12 +378,13 @@ void Scene::rows(const View &view, const Area &area) {
   for (std::size_t index = 0; index < view.items.size(); ++index) {
     const View::Item &item = view.items[index];
     // Rows come in one after the other.
-    const float arrived = ease_out((opened_for_ - 0.05f - 0.028f * static_cast<float>(index)) / 0.26f);
+    const float opening = opened_for_ - 0.05f - 0.028f * static_cast<float>(index), turning = page_for_ + 0.02f - 0.014f * static_cast<float>(index);
+    const float arrived = ease_out(std::min(opening, turning) / 0.26f), way = turning < opening ? page_way_ : -1.0f;
     const Area place{area.x, area.y + tops[index] - scroll_, area.w, kRowHeight};
     // A row that scrolls away goes out before the edge cuts it.
     const float inside = std::min({place.y + place.h * 0.75f - area.y, area.y + area.h - place.y - place.h * 0.25f, 20.0f}) / 20.0f;
     fade_ = panel_fade * arrived * std::max(inside, 0.0f);
-    shift_x_ = panel_shift - 26.0f * (1.0f - arrived);
+    shift_x_ = panel_shift + 26.0f * way * (1.0f - arrived);
     Motion &motion = motions_[item.id];
     if (!item.section.empty() && place.y - 28 > area.y) words(item.section, Face::label, 18, area.x + 26, place.y - 17, faded(kDim, 0.9f), Align::left, 2.4f);
     const float near = std::clamp(1.0f - std::fabs(highlight_ - tops[index]) / (kRowHeight * 0.6f), 0.0f, 1.0f);

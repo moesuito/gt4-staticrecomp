@@ -1421,6 +1421,14 @@ void repaint() {
   if (can_repaint()) hw_sink()->repaint();
 }
 
+gt4::live::Graphics apply_graphics(const gt4::live::Graphics &wanted) {
+  return can_repaint() && hw_sink()->apply_graphics != nullptr ? hw_sink()->apply_graphics(wanted) : wanted;
+}
+
+void prepare_scale(int scale, gt4::live::ShaderWork &work) {
+  if (can_repaint() && hw_sink()->prepare_scale != nullptr) hw_sink()->prepare_scale(scale, work);
+}
+
 void set_vsync_deferral(bool defer) { g_defer_vsync = defer; }
 
 bool post_pending_vsync() {

@@ -12,9 +12,9 @@ namespace {
 
 // PS2 pad bits (set_pad_buttons).
 constexpr std::uint16_t kSelect = 1u << 0, kStart = 1u << 3, kUp = 1u << 4, kRight = 1u << 5, kDown = 1u << 6, kLeft = 1u << 7,
-                        kCircle = 1u << 13, kCross = 1u << 14;
+                        kL1 = 1u << 10, kR1 = 1u << 11, kCircle = 1u << 13, kCross = 1u << 14;
 // The Driving Force Pro's buttons (gt4::usb::DfpInput::buttons).
-constexpr std::uint16_t kWheelCross = 1u << 0, kWheelCircle = 1u << 2, kWheelSelect = 1u << 8, kWheelStart = 1u << 9;
+constexpr std::uint16_t kWheelCross = 1u << 0, kWheelCircle = 1u << 2, kWheelR1 = 1u << 4, kWheelL1 = 1u << 5, kWheelSelect = 1u << 8, kWheelStart = 1u << 9;
 constexpr int kLeftStickX = 2, kLeftStickY = 3;  // PadState::axes; 0 is left or up
 constexpr int kStickLow = 64, kStickHigh = 192;
 
@@ -36,6 +36,8 @@ void add_pad_keys(const gt4::pad::PadState &pad, Inputs &inputs) {
   key(inputs, Key::right) |= held(kRight) || pad.axes[kLeftStickX] > kStickHigh;
   key(inputs, Key::accept) |= held(kCross);
   key(inputs, Key::back) |= held(kCircle);
+  key(inputs, Key::previous_page) |= held(kL1);
+  key(inputs, Key::next_page) |= held(kR1);
 }
 
 void add_wheel_keys(std::uint16_t buttons, std::uint8_t hat, Inputs &inputs) {
@@ -45,6 +47,8 @@ void add_wheel_keys(std::uint16_t buttons, std::uint8_t hat, Inputs &inputs) {
   key(inputs, Key::left) |= hat >= 5 && hat <= 7;
   key(inputs, Key::accept) |= (buttons & kWheelCross) != 0;
   key(inputs, Key::back) |= (buttons & kWheelCircle) != 0;
+  key(inputs, Key::previous_page) |= (buttons & kWheelL1) != 0;
+  key(inputs, Key::next_page) |= (buttons & kWheelR1) != 0;
 }
 
 bool TestScript::parse(const char *text) {
@@ -53,7 +57,7 @@ bool TestScript::parse(const char *text) {
   if (text == nullptr) return false;
   char *end = nullptr;
   vblank_ = std::strtoull(text, &end, 10);
-  if (end == text || *end != ':' || end[1] == '\0' || std::strspn(end + 1, "udlrab.") != std::strlen(end + 1)) return false;
+  if (end == text || *end != ':' || end[1] == '\0' || std::strspn(end + 1, "udlrabpn.") != std::strlen(end + 1)) return false;
   keys_ = end + 1;
   return true;
 }
@@ -63,12 +67,13 @@ bool TestScript::next(Inputs &inputs) {
   if (step >= keys_.size()) return false;
   const bool down = frame_ % (2 * kStepFrames) >= kStepFrames;  // released first: a key down when the menu opens is ignored
   ++frame_;
-  static constexpr char kLetters[] = "udlrab";
+  static constexpr char kLetters[] = "udlrabpn";
   if (const char *letter = std::strchr(kLetters, keys_[step]); down && letter != nullptr) inputs.keys[static_cast<std::size_t>(letter - kLetters)] = true;
   return true;
 }
 
-Host::Host(std::vector<Row> rows, Language language, Ports ports) : menu_(std::move(rows), language), ports_(std::move(ports)) {}
+Host::Host(std::vector<Row> rows, Language language, Ports ports, std::vector<Text> pages)
+    : menu_(std::move(rows), language, std::move(pages)), ports_(std::move(ports)) {}
 
 gt4::pad::PadState Host::filter(const gt4::pad::PadState &pad, std::uint16_t wheel_buttons, bool toggle_key) {
   const OpenGesture::Result gesture = gesture_.update((pad.buttons & kSelect) != 0 || (wheel_buttons & kWheelSelect) != 0,
@@ -111,6 +116,7 @@ void Host::hold() {
   scene_.open();
   repeat_.reset();
   bool window_there = true;
+  busy_.reset();
   float seconds = 1.0f / 60.0f;
   mouse_was_down_ = true;  // a button already down is not a click
   mouse_x_ = mouse_y_ = -1;
@@ -131,13 +137,13 @@ void Host::hold() {
       if (inputs.toggle_key && !toggle_was_down_) menu_.close();
       if (visible && menu_.is_open()) mouse(inputs);
     }
-    if (!menu_.is_open()) scene_.close();  // the picture goes out before the game goes on
+    if (!menu_.is_open()) finish_work(inputs);
     toggle_was_down_ = inputs.toggle_key;
     if (visible) {
-      scene_.draw(menu_.view(), buttons_, width, height, seconds);
+      scene_.draw(busy_ ? *busy_ : menu_.view(), buttons_, width, height, seconds);
       ports_.show(scene_);
       ports_.repaint();
-    } else if (!menu_.is_open()) {
+    } else if (!menu_.is_open() && scene_.closing()) {
       break;
     }
     seconds = ports_.wait();
@@ -152,6 +158,23 @@ void Host::hold() {
   }
   swallowed_ = swallowed_wheel_ = 0xFFFFu;  // what is down now must not act in the game
   ports_.held(false);
+}
+
+// The menu is closed: the last work, then the picture goes out before the game goes on.
+void Host::finish_work(const Inputs &inputs) {
+  if (scene_.closing()) return;
+  const std::optional<Ports::Work> work = ports_.finish ? ports_.finish() : std::nullopt;
+  if (!work) {
+    scene_.close();
+    return;
+  }
+  if (work->total <= 0) return;
+  if (!busy_) repeat_.reset();  // the Back that closed the menu does not skip
+  busy_ = menu_.busy_view(work->done, work->total);
+  bool down[KeyRepeat::kKeys];
+  for (int index = 0; index < KeyRepeat::kKeys; ++index) down[index] = inputs.keys[static_cast<std::size_t>(index)];
+  for (const Key pressed : repeat_.update(down))
+    if (pressed == Key::back && ports_.skip) ports_.skip();
 }
 
 // The places are those of the last picture, which is what the player sees.
@@ -172,6 +195,9 @@ void Host::mouse(const Inputs &inputs) {
       menu_.point_at_answer(yes);
     return;
   }
+  const std::vector<Rect> &pages = scene_.page_places();
+  for (std::size_t page = 0; page < pages.size(); ++page)
+    if (clicked && pages[page].contains(x, y)) return menu_.show_page(static_cast<int>(page));
   const std::vector<Scene::ItemPlace> &places = scene_.places();
   for (std::size_t row = 0; row < places.size(); ++row) {
     if (!places[row].row.contains(x, y)) continue;

@@ -518,7 +518,7 @@ fn stick_row(stick: Stick, controls: &Controls) -> Value {
 /// TASK-220: the response curve of the left stick, which steers.
 fn steering_curve_row(controls: &Controls) -> Value {
     json!({
-        "id": STEERING_CURVE,
+        "id": "lstick_curve",
         "label": "Steering response",
         "help": "How the car answers to the left stick. Linear follows the stick; Quadratic and Cubic are gentler near the centre, for small corrections; Sublinear and Logarithmic answer sooner.",
         "page": "basic",
@@ -530,8 +530,35 @@ fn steering_curve_row(controls: &Controls) -> Value {
     })
 }
 
-/// The id of [`steering_curve_row`], also in the game's changes file.
-pub const STEERING_CURVE: &str = "lstick_curve";
+/// The dead zones and curves of the Controls page, which the game's own menu changes too (TASK-222).
+pub fn is_analog(id: &str) -> bool {
+    gt4l_core::game_changes::ANALOG.contains(&id)
+}
+
+/// Writes one of them: a dead zone in percent (a number, or its text from the game) or a curve's name.
+pub fn set_analog(controls: &mut Controls, id: &str, value: &Value) -> Result<(), String> {
+    let (input, field) = id.split_once('_').ok_or_else(|| format!("unknown setting '{id}'"))?;
+    let stick = stick_setting(&format!("{input}_deadzone"));
+    let applied = if field == "curve" {
+        let name = value.as_str().ok_or_else(|| format!("'{id}' needs a curve name"))?;
+        let curve = curve_from_name(name).ok_or_else(|| format!("unknown curve '{name}'"))?;
+        match stick {
+            Some(stick) => controls.set_stick_curve(stick, curve),
+            None => controls.set_trigger_tuning(input, TriggerTuning { curve, ..controls.trigger_tuning(input) }),
+        }
+    } else {
+        let percent = value.as_f64().or_else(|| value.as_str()?.parse().ok()).ok_or_else(|| format!("'{id}' needs a number"))? as f32;
+        match stick {
+            Some(_) if !(0.0..=100.0).contains(&percent) => return Err("the deadzone must be between 0 and 100 percent".into()),
+            Some(stick) => controls.set_stick_deadzone(stick, percent / 100.0),
+            None => {
+                let tuning = trigger_tuning(percent, controls.trigger_tuning(input).curve.as_str())?;
+                controls.set_trigger_tuning(input, tuning)
+            }
+        }
+    };
+    applied.map_err(|error| error.to_string())
+}
 
 /// The stick a `set_setting` id tunes (`lstick_deadzone`, `rstick_deadzone`), or `None`.
 pub fn stick_setting(id: &str) -> Option<Stick> {

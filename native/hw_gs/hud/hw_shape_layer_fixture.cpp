@@ -231,6 +231,13 @@ gt4::overlay_menu::GameControls controls(gt4::overlay_menu::Language language) {
   all.set_force_strength = [](double) {};
   all.language = [language] { return language; };
   all.set_language = [](gt4::overlay_menu::Language) {};
+  all.analog = gt4::controls::default_controls();
+  all.set_analog = [](const std::string &, const std::string &) {};
+  all.graphics = gt4::live::Graphics{};
+  all.set_graphics = [](const gt4::live::Graphics &) {};
+  all.has_textures = true;
+  all.frame_rate = 60;
+  all.set_frame_rate = [](int) {};
   return all;
 }
 
@@ -276,14 +283,31 @@ int main(int argc, char **argv) {
     for (const auto &[width, height] : {std::pair{1280, 720}, std::pair{854, 480}}) {
       check(layer.prepare(VK_FORMAT_R8G8B8A8_UNORM, {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)}), "the layer is ready");
       Screen screen(card, width, height);
-      Menu menu(game_rows(controls(Language::pt_br)), Language::pt_br);
+      Menu menu(game_rows(controls(Language::pt_br)), Language::pt_br, game_pages());
       Scene scene;
       menu.open();
       scene.open();
-      const std::size_t rows = menu.view().items.size();
-      for (std::size_t row = 0; row <= rows; ++row) {
-        if (row == rows) menu.press(Key::accept);  // the question of the last row
-        for (int frame = 0; frame < 50; ++frame) scene.draw(menu.view(), Buttons::playstation, width, height, 1.0f / 60.0f);
+      std::vector<std::string> steps;  // every row of every page, the question of the first page's last row, and the progress
+      std::vector<View> views;
+      for (std::size_t page = 0; page < game_pages().size(); ++page) {
+        const std::size_t rows = menu.view().items.size();
+        for (std::size_t row = 0; row < rows; ++row) {
+          views.push_back(menu.view());
+          steps.push_back(menu.view().items[row].id);
+          if (page == 0 && row + 1 == rows) {
+            menu.press(Key::accept);
+            views.push_back(menu.view());
+            steps.push_back("question");
+            menu.press(Key::back);
+          }
+          menu.press(Key::down);
+        }
+        menu.press(Key::next_page);
+      }
+      views.push_back(menu.busy_view(97, 245));
+      steps.push_back("progress");
+      for (std::size_t step = 0; step < steps.size(); ++step) {
+        for (int frame = 0; frame < 50; ++frame) scene.draw(views[step], Buttons::playstation, width, height, 1.0f / 60.0f);
         gt4::overlay::Surface surface;
         surface.show(scene.shapes(), scene.atlas());
         gt4::overlay::Surface::Frame frame;
@@ -291,8 +315,7 @@ int main(int argc, char **argv) {
         Canvas drawn = flat(width, height), reference = drawn;
         if (!screen.draw(layer, slot++ % 3, frame, drawn)) check(false, "recorded and submitted");
         gt4::overlay::paint(reference, scene.shapes(), scene.atlas());
-        compare(drawn, reference, std::to_string(width) + " " + (row == rows ? std::string("question") : menu.view().items[row].id));
-        if (row + 1 < rows) menu.press(Key::down);
+        compare(drawn, reference, std::to_string(width) + " " + steps[step]);
       }
       layer.targets_gone();
     }
@@ -302,7 +325,7 @@ int main(int argc, char **argv) {
       if (canvas.rgb.empty()) return 1;
       layer.prepare(VK_FORMAT_R8G8B8A8_UNORM, {static_cast<std::uint32_t>(canvas.width), static_cast<std::uint32_t>(canvas.height)});
       Screen screen(card, canvas.width, canvas.height);
-      Menu menu(game_rows(controls(Language::pt_br)), Language::pt_br);
+      Menu menu(game_rows(controls(Language::pt_br)), Language::pt_br, game_pages());
       Scene scene;
       menu.open();
       scene.open();

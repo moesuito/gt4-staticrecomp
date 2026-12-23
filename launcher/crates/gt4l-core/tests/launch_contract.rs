@@ -318,6 +318,17 @@ fn a_coregs20_session_runs_the_hw_renderer_with_the_shared_choices() {
     assert!(!launch::coregs20_section(&settings, None, &textures).contains("hw_present_mode"));
     settings.set("vsync", "on").unwrap();
 
+    // TASK-222: what the game's own menu offers: every step with its multiplier on this display (parse_render_scales in
+    // native/overlay_menu_scales.hpp), and the packs only where there are some.
+    let scales: Vec<(u32, u32)> = on["GT4_MENU_RENDER_SCALES"]
+        .split(',')
+        .map(|step| step.split_once(':').map(|(percent, scale)| (percent.parse().unwrap(), scale.parse().unwrap())).unwrap())
+        .collect();
+    assert_eq!(scales.iter().map(|(percent, _)| *percent).collect::<Vec<u32>>(), [50, 75, 100, 125, 150, 175, 200]);
+    assert!(scales.contains(&(100, 3)) && scales.contains(&(200, 6)) && scales.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    assert!(!on.contains_key("GT4_MENU_TEXTURES"), "no such folder");
+    assert!(launch::coregs20_section(&settings, Some(&display), &textures).contains("menu_render_scales=50:"));
+
     settings.set_gs("effect_flares", "false").unwrap();
     settings.set_gs("effect_road_sheen", "false").unwrap();
     settings.set_gs("texture_load", "false").unwrap();

@@ -443,26 +443,59 @@ std::optional<Curve> curve_from_name(std::string_view name) {
 }
 
 namespace {
-constexpr std::string_view steering_inputs[] = {"lstick_x", "lstick_y"};
+// The bindings a stick or a trigger reads from the controller.
+template <typename Map, typename Visit> void visit_analog(Map &map, std::string_view input, Visit visit) {
+  for (std::size_t index = 0; index < inputs.size(); ++index) {
+    const std::string_view name = inputs[index].name;
+    const bool stick = inputs[index].axis && name.substr(0, name.size() - 2) == input;  // lstick_x, lstick_y
+    if (!stick && (inputs[index].axis || name != input)) continue;
+    for (auto &binding : map.bindings[index])
+      if (binding.kind == (stick ? SourceKind::xinput_axis : SourceKind::xinput_trigger)) visit(binding);
+  }
+}
+} // namespace
+
+AnalogTuning analog_tuning(const ControlMap &map, std::string_view input) {
+  AnalogTuning tuning;
+  bool found = false;
+  visit_analog(map, input, [&](const Binding &binding) {
+    if (!found) tuning = {binding.deadzone, binding.curve};
+    found = true;
+  });
+  return tuning;
 }
 
-Curve steering_curve(const ControlMap &map) {
-  for (const std::string_view name : steering_inputs)
-    for (std::size_t input = 0; input < inputs.size(); ++input)
-      if (inputs[input].name == name)
-        for (const Binding &binding : map.bindings[input])
-          if (binding.kind == SourceKind::xinput_axis)
-            return binding.curve;
-  return Curve::linear;
+bool set_analog(ControlMap &map, std::string_view id, std::string_view value) {
+  const std::size_t split = id.rfind('_');
+  if (split == std::string_view::npos) return false;
+  const std::string_view input = id.substr(0, split), field = id.substr(split + 1);
+  if (input != "lstick" && input != "rstick" && input != "l2" && input != "r2") return false;
+  if (field == "curve") {
+    const std::optional<Curve> curve = curve_from_name(value);
+    if (curve) visit_analog(map, input, [&](Binding &binding) { binding.curve = *curve; });
+    return curve.has_value();
+  }
+  if (field != "deadzone" || value.empty() || value.size() > 2) return false;
+  int percent = 0;
+  for (const char digit : value) {
+    if (digit < '0' || digit > '9') return false;
+    percent = percent * 10 + (digit - '0');
+  }
+  if (percent > 95) return false;
+  visit_analog(map, input, [&](Binding &binding) { binding.deadzone = percent / 100.0; });
+  return true;
 }
 
-void set_steering_curve(ControlMap &map, Curve curve) {
-  for (const std::string_view name : steering_inputs)
-    for (std::size_t input = 0; input < inputs.size(); ++input)
-      if (inputs[input].name == name)
-        for (Binding &binding : map.bindings[input])
-          if (binding.kind == SourceKind::xinput_axis)
-            binding.curve = curve;
+bool set_analogs(ControlMap &map, std::string_view list) {
+  bool accepted = true;
+  while (!list.empty()) {
+    const std::size_t end = std::min(list.find(';'), list.size());
+    const std::string_view entry = list.substr(0, end);
+    list.remove_prefix(std::min(end + 1, list.size()));
+    const std::size_t equals = entry.find('=');
+    accepted &= equals != std::string_view::npos && set_analog(map, entry.substr(0, equals), entry.substr(equals + 1));
+  }
+  return accepted;
 }
 
 const ControlMap &default_controls() {

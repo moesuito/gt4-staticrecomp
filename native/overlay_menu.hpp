@@ -24,7 +24,7 @@ struct Text {
   const std::string &in(Language language) const { return language == Language::pt_br ? pt : en; }
 };
 
-enum class Key { up, down, left, right, accept, back };
+enum class Key { up, down, left, right, accept, back, previous_page, next_page };
 
 enum class RowKind {
   toggle,  // value 0 or 1; left, right and accept change it
@@ -36,6 +36,7 @@ enum class RowKind {
 struct Row {
   std::string id;  // the launcher's settings id, or the action's own name
   RowKind kind = RowKind::toggle;
+  int page = 0;              // an index of the menu's pages
   Text section;              // the group's heading, on its first row; empty on the others
   Text label;
   Text help;                 // one or two sentences, shown while the row is selected
@@ -65,8 +66,20 @@ struct View {
     std::string text, yes, no;
     bool yes_selected = false;
   };
+  struct Page {
+    std::string name;
+    bool selected = false;
+  };
+  // The menu is closed and the game still held: what is being made ready (Menu::busy_view).
+  struct Progress {
+    std::string title, text, skip;  // `skip`: what Back does meanwhile
+    double share = 0.0;             // 0..1
+  };
   std::string title;
-  std::vector<Item> items;
+  std::vector<Page> pages;           // empty: one page without a name
+  int most_rows = 0;                 // of the longest page, so the panel keeps its size
+  std::vector<Item> items;           // of the page shown
+  std::optional<Progress> progress;  // instead of everything else
   std::string help;                  // of the selected row
   std::optional<Question> question;  // drawn over the rows
   std::string subtitle;              // what is going on: the game is paused
@@ -77,18 +90,21 @@ struct View {
 class Menu {
 public:
   // `rows` may not be empty. Throws std::invalid_argument for a row that cannot work (no id, a choice without values, a value
-  // out of range, a slider whose step is not positive, an action without `run`).
-  Menu(std::vector<Row> rows, Language language);
+  // out of range, a slider whose step is not positive, an action without `run`) and for a page without rows. No `pages`: one.
+  Menu(std::vector<Row> rows, Language language, std::vector<Text> pages = {});
 
   bool is_open() const { return open_; }
   bool asking() const { return asking_; }
-  void open();   // selects the first row; no question
+  void open();   // the first page and its first row; no question
   void close();
   void press(Key key);  // ignored while closed. Back closes the question, then the menu
 
   // The mouse. `row` is an index of the view's items; both are ignored while closed, out of range or while a question is asked.
   void point_at(int row);
   void click(int row, bool on_left_arrow, bool on_right_arrow);  // selects it, then left, right or accept
+
+  // The mouse on a page's name. A page remembers its row while the menu is open.
+  void show_page(int page);
 
   // The mouse on a question's answer: chooses it, or gives it. Ignored while nothing is asked.
   void point_at_answer(bool yes);
@@ -102,13 +118,20 @@ public:
   void set_value(const std::string &id, int value);
 
   View view() const;
+  // While shaders are made ready after the menu closed: `done` of `total`.
+  View busy_view(int done, int total) const;
   // Changes whenever view() may have changed, so the panel is drawn only then.
   std::uint64_t revision() const { return revision_; }
 
 private:
   void change(Row &row, int value);
+  int first_row(int page) const;
+  int row_of_item(int item) const;  // an index of rows_; -1 out of range
 
   std::vector<Row> rows_;
+  std::vector<Text> pages_;
+  int page_ = 0;
+  std::vector<int> row_of_page_;  // the row last selected on each page
   Language language_;
   bool open_ = false;
   int selected_ = 0;
@@ -135,11 +158,11 @@ private:
 };
 
 // Turns held keys into presses: one at once, then after kRepeatDelay updates one every kRepeatEvery, for up, down, left and right
-// only (accept and back never repeat). `down[k]` is indexed by Key. After reset(), a key already down gives nothing until it is
+// only (the others never repeat). `down[k]` is indexed by Key. After reset(), a key already down gives nothing until it is
 // released: the press that opened the menu must not act in it.
 class KeyRepeat {
 public:
-  static constexpr int kKeys = 6;
+  static constexpr int kKeys = 8;
   static constexpr int kRepeatDelay = 24;
   static constexpr int kRepeatEvery = 5;
   std::vector<Key> update(const bool (&down)[kKeys]);

@@ -1025,6 +1025,7 @@ struct Gpu::Impl {
   // GT4_CORE2_PLAIN_DISJOINT=0 or 1 overrides that (A/B).
   bool plainDisjoint = false;
   bool skipRoadSheen = false;  // IN-501
+  gt4::hw::DeviceProfile profile;  // TASK-222: asked again when the scale changes
   // IN-503: the plain variant of the road's sheen: a pixel with no destination alpha gets no colour, so it leaves before it
   // samples or stores. Its alpha lane stays as it was instead of taking the texel's, which the next pass overwrites.
   // GT4_CORE2_SHEEN_EARLY=0 turns it off (A/B).
@@ -1259,7 +1260,7 @@ struct Gpu::Impl {
     // something the driver has not compiled before. Only the prepare's own stamp proves that; without it this session
     // keeps the uber pipeline (same pixels) and records its variants for the next prepare.
     if (!compiles_in_play()) {
-      const PreparedStamp stamp = prepared_stamp();
+      const PreparedStamp stamp = prepared_stamp(scale);
       if (!prepared_for(stamp)) {
         std::fprintf(stderr, "[core2] shader cache: no prepare for the %u recorded variants at %ux on this card and driver; "
                      "this session draws them with the uber pipeline (the same pixels) and compiles nothing (TASK-204)\n",
@@ -1334,7 +1335,7 @@ struct Gpu::Impl {
     return h;
   }
 
-  PreparedStamp prepared_stamp() const {
+  PreparedStamp prepared_stamp(std::uint32_t atScale) const {
     PreparedStamp stamp{};  // TASK-204: braces zero the padding too, and prepared_for compares every byte
     stamp.shaderSet = shaderSetHash;
     stamp.list = hash_shader_words(1469598103934665603ull, kKnownVariantWords, std::size(kKnownVariantWords));
@@ -1349,7 +1350,7 @@ struct Gpu::Impl {
     const std::vector<SpecKey> listed = variants_file_keys();
     stamp.variantCount = static_cast<std::uint32_t>(listed.size());
     stamp.variants = variant_list_hash(listed);
-    stamp.scale = scale;  // TASK-206: the scale its list was expanded for
+    stamp.scale = atScale;  // TASK-206: the scale its list was expanded for
     return stamp;
   }
 
@@ -1366,14 +1367,14 @@ struct Gpu::Impl {
            std::filesystem::exists(shaderCacheFolder / "variants.bin");
   }
 
-  // The shipped list and the sessions' own, at this renderer's scale and without what this card never asks for.
+  // The shipped list and the sessions' own, for a session at `atScale` and without what this card never asks for.
   // TASK-206: every source key is expanded to the shape(s) a session at this scale can ask for (variant_scaled_keys):
   // the sampled image at 1x and, above 1x, that image as a target drawn at the scale. A source key recorded at another
   // scale is not added as it is, because no session at this scale can ask for it; its state is kept through its 1x
   // shape. TASK-204: `recorded` receives how many of the returned keys came from the sessions' own list (variants.bin)
   // and were not already in the shipped one, `added` how many keys the scale expansion added beyond the 1x shapes (0 at
   // 1x).
-  std::vector<SpecKey> variants_to_prepare(std::size_t *recorded = nullptr, std::size_t *added = nullptr) const {
+  std::vector<SpecKey> variants_to_prepare(std::uint32_t atScale, std::size_t *recorded = nullptr, std::size_t *added = nullptr) const {
     std::vector<SpecKey> keys;
     std::unordered_set<SpecKey, SpecKeyHash> seen;
     const auto add = [&](const std::uint32_t *words) {
@@ -1403,7 +1404,7 @@ struct Gpu::Impl {
     for (std::size_t pass = 0; pass < 2; ++pass) {
       for (std::size_t i = 0; i < sources.size(); ++i) {
         std::uint32_t twins[2][kKeyWords];
-        const std::size_t shapes = variant_scaled_keys(sources[i].data(), scale, twins);
+        const std::size_t shapes = variant_scaled_keys(sources[i].data(), atScale, twins);
         if (pass >= shapes || !add(twins[pass])) continue;
         if (pass == 1) ++fromScale;
         else if (i >= shippedCount) ++fromFile;
@@ -1412,6 +1413,73 @@ struct Gpu::Impl {
     if (recorded) *recorded = fromFile;
     if (added) *added = fromScale;
     return keys;
+  }
+
+  // TASK-222: the compile thread ends and the shader files hold what this session asked for so far. It starts again with the next
+  // variant, or with take_prepared_variants().
+  void stop_variant_worker() {
+    if (specThread.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(specMutex);
+        specStop = true;
+      }
+      specWake.notify_all();
+      specThread.join();
+      specStop = false;
+    }
+    save_shader_cache();
+  }
+
+  // TASK-222: the session went to another scale. When the shader cache was prepared for it, its variants are created now, on the
+  // worker and from the cache, as at a start (queue_known_variants); else their draws keep the uber pipeline (the same pixels)
+  // and the next prepare has them.
+  void take_prepared_variants() {
+    if (shaderCacheFolder.empty() || specMode != SpecMode::async || compiles_in_play() || !prepared_for(prepared_stamp(scale))) return;
+    const std::vector<SpecKey> listed = variants_file_keys();
+    std::lock_guard<std::mutex> lock(specMutex);
+    take_spec_results();
+    specKnown = listed;
+    specKnownFromFile = listed.size();
+    specQueue.clear();
+    for (const SpecKey &key : listed) {
+      const std::uint32_t rop = key[kSpecFieldCount + 2];
+      if (rop != 0 && rop != kPlainWord && rop != kPlainSheenWord && (!ropOn || (rop_blend_mode(rop) && ropBlendModule == VK_NULL_HANDLE))) continue;
+      if (specLocal.count(key) != 0 || quarantined.count(key) != 0) continue;
+      if (specSeen.insert(key).second || specDeferred.erase(key) != 0) specQueue.push_back(key);
+    }
+    if (!specQueue.empty()) specThread = std::thread([this] { spec_worker(); });
+  }
+
+  // TASK-222: what depends on the scale beside the images: the framebuffer's limits, the clears and how a point is drawn.
+  bool set_scale(std::uint32_t wanted, float wantedShift, std::string &error) {
+    scale = wanted;
+    shift = wantedShift;
+    if (clearWholeSetting < 0) clearTopZero = integrated || scale > 1;  // IN-494
+    if (framebuffer) gt4_hwd_vkDestroyFramebuffer(device, framebuffer, nullptr);
+    framebuffer = VK_NULL_HANDLE;
+    if (!make_framebuffer(error)) return false;
+    // A device without points of this size draws them as triangles, at every scale from then on.
+    const char *quadSwitch = std::getenv("GT4_CORE2_POINT_QUADS");
+    if (pointQuads || quadSwitch || profile.points_of_size(static_cast<float>(scale))) return true;
+    if (!pointQuadModule) pointQuadModule = make_module(hwgs::shaders::hw_vertex_point_quad_words, hwgs::shaders::hw_vertex_point_quad_word_count, error);
+    if (!pointQuadModule) return false;
+    const VkPipeline points = make_graphics(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, fragmentModule, error, nullptr, 0, false, true);
+    if (!points) return false;
+    gt4_hwd_vkDestroyPipeline(device, pipelines[0], nullptr);
+    pipelines[0] = points;
+    pointQuads = true;
+    return true;
+  }
+
+  bool make_framebuffer(std::string &error) {
+    framebufferWidth = std::min<std::uint32_t>(limits.maxFramebufferWidth, 2048u * scale);
+    framebufferHeight = std::min<std::uint32_t>(limits.maxFramebufferHeight, 2048u * scale);
+    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fb.renderPass = renderPass;
+    fb.width = framebufferWidth;
+    fb.height = framebufferHeight;
+    fb.layers = 1;
+    return check(gt4_hwd_vkCreateFramebuffer(device, &fb, nullptr, &framebuffer), "vkCreateFramebuffer", error);
   }
 
   // Worker thread, or the GS thread once the worker has stopped.
@@ -2632,18 +2700,21 @@ bool Gpu::Ready() const { return impl_->ready; }
 bool Gpu::Integrated() const { return impl_->integrated; }
 bool Gpu::RoadSheenSkipped() const { return impl_->skipRoadSheen; }
 
-bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std::size_t *recorded, std::size_t *added) {
+bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std::size_t *recorded, std::size_t *added,
+                         std::uint32_t atScale, const std::atomic<bool> *stop) {
   Impl &s = *impl_;
+  if (atScale == 0) atScale = s.scale;
   if (recorded) *recorded = 0;
   if (added) *added = 0;
   if (s.shaderCacheFolder.empty() || s.specMode != Impl::SpecMode::async || !s.pipelineCache) {
     error = "no shader cache to prepare (GT4_HW_SHADER_CACHE)";
     return false;
   }
-  const Impl::PreparedStamp wanted = s.prepared_stamp();
+  s.stop_variant_worker();  // TASK-222: in a running game the files have one writer
+  const Impl::PreparedStamp wanted = s.prepared_stamp(atScale);
   if (s.prepared_for(wanted)) return true;
   std::size_t fromSessions = 0, forScale = 0;
-  const std::vector<Impl::SpecKey> keys = s.variants_to_prepare(&fromSessions, &forScale);
+  const std::vector<Impl::SpecKey> keys = s.variants_to_prepare(atScale, &fromSessions, &forScale);
   if (recorded) *recorded = fromSessions;
   if (added) *added = forScale;
   // TASK-204: the stamp names the list this prepare writes, so the next start finds variants.bin prepared; a session that
@@ -2658,6 +2729,7 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
     s.specKnownFromFile = keys.size();
   }
   std::atomic<std::size_t> next{0}, done{0}, failures{0};
+  const auto stopped = [stop] { return stop != nullptr && stop->load(std::memory_order_relaxed); };
   // TASK-170: one variant at a time on a card where a parallel prepare died.
   const unsigned threadCount = s.serialPrepare ? 1u
                                : std::max(1u, std::thread::hardware_concurrency() > 1u ? std::thread::hardware_concurrency() - 1u : 1u);
@@ -2667,7 +2739,7 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
 #ifdef _WIN32
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // the launcher's window stays smooth
 #endif
-      for (std::size_t index = next.fetch_add(1); index < keys.size(); index = next.fetch_add(1)) {
+      for (std::size_t index = next.fetch_add(1); index < keys.size() && !stopped(); index = next.fetch_add(1)) {
         std::string compileError;
         if (!s.begin_compile(keys[index])) return;  // TASK-170 (tests: the run ends here)
         const VkPipeline pipeline = s.make_specialised(keys[index], compileError);
@@ -2684,7 +2756,7 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
   // A closed launcher or a cut power loses at most half a minute: the next Play finds the rest in the cache.
   auto lastSave = std::chrono::steady_clock::now();
   std::size_t reported = 0;
-  while (done.load() < keys.size() && !s.abandoned.load()) {
+  while (done.load() < keys.size() && !s.abandoned.load() && !stopped()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (const std::size_t now = done.load(); now != reported && now < keys.size()) {
       reported = now;
@@ -2709,10 +2781,14 @@ bool Gpu::PrepareShaders(const ShaderProgress &progress, std::string &error, std
     s.specKnownChanged = true;
   }
   s.save_shader_cache();
+  if (done.load() < keys.size()) {  // TASK-222: what was compiled stays in the cache, and the next prepare finds it there
+    error = "stopped";
+    return false;
+  }
   Impl::write_whole_file(s.shaderCacheFolder / "prepared.bin", &stamp, sizeof stamp, nullptr, 0);
   progress(keys.size(), keys.size());
   std::fprintf(stderr, "[core2] shader cache prepared: %zu variants for %ux (%zu recorded by the sessions, %zu added for "
-               "the scale), %zu failed, %u threads, %zu quarantined\n", keys.size(), s.scale, fromSessions, forScale,
+               "the scale), %zu failed, %u threads, %zu quarantined\n", keys.size(), atScale, fromSessions, forScale,
                failures.load(), threadCount, s.quarantined.size());
   return true;
 }
@@ -2778,6 +2854,7 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
   s.integrated = handles.profile.probed ? handles.profile.integrated_defaults
                                         : gt4::hw::integrated_defaults(static_cast<std::uint32_t>(properties.deviceType));
   s.deviceProperties = properties;  // IN-507
+  s.profile = handles.profile;      // TASK-222
   {
     if (s.clearWholeSetting < 0) s.clearTopZero = s.integrated || scale > 1;  // IN-494
     const char *plainSwitch = std::getenv("GT4_CORE2_PLAIN_DISJOINT");  // IN-496
@@ -2952,16 +3029,7 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
     if (!check(gt4_hwd_vkCreateRenderPass(s.device, &info, nullptr, &s.renderPass), "vkCreateRenderPass", error)) {
       return false;
     }
-    s.framebufferWidth = std::min<std::uint32_t>(s.limits.maxFramebufferWidth, 2048u * s.scale);
-    s.framebufferHeight = std::min<std::uint32_t>(s.limits.maxFramebufferHeight, 2048u * s.scale);
-    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fb.renderPass = s.renderPass;
-    fb.width = s.framebufferWidth;
-    fb.height = s.framebufferHeight;
-    fb.layers = 1;
-    if (!check(gt4_hwd_vkCreateFramebuffer(s.device, &fb, nullptr, &s.framebuffer), "vkCreateFramebuffer", error)) {
-      return false;
-    }
+    if (!s.make_framebuffer(error)) return false;
   }
   s.open_shader_cache();  // IN-489
   s.vertexModule = s.make_module(hwgs::shaders::hw_vertex_core2_words, hwgs::shaders::hw_vertex_core2_word_count, error);
@@ -3240,6 +3308,45 @@ bool Gpu::GrowImage(ImageId id, std::uint32_t nativeWidth, std::uint32_t nativeH
   old = grown;
   return true;
 }
+
+bool Gpu::RescaleImage(ImageId id, std::uint32_t wanted, std::string &error) {
+  Impl &s = *impl_;
+  if (!s.image_of(id)) {
+    error = "CORE2 rescales an image that does not exist";
+    return false;
+  }
+  Image &old = s.images[static_cast<std::size_t>(id)];
+  if (old.scale == wanted) return true;
+  s.flush_draws();
+  Image fresh;
+  if (!s.make_image(fresh, old.nativeWidth, old.nativeHeight, wanted, error)) return false;
+  VkImageBlit region{};
+  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.srcOffsets[1] = {static_cast<std::int32_t>(old.width), static_cast<std::int32_t>(old.height), 1};
+  region.dstOffsets[1] = {static_cast<std::int32_t>(fresh.width), static_cast<std::int32_t>(fresh.height), 1};
+  gt4_hwd_vkCmdBlitImage(s.cmd, old.image, VK_IMAGE_LAYOUT_GENERAL, fresh.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_NEAREST);
+  s.full_barrier();
+  s.doom(old);
+  old = fresh;
+  return true;
+}
+
+bool Gpu::ChangeScale(std::uint32_t scale, float shift, std::string &error) {
+  Impl &s = *impl_;
+  if (!s.submit(true, error)) return false;
+  s.stop_variant_worker();
+  for (Image &image : s.recycled) s.release(image);  // sizes of the old scale
+  s.recycled.clear();
+  s.recycledBytes = 0;
+  for (Impl::SelfCopy &copy : s.selfCopies) s.release(copy.image);
+  s.selfCopies.clear();
+  if (!s.set_scale(scale, shift, error)) return false;
+  s.take_prepared_variants();
+  std::fprintf(stderr, "[core2] scale changed to %u, shift %.3f\n", s.scale, static_cast<double>(s.shift));
+  return true;
+}
+
+void Gpu::SetRoadSheenSkipped(bool skipped) { impl_->skipRoadSheen = skipped; }
 
 void Gpu::DestroyImage(ImageId id) {
   Impl &s = *impl_;

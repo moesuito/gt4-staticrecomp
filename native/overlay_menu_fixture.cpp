@@ -459,6 +459,50 @@ void key_repeat_rules() {
   require(both == std::vector<Key>({Key::left, Key::accept}), "key repeat: keys pressed together come in Key order");
 }
 
+// TASK-222: pages: each has its rows, up and down stay on one, and a page remembers its row while the menu is open.
+void menu_pages() {
+  Log log;
+  const auto build = [&log] {
+    std::vector<Row> rows{make_toggle("a", 0, log), make_toggle("b", 0, log), make_toggle("c", 0, log), make_toggle("d", 0, log)};
+    rows[1].page = rows[2].page = 1;
+    return rows;
+  };
+  const std::vector<Text> pages{{"One", "Um"}, {"Two", "Dois"}};
+  require(throws_invalid([&] { Menu(build(), Language::en_us); }), "pages: a row on a page that does not exist is refused");
+  require(throws_invalid([&] { Menu(build(), Language::en_us, {{"1", "1"}, {"2", "2"}, {"3", "3"}}); }), "pages: a page without rows is refused");
+  Menu menu(build(), Language::en_us, pages);
+  menu.open();
+  const View first = menu.view();
+  require(first.pages.size() == 2 && first.pages[0].selected && !first.pages[1].selected && first.items.size() == 2 && first.most_rows == 2, "pages: the first page opens");
+  require(first.items[1].id == "d", "pages: a page has only its rows, in their order");
+  menu.press(Key::down);
+  require(menu.view().items[1].selected, "pages: down skips the rows of other pages");
+  menu.press(Key::down);
+  require(menu.view().items[0].selected, "pages: and wraps within the page");
+  menu.press(Key::up);
+  menu.press(Key::next_page);
+  require(menu.view().pages[1].selected && menu.view().items[0].id == "b" && menu.view().items[0].selected, "pages: the next page, on its first row");
+  menu.point_at(1);
+  menu.click(1, false, false);
+  require(log.applied == std::vector<int>{1} && menu.view().items[1].number == 1, "pages: the mouse acts on the row it shows");
+  menu.press(Key::next_page);
+  require(menu.view().pages[0].selected && menu.view().items[1].selected, "pages: round again, on the row that was left");
+  menu.press(Key::previous_page);
+  require(menu.view().items[1].selected, "pages: the previous page, on the row that was left");
+  menu.show_page(0);
+  menu.show_page(5);
+  require(menu.view().pages[0].selected, "pages: a page is chosen by its name; one that does not exist is ignored");
+  menu.close();
+  menu.open();
+  require(menu.view().items[0].selected && menu.view().pages[0].selected, "pages: opened again, everything starts over");
+  Menu single({make_toggle("a", 0, log)}, Language::en_us);
+  single.open();
+  single.press(Key::next_page);
+  require(single.view().pages.empty() && single.is_open(), "pages: a menu without pages ignores the keys");
+  const View busy = menu.busy_view(30, 120);
+  require(busy.progress && busy.progress->share == 0.25 && !busy.progress->text.empty() && !busy.progress->skip.empty(), "pages: how far the work is");
+}
+
 }  // namespace
 
 int main() {
@@ -475,6 +519,7 @@ int main() {
   menu_set_value();
   menu_languages();
   menu_revision();
+  menu_pages();
   gesture_rules();
   key_repeat_rules();
 

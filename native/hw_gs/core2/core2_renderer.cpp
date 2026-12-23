@@ -485,7 +485,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     }();
     const bool presentResample_ = std::getenv("GT4_CORE2_PRESENT_FILTER") == nullptr ||
                                   std::strcmp(std::getenv("GT4_CORE2_PRESENT_FILTER"), "bilinear") != 0;
-    const float rcasSharpness_ = std::getenv("GT4_CORE2_FSR_SHARPNESS") != nullptr
+    float rcasSharpness_ = std::getenv("GT4_CORE2_FSR_SHARPNESS") != nullptr
                                      ? std::exp2(-std::max(0.0f, static_cast<float>(std::atof(std::getenv("GT4_CORE2_FSR_SHARPNESS")))))
                                      : 0.0f;
     // IN-405: the GPU deinterlace history (the old core's rules, IN-381/IN-386/IN-396): which of the four merge images
@@ -569,7 +569,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     };
     std::map<std::array<std::uint32_t, 7>, DelayedDownload> delayed_;
     // IN-497: GT4_CORE2_EFFECTS_1X=0 or 1 overrides the default, on in Performance Mode (see CreateTarget).
-    const bool effectTargets1x_ = std::getenv("GT4_CORE2_EFFECTS_1X") != nullptr
+    bool effectTargets1x_ = std::getenv("GT4_CORE2_EFFECTS_1X") != nullptr
                                       ? std::strcmp(std::getenv("GT4_CORE2_EFFECTS_1X"), "0") != 0
                                       : std::getenv("GT4_CORE2_PERFORMANCE") != nullptr && std::strcmp(std::getenv("GT4_CORE2_PERFORMANCE"), "0") != 0;
     const bool performance_ = std::getenv("GT4_CORE2_PERFORMANCE") != nullptr &&
@@ -585,7 +585,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // glare and the light flares; they share the one table, so they cannot be split (the VU1 scales both by it).
     // GT4_CORE2_PERF_FLARES=1 turns them off; the older GT4_GS_HIDE_FLARES says the same and wins (it is the A/B and the
     // switch the GSdx path has used since TASK-117); GT4_CORE2_PERFORMANCE=1 still turns every item off.
-    const bool hideFlares_ = std::getenv("GT4_GS_HIDE_FLARES") != nullptr
+    bool hideFlares_ = std::getenv("GT4_GS_HIDE_FLARES") != nullptr
                                  ? std::strcmp(std::getenv("GT4_GS_HIDE_FLARES"), "0") != 0
                              : std::getenv("GT4_CORE2_PERF_FLARES") != nullptr
                                  ? std::strcmp(std::getenv("GT4_CORE2_PERF_FLARES"), "0") != 0
@@ -829,7 +829,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // from memory), and the load reads GS memory alone, under no drawn target (no readback and no GPU load, IN-408 and
     // IN-417, which keep one GPU CLUT state). Texture replacement looks a texture up by its one palette: no segments.
     bool PaletteSegmentAllowed(const clut::Tex0Write &write, const Batch &pending) const {
-        if (!paletteSegments_ || replacementLoader_) return false;
+        if (!paletteSegments_ || Replacing()) return false;
         const std::uint64_t tex0 = pending.state.ctx.tex0;
         if (GpuPaletteKey(static_cast<std::uint32_t>(tex0::Psm(tex0)), static_cast<std::uint32_t>(tex0::Cpsm(tex0)),
                           static_cast<std::uint32_t>(tex0::Csa(tex0))) != 0) {
@@ -871,7 +871,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         return textured && batch.cls == PrimClass::Sprite && tex0::Psm(batch.state.ctx.tex0) == 0x13u;
     }
     SegmentRoute RoutePaletteSegments(const Batch &batch) {
-        if (!replacementLoader_) {
+        if (!Replacing()) {
             if (!ToneShape(batch) || (!toneActive_ && ShuffleSource(batch) == nullptr)) return SegmentRoute::Whole;
             bool anyShape = false;
             const std::uint32_t segments = PaletteSegmentCount(batch);
@@ -2037,7 +2037,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         std::string error;
         // IN-497: Performance Mode: the small effect targets stay at 1x in a scaled picture, like a lower shadow or
         // reflection resolution in a modern game (reflections, glow reductions; the picture's own target is wider).
-        const ImageId image = gpu_.CreateImage(width, height, !(effectTargets1x_ && width <= 256u), error);
+        const ImageId image = gpu_.CreateImage(width, height, ScaledTarget(width), error);
         if (image == kNoImage) {
             Fail(error);
             return nullptr;
@@ -2064,6 +2064,32 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         stats.targetsCreated++;
         SeedFromRecentUploads(*slot);
         return slot;
+    }
+
+    // TASK-222: whether a target of this native width is drawn at the internal scale (IN-497: the small effect targets may not be).
+    bool ScaledTarget(std::uint32_t width) const { return !(effectTargets1x_ && width <= 256u); }
+
+    // TASK-222: every target at the scale it would be made with now, with its picture. A larger scale may not hold the native size of
+    // a target (the device's largest image): that content goes to memory and the target is made again when it is drawn.
+    bool RescaleTargets(std::string &error) {
+        const std::uint32_t side = gpu_.MaxNativeSide();
+        for (const Target &t : targets_) {
+            if (!t.alive || (t.width <= side && t.height <= side)) continue;
+            if (!ReadbackAll()) return false;
+            break;
+        }
+        for (Target &t : targets_) {
+            if (!t.alive) continue;
+            if (t.width > side || t.height > side) {
+                const RecentUpload kept{BufferView{t.view.basePointer, t.view.bufferWidth, ReadbackPsm(t)}, t.valid, TargetSpan(t, t.valid), drawCounter_};
+                DestroyTarget(t);
+                if (!kept.rect.Empty()) recentUploads_.push_back(kept);
+                continue;
+            }
+            if (!gpu_.RescaleImage(t.image, ScaledTarget(t.width) ? scale_ : 1u, error)) return false;
+            ++t.imageChanges;
+        }
+        return true;
     }
 
     // IN-509: on George V Paris GT4 draws a 256 x 256 Z target at BP 0 every second VBlank, after drawing the same memory
@@ -3729,6 +3755,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         const memory::LocalMemory &local_;
     };
     std::unique_ptr<ReplacementLoader> replacementLoader_;
+    bool replacementOn_ = true;  // TASK-222: off keeps the packs loaded and draws the game's own textures
+    bool Replacing() const { return replacementLoader_ && (replacementOn_ || textureDumps_); }
     hw_gs_replace::ReplacementIndex replacementIndex_;
     bool replacementSync_ = false;
     bool textureDumps_ = false;
@@ -3752,6 +3780,24 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     std::uint64_t replacementWaitedUs_ = 0;  // this VBlank
     bool replacementTrace_ = false;
 
+    // TASK-222: the player's packs on or off in a running game; `folder` is where they are.
+    void SetReplacement(bool on, const std::filesystem::path &folder) {
+        replacementOn_ = on;
+        if (!on || stats.replacementFiles != 0 || folder.empty()) return;
+        ScanReplacements(folder);
+        if (stats.replacementFiles != 0 && !replacementLoader_) replacementLoader_ = std::make_unique<ReplacementLoader>();
+        replacementLookups_.clear();  // the misses of before
+        replacementByContent_.clear();
+    }
+
+    void ScanReplacements(const std::filesystem::path &folder) {
+        hw_gs_replace::UnsupportedArchiveReader archives;
+        const hw_gs_replace::ScanReport report = replacementIndex_.ScanFormatPFolder(folder, archives);
+        std::fprintf(stderr, "[core2] texture replacement: %zu files registered, %zu duplicates, %zu other names\n",
+                     report.filesRegistered, report.duplicatesIgnored, report.unparsedNames);
+        stats.replacementFiles = report.filesRegistered;
+    }
+
     void StartTextureReplacement() {
         // Read as Windows holds them: in the narrow form an accented folder is in the ANSI code page, not UTF-8.
         const wchar_t *root = _wgetenv(L"GT4_HW_TEXTURES");
@@ -3766,13 +3812,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                               : static_cast<std::uint64_t>(gpu_.Integrated() ? 512 : 1536) << 20;
         const std::filesystem::path folder =
             root != nullptr && *root != 0 ? std::filesystem::path(root) : std::filesystem::path{};
-        if (!folder.empty()) {
-            hw_gs_replace::UnsupportedArchiveReader archives;
-            const hw_gs_replace::ScanReport report = replacementIndex_.ScanFormatPFolder(folder, archives);
-            std::fprintf(stderr, "[core2] texture replacement: %zu files registered, %zu duplicates, %zu other names\n",
-                         report.filesRegistered, report.duplicatesIgnored, report.unparsedNames);
-            stats.replacementFiles = report.filesRegistered;
-        }
+        if (!folder.empty()) ScanReplacements(folder);
         if (textureDumps_) {
             const wchar_t *dumpDir = _wgetenv(L"GT4_HW_TEXTURE_DUMP_DIR");
             textureDumpDir_ = dumpDir != nullptr ? std::filesystem::path(dumpDir)
@@ -3893,7 +3933,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     const ReplacedTexture *FindReplacement(const Batch &batch, const writeback::BatchTranslation &t) {
         namespace rp = hw_gs_replace;
         lastLookupName_.clear();
-        if (!replacementLoader_ || !t.glmTexture) {
+        if (!Replacing() || !t.glmTexture) {
             lastLookupName_ = "(not a memory texture)";
             return nullptr;
         }
@@ -5357,9 +5397,43 @@ void Renderer::SetScale(std::uint32_t scale, float shift) {
 
 std::uint32_t Renderer::Scale() const { return impl_->scale_; }
 
+// TASK-222. Nothing is drawn meanwhile: the game is held between two frames.
+bool Renderer::ApplyGraphics(const gt4::live::Graphics &wanted, float shift) {
+    Impl &s = *impl_;
+    s.frontEnd_.FlushBatch(FlushReason::VBlank);
+    s.hideFlares_ = !wanted.flares;
+    s.gpu_.SetRoadSheenSkipped(!wanted.road_sheen);
+    s.fxaa_ = wanted.fxaa;
+    s.rcasSharpness_ = wanted.sharpening == 0 ? 0.0f : std::exp2(-static_cast<float>(std::atof(gt4::live::kSharpeningStops[wanted.sharpening])));
+    const wchar_t *folder = _wgetenv(L"GT4_MENU_TEXTURES");
+    s.SetReplacement(wanted.textures, folder != nullptr ? std::filesystem::path(folder) : std::filesystem::path());
+
+    const std::uint32_t scale = static_cast<std::uint32_t>(std::max(wanted.scale, 1));
+    const bool newScale = scale != s.scale_, newEffects = s.effectTargets1x_ == wanted.full_effect_targets;
+    s.effectTargets1x_ = !wanted.full_effect_targets;
+    std::string error;
+    if (newScale || newEffects) {
+        const std::uint32_t before = s.scale_;
+        const float shiftBefore = s.shift_;
+        const auto change = [&](std::uint32_t to, float toShift) {
+            if (to != s.scale_ && !s.gpu_.ChangeScale(to, toShift, error)) return false;
+            SetScale(to, toShift);
+            return s.RescaleTargets(error);
+        };
+        if (!change(scale, shift)) {
+            // Most likely the card's memory: back to what fitted.
+            std::fprintf(stderr, "[core2] scale %u did not fit (%s); back to %u\n", scale, error.c_str(), before);
+            if (!change(before, shiftBefore)) s.Fail(error);
+        }
+        s.deinterlace_.Clear();
+    }
+    s.composedVblank_ = ~std::uint64_t{0};  // the next compose is a new one, with these settings
+    return s.scale_ == scale && !s.failed_;
+}
+
 bool Renderer::PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
-                              std::size_t *recorded, std::size_t *added) {
-    return impl_->gpu_.PrepareShaders(progress, error, recorded, added);
+                              std::size_t *recorded, std::size_t *added, std::uint32_t atScale, const std::atomic<bool> *stop) {
+    return impl_->gpu_.PrepareShaders(progress, error, recorded, added, atScale, stop);
 }
 
 bool Renderer::Init(const gpu::VulkanHandles &handles, std::string &error) {

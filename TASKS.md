@@ -4891,7 +4891,7 @@ axis from `controls.toml`; nothing let the player choose it for the left stick.
 **State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The row "Steering response" (`lstick_curve`) on the Controls
 page, from the curve part of PR #232 (its CSS changes broke every slider and were left out), and in the game's menu, where it acts at
 once on both players' controllers. The menu hands it to the launcher, which writes it to `controls.toml`; a direct start takes it as
-`GT4_STEERING_CURVE`. Linear stays the default. Checks: `controls_fixture`, `native_overlay_menu_host`, `native_standalone`, and the
+`GT4_ANALOG`. Linear stays the default. Checks: `controls_fixture`, `native_overlay_menu_host`, `native_standalone`, and the
 launcher's tests.
 
 ### TASK-221: the camera zoom is kept (issue #271; rc18)
@@ -4900,3 +4900,13 @@ launcher's tests.
 percent; `camera_zoom` in `game.ini` and the launcher's settings, 100 by default). What the player sets in the menu or with R3 + D-pad
 goes back to the launcher through `game-changes.toml` when the game closes, with either renderer. 100 is 0 steps: the game's own camera,
 bit for bit. Checks: `native_fov_adjust`, `native_overlay_menu_host`, `native_standalone`, the launcher's tests.
+
+### TASK-222: every setting that can change while the game runs (owner, 2026-12-23; rc18)
+
+**Why.** The owner: "check EVERYTHING that can be switched on and off on the fly, without opening the game again: the resolution, the
+graphics and so on".
+
+**State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The menu has three pages (Game, Picture, Controls; L1 and R1).
+New rows: resolution, 60 or 30 FPS, VSync, anti-aliasing, sharpening, small effects, lights glare, road sheen, custom textures, and the
+dead zones and curves of the sticks and triggers. All go back to the launcher. What changes how, what still needs a new start and why:
+`docs/tasks/RC18-LIVE-SETTINGS.md`.

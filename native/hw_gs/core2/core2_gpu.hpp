@@ -10,6 +10,7 @@
 // needs a result. The public header stays Vulkan-free.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -170,7 +171,10 @@ public:
     // the 1x shapes (0 at 1x).
     using ShaderProgress = std::function<void(std::size_t done, std::size_t total)>;
     bool PrepareShaders(const ShaderProgress &progress, std::string &error, std::size_t *recorded = nullptr,
-                        std::size_t *added = nullptr);
+                        std::size_t *added = nullptr, std::uint32_t atScale = 0, const std::atomic<bool> *stop = nullptr);
+    // TASK-222: `atScale` prepares for another scale than this renderer's (0: its own), and `stop` ends it early (false, with what
+    // was compiled kept). In a running game it may be called from another thread while nothing is drawn; what the game asked for so
+    // far is written first and counts too.
     // TASK-170: what the compile guard read at the start (variants quarantined on this card and driver after a run died
     // inside their compile; prepares one variant at a time after a parallel prepare died).
     struct ShaderGuardState {
@@ -184,7 +188,13 @@ public:
     bool Integrated() const;
     // TASK-186: the road sheen effect is off (GT4_CORE2_PERF_ROAD_SHEEN=1), for the [core2] effects log line.
     bool RoadSheenSkipped() const;
+    void SetRoadSheenSkipped(bool skipped);  // TASK-222: from the next draw
     std::uint32_t Scale() const;
+    // TASK-222: another internal scale for the images made from now on; the caller rescales the ones it keeps (RescaleImage).
+    // Waits for the GPU. False leaves the renderer unusable (Vulkan objects missing).
+    bool ChangeScale(std::uint32_t scale, float shift, std::string &error);
+    // The same picture at another scale, each new pixel from the nearest old one. False: the image is as it was.
+    bool RescaleImage(ImageId id, std::uint32_t scale, std::string &error);
     std::uint32_t MaxNativeSide() const;  // the largest native side an image can have at this scale
 
     // Images of `nativeWidth` x `nativeHeight` GS pixels (the image is that size times s; `scaled` false: 1x).

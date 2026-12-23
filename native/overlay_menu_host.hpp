@@ -45,6 +45,13 @@ struct Ports {
   std::function<void()> repaint;
   // Waits for the next picture; returns the seconds since the last wait.
   std::function<float()> wait;
+  // TASK-222: after the menu closed, what must be done before the game goes on (a new scale and its shaders). Asked for every picture
+  // until it gives nothing. `total` 0: not known yet.
+  struct Work {
+    int done = 0, total = 0;
+  };
+  std::function<std::optional<Work>()> finish;
+  std::function<void()> skip;  // Back meanwhile
   // The game is about to stop (true) or go on (false): rumble, forces, pacing.
   std::function<void(bool held)> held;
   // False refuses to open now (the achievements' hardcore rules).
@@ -61,8 +68,8 @@ void add_pad_keys(const gt4::pad::PadState &pad, Inputs &inputs);
 // The same from the wheel's buttons and hat (gt4::usb::DfpInput).
 void add_wheel_keys(std::uint16_t buttons, std::uint8_t hat, Inputs &inputs);
 
-// GT4_MENU_TEST=<vblank>:<keys>, for a bench: opens the menu at that VBlank and presses the keys (u d l r, a accept, b back, a dot
-// waits), each held and released for kStepFrames menu frames. At the end the menu closes if it is still open.
+// GT4_MENU_TEST=<vblank>:<keys>, for a bench: opens the menu at that VBlank and presses the keys (u d l r, a accept, b back, p n the
+// previous and the next page, a dot waits), each held and released for kStepFrames menu frames. At the end the menu closes if it is still open.
 class TestScript {
 public:
   static constexpr int kStepFrames = 6;
@@ -81,7 +88,7 @@ private:
 
 class Host {
 public:
-  Host(std::vector<Row> rows, Language language, Ports ports);
+  Host(std::vector<Row> rows, Language language, Ports ports, std::vector<Text> pages = {});
 
   // Every VBlank with what the devices say (`wheel_buttons`: gt4::usb::DfpInput). Returns what the game may see: without Select and
   // Start while they are held together to open the menu, and without the buttons that were down when the menu closed, until they are
@@ -104,6 +111,7 @@ public:
 private:
   void hold();
   void mouse(const Inputs &inputs);
+  void finish_work(const Inputs &inputs);
 
   Menu menu_;
   Scene scene_;
@@ -119,6 +127,7 @@ private:
   gt4::menu_changes::Changes changes_;
   bool unsaved_ = false;
   std::uint64_t times_held_ = 0;
+  std::optional<View> busy_;  // TASK-222: shown instead of the menu while finish() works
 };
 
 }  // namespace gt4::overlay_menu
