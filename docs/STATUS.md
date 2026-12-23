@@ -1,5 +1,12 @@
 # Current Status
 
+## TASK-218: our own menu over the game, rc18 (owner, 2026-12-22)
+
+On `task/218-overlay-menu` (from rc17): the animated menu drawn by CoreGS 2.0 over the held game, in both games and both languages;
+design in `docs/tasks/RC18-OVERLAY-MENU.md`. Test build slice429 (plain), GitHub draft `v1.3.0-rc18`. A race with the menu opened in
+the middle ends on the same frames and the same cycle as without it (v2.00 and Spec II). Checks and the two timing failures: journal
+2026-12-22. **Waiting for the owner's test** with a controller, the keyboard and a wheel. With GSdx the menu does not open yet.
+
 ## TASK-216: 1.3.0-rc17, the corrections (owner, 2026-12-22)
 
 On `release/1.3.0-rc17` (from `v1.3.0-rc16`): the slowdown with a wheel, the crash when the sound device goes away, wheel fixes

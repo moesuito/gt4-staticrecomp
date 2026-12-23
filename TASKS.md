@@ -4869,4 +4869,4 @@ good and move, in Portuguese and English.
 - Done: the menu, its animated look drawn by the graphics card, the pause, controller, wheel, keyboard and mouse, the rows (360
   camera, zoom, full trigger range, wheel force, performance display, fullscreen, language, quit), and saving through the launcher
   or a direct start.
-- Open: a run in the game's window, the Spec II build, the owner's test, the rc18 notes. With GSdx the menu does not open yet.
+- 🧪 Waiting for the owner's test: GitHub draft `v1.3.0-rc18` (slice429, both games). With GSdx the menu does not open yet.
