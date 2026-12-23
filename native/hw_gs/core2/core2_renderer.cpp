@@ -7026,6 +7026,7 @@ bool Renderer::Coregs3FrameEnv(gt4::hw::coregs3::FrameEnvState &state) const {
 const writeback::Counters &Renderer::GetCounters() const { return impl_->counters; }
 const Core2Counters &Renderer::Core2Stats() const {
     impl_->stats.ropBatches = impl_->gpu_.Stats().ropBatches;
+    impl_->stats.depthPeekWaits = impl_->gpu_.Stats().depthPeekWaits;
     impl_->stats.roadSheensSkipped = impl_->gpu_.Stats().roadSheensSkipped;
     impl_->stats.sheensEarly = impl_->gpu_.Stats().sheensEarly;
     impl_->stats.drains = impl_->gpu_.Stats().drains;

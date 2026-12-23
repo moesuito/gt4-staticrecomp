@@ -7517,6 +7517,65 @@ int TestCore2EffectToggles(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// GT4 clears the depth under an overlay with a sprite that also samples a target. Per frame: a pattern in pages 2-3; then, into
+// pages 0-1 with depth at page 8, a triangle near the eye (GEQUAL), a sprite that samples pages 2-3 and lowers the depth
+// (ALWAYS), and a triangle between the two depths (GEQUAL), which has to cover it. Triangles, because core 2 makes fills of
+// plain sprites.
+cpuref::CaptureWriter Core2PeekAfterLoweringCapture(uint32_t frames) {
+    cpuref::CaptureWriter capture;
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x, uint32_t y, uint32_t z) {
+        return uint64_t{x * 16} | (uint64_t{y * 16} << 16) | (uint64_t{z} << 32);
+    };
+    auto uv = [](uint32_t u, uint32_t v) { return uint64_t{u * 16} | (uint64_t{v * 16} << 16); };
+    const uint64_t kFbw = uint64_t{1} << 16, kMaskZ = uint64_t{1} << 32, kDepthPage = 8;
+    const uint64_t kAlways = (1u << 16) | (1u << 17), kGequal = (1u << 16) | (2u << 17);  // TEST: ZTE and ZTST
+    const uint64_t kTriangle = 3, kTextured = 6u | (1u << 4) | (1u << 8);                // triangle; sprite, TME, FST
+    const uint64_t kPattern = uint64_t{2 * 32} | (uint64_t{1} << 14) | (uint64_t{6} << 26) | (uint64_t{6} << 30) |
+                              (uint64_t{1} << 34) | (uint64_t{1} << 35);  // TEX0: pages 2-3, CT32 64 x 64, TCC, decal
+    capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+    capture.Privileged(0x12000010u, uint64_t{2} << 13);
+    capture.Privileged(0x12000070u, uint64_t{1} << 9);
+    capture.Privileged(0x12000080u, (uint64_t{63} << 32) | (uint64_t{63} << 44));
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        const std::vector<uint64_t> words = {
+            (uint64_t{63} << 16) | (uint64_t{63} << 48), 0x40, 0, 0x18, 0, 0x14, 0, 0x3F,
+            kFbw | 2, 0x4C, kDepthPage | kMaskZ, 0x4E, kAlways, 0x47, kTriangle, 0x00,
+            rgbaq(0x80402010u + frame), 0x01, xyz(0, 0, 0), 0x05, xyz(128, 0, 0), 0x05, xyz(0, 128, 0), 0x05,
+            kFbw, 0x4C, kDepthPage, 0x4E, kGequal, 0x47, kTriangle, 0x00,
+            rgbaq(0x800000F0u), 0x01, xyz(0, 0, 0x4000), 0x05, xyz(64, 0, 0x4000), 0x05, xyz(0, 64, 0x4000), 0x05,
+            kPattern, 0x06, kAlways, 0x47, kTextured, 0x00,
+            rgbaq(0x80808080u), 0x01, uv(0, 0), 0x03, xyz(0, 0, 0x10), 0x05, uv(64, 64), 0x03, xyz(64, 64, 0x10), 0x05,
+            kGequal, 0x47, kTriangle, 0x00,
+            rgbaq(0x8000F000u), 0x01, xyz(4, 4, 0x20), 0x05, xyz(52, 4, 0x20), 0x05, xyz(4, 52, 0x20), 0x05};
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE}, words));
+        capture.FrameEnd(0);
+    }
+    return capture;
+}
+
+// hw_core2_peek_order (TASK-090): a batch that reads the depth before the interlock (IN-492) must wait for one that lowered it,
+// also when that one waited itself to sample a target. The picture must be the one drawn without the early read, and at 1x the
+// reference's, with one wait per frame. With GT4_CORE2_PEEK_ORDER=0 (the old order) there is no wait and blocks go missing.
+int TestCore2PeekOrder(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    constexpr uint32_t kFrames = 4;
+    for (uint32_t scale : {1u, 3u}) {
+        failures += CheckCore2Ab(
+            handles, scale == 1 ? "depth lowered under an early read at 1x" : "depth lowered under an early read at 3x",
+            Core2PeekAfterLoweringCapture(kFrames), kFrames, "GT4_CORE2_EARLY_OUT", scale == 1,
+            [&](const Core2AbRun& off, const Core2AbRun& on) {
+                std::printf("  waits before an early depth read: %llu, without the early read %llu\n",
+                            static_cast<unsigned long long>(on.stats.depthPeekWaits),
+                            static_cast<unsigned long long>(off.stats.depthPeekWaits));
+                return on.stats.depthPeekWaits == kFrames && off.stats.depthPeekWaits == 0 ? 0 : 1;
+            },
+            false, scale);
+    }
+    std::printf("hw_core2_peek_order: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 // hw_core2_sync_trace (TASK-182): GT4_CORE2_BARRIER_TRACE (counts of barriers, pass ends, flushes, submissions and descriptor
 // traffic) and GT4_CORE2_GPU_CATEGORIES (a timestamp at each change of kind of work) are diagnostics only: the images and
 // the GS memory of every frame must be identical with each switch on and off.
@@ -8196,6 +8255,7 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_effect_toggles") return TestCore2EffectToggles(handles);
     if (name == "hw_core2_live_graphics") return TestCore2LiveGraphics(handles);
     if (name == "hw_core2_sync_trace") return TestCore2SyncTrace(handles);
+    if (name == "hw_core2_peek_order") return TestCore2PeekOrder(handles);
     if (name == "hw_core2_present_scale") return TestCore2PresentScale(handles);
     if (name == "hw_core2_forced_bilinear") return TestCore2ForcedBilinear(handles);
     std::printf("unknown test: %s\n", name.c_str());

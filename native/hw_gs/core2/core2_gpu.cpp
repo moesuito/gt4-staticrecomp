@@ -319,6 +319,10 @@ struct Gpu::Impl {
   bool earlyOut = earlyZ && (std::getenv("GT4_CORE2_EARLY_OUT") == nullptr || std::strcmp(std::getenv("GT4_CORE2_EARLY_OUT"), "0") != 0);
   // The images a fragment may have lowered or overwritten since the last wait (record_draw).
   std::vector<std::uint64_t> mayLowerDepth;
+  // TASK-090: a batch joins that list after its own waits, not before them: a wait recorded ahead of the batch empties the
+  // list, and the batch's own writes must stay in it. GT4_CORE2_PEEK_ORDER=0: the old order, which lost them when the batch
+  // also sampled a target; the next batch then read the depth from before it and dropped blocks of pixels (A/B).
+  bool peekOrder = std::getenv("GT4_CORE2_PEEK_ORDER") == nullptr || std::strcmp(std::getenv("GT4_CORE2_PEEK_ORDER"), "0") != 0;
   // Draw descriptor sets of this recording by their four images (a batch with the same targets reuses its set).
   std::unordered_map<DrawSetKey, VkDescriptorSet, DrawSetKeyHash> drawSets;
   // B4: images whose last use finished, kept for reuse by size instead of freed: every new image was a device memory
@@ -2446,6 +2450,15 @@ struct Gpu::Impl {
     mayLowerDepth.clear();
   }
 
+  // IN-492: what this batch may lower or overwrite, for the batches after it that read the depth before the interlock.
+  void note_lowered_depth(const DeferredDraw &draw) {
+    for (const std::uint64_t serial : {draw.frameSerial, draw.lowersDepth}) {
+      if (serial != 0 && std::find(mayLowerDepth.begin(), mayLowerDepth.end(), serial) == mayLowerDepth.end()) {
+        mayLowerDepth.push_back(serial);
+      }
+    }
+  }
+
   void record_draw(const DeferredDraw &draw, bool first) {
     prof_begin(draw.profileLabel);
     if (draw.plain && drewSinceBarrier) fragment_barrier("plain batch, wait before (IN-496)");
@@ -2453,19 +2466,16 @@ struct Gpu::Impl {
       if (draw.peeksDepth != 0 && !draw.rop &&
           std::find(mayLowerDepth.begin(), mayLowerDepth.end(), draw.peeksDepth) != mayLowerDepth.end()) {
         fragment_barrier("depth peek before the interlock (IN-492)");
+        stats.depthPeekWaits++;
       }
-      if (draw.frameSerial != 0 && std::find(mayLowerDepth.begin(), mayLowerDepth.end(), draw.frameSerial) == mayLowerDepth.end()) {
-        mayLowerDepth.push_back(draw.frameSerial);
-      }
-      if (draw.lowersDepth != 0 && std::find(mayLowerDepth.begin(), mayLowerDepth.end(), draw.lowersDepth) == mayLowerDepth.end()) {
-        mayLowerDepth.push_back(draw.lowersDepth);
-      }
+      if (!peekOrder) note_lowered_depth(draw);
     }
     if (!draw.rop && !first && drewSinceBarrier && ((!interlock && !groupDisjoint) || draw.textureFromTarget)) {
       // A texture taken from a target reads pixels other than its own (no interlock order). Without pixel interlock a
       // batch waits for the one before through its first command (IN-471), or always with GT4_CORE2_GROUP_DISJOINT=0.
       fragment_barrier(draw.textureFromTarget ? draw.sampleKind : "batches wait for each other (no interlock, group off)");
     }
+    if (earlyOut && peekOrder) note_lowered_depth(draw);
     PassState &bound = passState;
     if (trace.on) {
       ++trace.batchesRecorded;
