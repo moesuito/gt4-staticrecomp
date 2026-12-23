@@ -1,11 +1,12 @@
 # Current Status
 
-## TASK-218: our own menu over the game, rc18 (owner, 2026-12-22)
+## 1.3.0-rc18: our own menu over the game (owner, 2026-12-22 and 23)
 
-On `task/218-overlay-menu` (from rc17): the animated menu drawn by CoreGS 2.0 over the held game, in both games and both languages;
-design in `docs/tasks/RC18-OVERLAY-MENU.md`. Test build slice429 (plain), GitHub draft `v1.3.0-rc18`. A race with the menu opened in
-the middle ends on the same frames and the same cycle as without it (v2.00 and Spec II). Checks and the two timing failures: journal
-2026-12-22. **Waiting for the owner's test** with a controller, the keyboard and a wheel. With GSdx the menu does not open yet.
+On `release/1.3.0-rc18` (from rc17): the animated menu drawn by CoreGS 2.0 over the held game, in both games and both languages
+(TASK-218, `docs/tasks/RC18-OVERLAY-MENU.md`); the resolution, the graphics and the controls changing while the game runs (TASK-222,
+`docs/tasks/RC18-LIVE-SETTINGS.md`); two-player split screen (TASK-219); the steering response (TASK-220); the saved camera zoom
+(TASK-221); the launcher's texts; two processor savings of TASK-215. A race whose settings change in the menu shows the same pixels as
+one that started with them; with the menu never opened, frames and cycles are those of rc17. Evidence: journal 2026-12-23.
 
 ## TASK-216: 1.3.0-rc17, the corrections (owner, 2026-12-22)
 
