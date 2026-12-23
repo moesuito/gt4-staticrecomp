@@ -35,15 +35,29 @@ exe=$GT4_BENCH_ROOT/build/t134-$target-gen/$exe_name
 
 echo "== training"
 raw=$(cygpath -w "$work/raw")
-"$exe" --prepare-shaders > /dev/null 2>&1 || true
+# One warm shader cache per training scale (rc16, TASK-208): since TASK-204 a session compiles nothing, so without a cache prepared
+# for its scale the training would draw everything with the general pipeline, which no player's session does.
+# One per run too: a run records the variants it met, and the next session with the same cache then waits for a new prepare
+# (slice428: the Spec II night run drew with the general pipeline for that reason).
+warm_cache() {  # <scale> [name]; sets CACHE to the session variable
+  local folder=$work/cache-$1x${2:-}
+  rm -rf "$folder"; mkdir -p "$folder"
+  LLVM_PROFILE_FILE="$(win "$work")/prepare.profraw" GT4_HW_SHADER_CACHE="$(win "$folder")" "$exe" --prepare-shaders --prepare-scale "$1" > "$folder.log" 2>&1
+  tail -1 "$folder.log"
+  CACHE="GT4_HW_SHADER_CACHE=$(win "$folder")"
+}
+warm_cache 1; cache1=$CACHE
+warm_cache 2; cache2=$CACHE
 if [ "$target" = spec2 ]; then
-  SCALE=1 bash "$here/replay-run.sh" george-volta2 pgo1 "$exe" "LLVM_PROFILE_FILE=$raw\\lap1.profraw" GT4_CORE2_PERFORMANCE=1 "$@"
-  SCALE=2 bash "$here/replay-run.sh" george-volta2 pgo2 "$exe" "LLVM_PROFILE_FILE=$raw\\lap2.profraw" "$@"
-  SCALE=2 EVERY=100000 FROM=999999 FRAMES=21500 bash "$here/spec2-run.sh" night pgo "$exe" "LLVM_PROFILE_FILE=$raw\\night.profraw" "$@"
+  warm_cache 2 -night; cache_night=$CACHE
+  SCALE=1 bash "$here/replay-run.sh" george-volta2 pgo1 "$exe" "LLVM_PROFILE_FILE=$raw\\lap1.profraw" GT4_CORE2_PERFORMANCE=1 "$cache1" "$@"
+  SCALE=2 bash "$here/replay-run.sh" george-volta2 pgo2 "$exe" "LLVM_PROFILE_FILE=$raw\\lap2.profraw" "$cache2" "$@"
+  SCALE=2 EVERY=100000 FROM=999999 FRAMES=21500 bash "$here/spec2-run.sh" night pgo "$exe" "LLVM_PROFILE_FILE=$raw\\night.profraw" "$cache_night" "$@"
 else
-  SCALE=2 EVERY=100000 FROM=999999 FRAMES=11500 bash "$here/night-run.sh" pgo "$exe" "LLVM_PROFILE_FILE=$raw\\night.profraw" "$@"
-  SCALE=1 EVERY=100000 FROM=999999 bash "$here/arcade-run.sh" pgo "$exe" "LLVM_PROFILE_FILE=$raw\\arcade.profraw" "$@"
+  SCALE=2 EVERY=100000 FROM=999999 FRAMES=11500 bash "$here/night-run.sh" pgo "$exe" "LLVM_PROFILE_FILE=$raw\\night.profraw" "$cache2" "$@"
+  SCALE=1 EVERY=100000 FROM=999999 bash "$here/arcade-run.sh" pgo "$exe" "LLVM_PROFILE_FILE=$raw\\arcade.profraw" "$cache1" "$@"
 fi
+for log in "$GT4_BENCH_OUT"/*pgo*/log.txt; do echo "$(basename "$(dirname "$log")"): $(grep -oE 'stopped after .*' "$log" | tail -1); $(grep -oE 'specialised pipelines=[0-9]+' "$log" | tail -1) $(grep -oE 'deferred=[0-9]+' "$log" | tail -1)"; done
 "$llvm/llvm-profdata.exe" merge -o "$work/game.profdata" "$work"/raw/*.profraw
 profile=$(win "$work/game.profdata")
 

@@ -11,7 +11,9 @@ games, `docs/inputs/slice427-*.json`), distribution `private/slice427-dist-130-r
 Python 811 OK with each game's build. `cargo test --workspace`: 810 passed, 1 failed, 9 ignored; the failure is the flaky
 `flow_audit` copy-stays test already noted for rc16, 8 of 8 when repeated, its cause Unknown.
 v2.00 without a wheel: 11 of 11 night-race frames identical to the build before the fixes.
-Owner test pending; the published rc17 will be the PGO build. Next: rc18 with our own menu over the game (TASK-218).
+**Published as the pre-release `v1.3.0-rc17`** (owner, 2026-12-22) with the PGO + ThinLTO builds of slice428
+(`docs/inputs/slice428-*.json`, distribution `private/slice428-dist-130-rc17`); evidence in the journal. Not in `main` yet: PR #311
+waits for the owner. Next: rc18 with our own menu over the game (TASK-218).
 
 ## TASK-211: launch straight into a game from Steam (`--skip-launcher`) (owner, 2026-11-09; rc17)
 
