@@ -2421,6 +2421,7 @@ open. State, hook table, capture format and the first measurements: [COREGS3-HOO
 
 **Resumed (owner, 2026-12-23), right after 1.3.0-rc18.** The most it can save was measured first: `docs/COREGS3-CEILING.md`. The first
 proof is the track, drawn natively with its VU1 and GS work really off. State of the renderer: `docs/COREGS3-NATIVE-PIPELINE-HANDOFF.md`.
+Plan and results of the track: `docs/COREGS3-COURSE-CUTOVER.md` (step 1 done, 2026-12-23: the CPU reference equals VU1 on every track vertex).
 
 Before, paused (owner, 2026-11-06). Phase 1 work is on branch `task/090-coregs3` at 4c3d3237 (pushed;
 worktree `C:\Antigravity\gt4-wt-090-coregs3`). The plan is `docs/COREGS3-PLAN.md`, and the state is in

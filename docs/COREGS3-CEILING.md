@@ -31,3 +31,23 @@ With the VU1 programs also gone, the process would need about 13 ms of the 34 (H
 
 **Decision.** Go on: the 3D is about half of the processor work and more than half of the graphics work of the frame. The first proof is
 the track, with its VU1 and GS work really off, measured against this table.
+
+## The track and the cars alone (2026-12-23)
+
+`GT4_COREGS3_DROP_PASSES` throws away what VU1 draws for one part of the scene. v2.00 night race (Hong Kong Reverse, 6 cars), 3x, no window,
+VBlanks 7,800 to 9,600, alone in the agent queue (`bench`), a fresh copy of the prepared shader cache per run, 0 general-pipeline draws in the
+full runs. ms per VBlank:
+
+| | full 1 | no track | no cars | full 2 |
+|---|---|---|---|---|
+| CPU of the whole process | 30.2 | 24.6 | 25.8 | 27.6 |
+| GS thread CPU | 11.5 | 7.5 | 8.3 | 10.5 |
+| VU1 programs (still run) | 4.5 | 4.6 | 4.3 | 4.2 |
+| `gpu_busy` | 5.53 | 4.47 | 5.12 | 5.61 |
+
+- Track: 3.5 ms of the GS thread and 1.1 ms of graphics time, and 55% of the VU1 programs, about 2.4 ms: 6 to 7 ms of about 29 ms of
+  processor time per frame, at most.
+- Cars: 2.7 ms of the GS thread, 0.4 ms of graphics time and 27% of the VU1 programs.
+- Limits: the two full runs differ by 1.5% in graphics time and 9% in processor time. Stuck Adobe licence windows, outside the queue, used about
+  five cores during all four runs.
+- A first try was thrown away: a run that recorded new shader variants sent the next one to the general pipeline (`gpu_busy` 12.7 ms).
