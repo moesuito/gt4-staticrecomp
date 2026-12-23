@@ -1106,8 +1106,19 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                       decodes = 0, submits = 0, materializations = 0, dirty = 0;
     };
     SpikeMark spikeMark_;
-    const long long profileAt_ =
-        std::getenv("GT4_CORE2_GPU_PROFILE_AT") ? std::atoll(std::getenv("GT4_CORE2_GPU_PROFILE_AT")) : -1;
+    // GT4_CORE2_GPU_PROFILE_AT=<vblank>[,<vblank>...]: several, at least two apart, to average over the frames of a scene.
+    const std::vector<long long> profileAt_ = [] {
+        std::vector<long long> vblanks;
+        const char *text = std::getenv("GT4_CORE2_GPU_PROFILE_AT");
+        while (text != nullptr && *text != 0) {
+            char *end = nullptr;
+            const long long vblank = std::strtoll(text, &end, 10);
+            if (end == text) break;
+            vblanks.push_back(vblank);
+            text = *end == ',' ? end + 1 : end;
+        }
+        return vblanks;
+    }();
     std::uint32_t spikeLines_ = 0;
     const double spikeMs_ = std::getenv("GT4_CORE2_SPIKE_MS") ? std::atof(std::getenv("GT4_CORE2_SPIKE_MS")) : 20.0;
     const std::uint32_t spikeLineLimit_ = std::getenv("GT4_CORE2_SPIKE_LINES") ? static_cast<std::uint32_t>(std::atoi(std::getenv("GT4_CORE2_SPIKE_LINES"))) : 40u;
@@ -6777,10 +6788,10 @@ void Renderer::Flush() {
     s.TrimTexturePool();
     s.NoteSpike();
     // S3: GT4_CORE2_GPU_PROFILE_AT=<vblank> maps the GPU cost of the next VBlank's commands.
-    if (s.profileAt_ >= 0) {
+    for (const long long profileAt : s.profileAt_) {
         std::string error;
-        if (static_cast<long long>(s.vblanks_) == s.profileAt_ + 1 && !s.gpu_.ProfileReport(error)) s.Fail(error);
-        if (static_cast<long long>(s.vblanks_) == s.profileAt_ && !s.gpu_.ProfileStart(error)) s.Fail(error);
+        if (static_cast<long long>(s.vblanks_) == profileAt + 1 && !s.gpu_.ProfileReport(error)) s.Fail(error);
+        if (static_cast<long long>(s.vblanks_) == profileAt && !s.gpu_.ProfileStart(error)) s.Fail(error);
     }
     if (s.vblanks_ % 600 == 0) {
         s.stats.liveTargets = 0;

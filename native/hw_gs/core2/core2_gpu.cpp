@@ -523,6 +523,10 @@ struct Gpu::Impl {
   };
   static constexpr std::uint32_t kGuardSerial = 1u;
   std::mutex compilingMutex;
+  // TASK-090 step 5: one pipeline at a time between the variant worker and the objects made after it started (PrepareCourse).
+  // Intel's driver (UHD Graphics, 101.7095) crashed in 1 to 8 of 8 starts when the course's compute pipeline was created while
+  // the worker created variants from the cache.
+  std::mutex pipelineCreationMutex;
   std::vector<SpecKey> compiling;                        // compilingMutex: the keys inside vkCreateGraphicsPipelines now
   std::unordered_set<SpecKey, SpecKeyHash> quarantined;  // read at start, never compiled
   std::vector<SpecKey> suspects;                         // compilingMutex: keys that ended one run (suspects.bin), compiled again
@@ -1807,7 +1811,11 @@ struct Gpu::Impl {
       const auto start = std::chrono::steady_clock::now();
       std::string error;
       const bool compile = begin_compile(key);  // TASK-170
-      VkPipeline pipeline = compile ? make_specialised(key, error) : VK_NULL_HANDLE;
+      VkPipeline pipeline = VK_NULL_HANDLE;
+      if (compile) {
+        std::lock_guard<std::mutex> creating(pipelineCreationMutex);
+        pipeline = make_specialised(key, error);
+      }
       if (compile) end_compile(key);
       const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
       {
@@ -3151,6 +3159,7 @@ bool Gpu::Ready() const { return impl_->ready; }
 bool Gpu::PrepareCourse(std::string &error) {
   Impl &s = *impl_;
   if (s.course.ready()) return true;
+  std::lock_guard<std::mutex> creating(s.pipelineCreationMutex);
   if (!s.interlock) {
     error = "the device has no pixel interlock";
     return false;
@@ -4464,30 +4473,36 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     record.lowersDepth = writesDepth && !rising ? depth->serial : 0;
     record.frameSerial = frame->serial;
   }
-  if (s.profiling && batch.draws->empty()) record.profileLabel = "draw course items";
-  if (s.profiling && !batch.draws->empty()) {
+  if (s.profiling) {
     namespace g = gpu::gpufield;
     const auto &f = batch.state.fields;
-    char label[240];
+    char label[560];
     // The area the batch's scissors cover, in output pixels, in the label's rounding: a large batch stands on its own line.
     double scissorArea = 0;
     for (const gpu::GpuDraw &draw : *batch.draws) {
       scissorArea += static_cast<double>(std::max(draw.x1 - draw.x0 + 1, 0)) * std::max(draw.y1 - draw.y0 + 1, 0) * sc * sc;
     }
+    if (hasCourse) scissorArea += static_cast<double>(batch.courseX1 - batch.courseX0 + 1) * (batch.courseY1 - batch.courseY0 + 1) * sc * sc;
     // GT4_CORE2_GPU_PROFILE_ORDER: each batch's masks and tests too (a line of its own per different batch).
     static const bool detailed = std::getenv("GT4_CORE2_GPU_PROFILE_ORDER") != nullptr;
-    char detail[160] = "";
+    char detail[320] = "";
     if (detailed) {
-      const gpu::GpuVertex &v0 = (*batch.vertices)[batch.draws->front().first];
-      const gpu::GpuVertex &v1 = (*batch.vertices)[batch.draws->front().first + 1u];
-      std::snprintf(detail, sizeof detail, " fbmsk=%08x fmt=%u zf=%u ztst=%u atst=%u afail=%u aref=%u fix=%u same=%u prims=%zu verts0=%u lin=%u texsc=%u xyuv=%u,%u,%u,%u,%u,%u,%u,%u",
-                    f[g::Fbmsk], f[g::Format], f[g::Zformat], f[g::Ztst], f[g::Atst], f[g::Afail], f[g::Aref], f[g::Fix],
-                    depth == frame ? 1u : 0u, batch.draws->size(), batch.draws->front().count, f[g::TexLinear], pushTexScale & 0xFFu,
-                    v0.x, v0.y, v0.u, v0.v, v1.x, v1.y, v1.u, v1.v);
+      const int written = std::snprintf(
+          detail, sizeof detail,
+          " fbmsk=%08x fmt=%u zf=%u ztst=%u atst=%u afail=%u aref=%u fix=%u same=%u date=%u pabe=%u colclamp=%u fba=%u selfcopy=%u course=%zu prims=%zu lin=%u texsc=%u",
+          f[g::Fbmsk], f[g::Format], f[g::Zformat], f[g::Ztst], f[g::Atst], f[g::Afail], f[g::Aref], f[g::Fix],
+          depth == frame ? 1u : 0u, f[g::DateOn], f[g::Pabe], f[g::Colclamp], f[g::Fba], batch.selfCopy ? 1u : 0u,
+          hasCourse ? batch.course->items.size() : std::size_t{0}, batch.draws->size(), f[g::TexLinear], pushTexScale & 0xFFu);
+      if (!batch.draws->empty() && batch.draws->front().count > 1u) {
+        const gpu::GpuVertex &v0 = (*batch.vertices)[batch.draws->front().first];
+        const gpu::GpuVertex &v1 = (*batch.vertices)[batch.draws->front().first + 1u];
+        std::snprintf(detail + written, sizeof detail - static_cast<std::size_t>(written), " verts0=%u xyuv=%u,%u,%u,%u,%u,%u,%u,%u",
+                      batch.draws->front().count, v0.x, v0.y, v0.u, v0.v, v1.x, v1.y, v1.u, v1.v);
+      }
     }
     std::snprintf(label, sizeof label, "draw %ux%u area=%.1fM rop=%u const=%u topo=%u tex=%s blend=%s z=%s%s ate=%u fbmsk=%s prims=%s%s",
                   frame->width, frame->height, scissorArea / 1.0e6, ropPipeline ? 1u : 0u, batch.constantFill ? 1u : 0u,
-                  static_cast<unsigned>(batch.draws->front().topology),
+                  batch.draws->empty() ? static_cast<unsigned>(gpu::GpuTopology::Triangles) : static_cast<unsigned>(batch.draws->front().topology),
                   batch.texture != kNoImage ? "target" : batch.memoryTexture != kNoImage ? (paletted ? "indexed" : "memory") : "-",
                   f[g::BlendOn] ? (std::to_string(f[g::BlendA]) + std::to_string(f[g::BlendB]) + std::to_string(f[g::BlendC]) +
                                    std::to_string(f[g::BlendD])).c_str()
