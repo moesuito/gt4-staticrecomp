@@ -4820,6 +4820,8 @@ launcher round-trips.
 
 ### TASK-216: rc17, the corrections (owner, 2026-12-22)
 
+**State: done. Published as v1.3.0-rc17 and merged into `main` (PR #311, 2026-12-23).**
+
 **Why.** The owner wants every known correction in rc17; new things (the in-game menu) go to rc18.
 
 **What is in it** (branch `release/1.3.0-rc17`, from `v1.3.0-rc16`):
@@ -4848,13 +4850,15 @@ launcher round-trips.
 
 ### TASK-217: a switch for the right stick's 360 camera (PR #300 by Pablo-Ortiz-Lopez, issue #269; rc17)
 
-🧪 Waiting for owner test. A "Right stick: 360 camera" toggle on the launcher's Controls page, next to the right stick
+✅ Published in v1.3.0-rc17 and merged into `main` (PR #311, 2026-12-23). A "Right stick: 360 camera" toggle on the launcher's Controls page, next to the right stick
 deadzone, for TASK-159's camera: `camera_360`, sent as `GT4_CAMERA_360` and written to `game.ini` for direct starts. Off
 gives the right stick back to the game (throttle and brake on the stick, as on the PS2). On by default, as the game is
 without the variable. Checks: `launch_contract` (the variable is always stated, the `game.ini` key matches Play), the
 settings table test (the toggle sits with the right stick), `native_standalone` (eight keys in the sample `game.ini`).
 
 ### TASK-218: our own menu over the game (owner, 2026-12-22; rc18)
+
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.**
 
 **Why.** The owner prefers a menu of our own, drawn over the game and opened with a shortcut, to changing GT4's own menus:
 one design, the same in GT4 and Spec II, and settings that change while the game runs. It replaces the native-menu route of
@@ -4877,7 +4881,7 @@ good and move, in Portuguese and English.
 
 ### TASK-219: two-player split screen (PR #303 by Pablo-Ortiz-Lopez, issues #213 and #251; rc18)
 
-🧪 Waiting for the owner's test with two controllers. docs/fork/SPLIT-SCREEN.md. GT4's own two-player mode (Arcade "2P Battle") with a second
+🧪 Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test with two controllers is still open. docs/fork/SPLIT-SCREEN.md. GT4's own two-player mode (Arcade "2P Battle") with a second
 controller in PS2 port 2: `set_connected()` in the memory card capsule (`prepare_memcard_flush.py --second-pad`; without
 the flag the capsule is the slice200 one), and the game window reads a second controller that is neither player 1's
 nor the wheel's (`GT4_SECOND_PAD=0` leaves port 2 empty). Player 1 always comes first; the keyboard stays player 1's.
@@ -4892,7 +4896,7 @@ while the game's own menu is open. Capsule `private/slice430-memcard-two-pads-ru
 **Why.** Players with a controller find the steering too sharp near the centre. The game already reads a response curve for each stick
 axis from `controls.toml`; nothing let the player choose it for the left stick.
 
-**State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The row "Steering response" (`lstick_curve`) on the Controls
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.** The row "Steering response" (`lstick_curve`) on the Controls
 page, from the curve part of PR #232 (its CSS changes broke every slider and were left out), and in the game's menu, where it acts at
 once on both players' controllers. The menu hands it to the launcher, which writes it to `controls.toml`; a direct start takes it as
 `GT4_ANALOG`. Linear stays the default. Checks: `controls_fixture`, `native_overlay_menu_host`, `native_standalone`, and the
@@ -4900,7 +4904,7 @@ launcher's tests.
 
 ### TASK-221: the camera zoom is kept (issue #271; rc18)
 
-**State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The zoom of TASK-160 starts at `GT4_CAMERA_ZOOM` (50 to 200
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.** The zoom of TASK-160 starts at `GT4_CAMERA_ZOOM` (50 to 200
 percent; `camera_zoom` in `game.ini` and the launcher's settings, 100 by default). What the player sets in the menu or with R3 + D-pad
 goes back to the launcher through `game-changes.toml` when the game closes, with either renderer. 100 is 0 steps: the game's own camera,
 bit for bit. Checks: `native_fov_adjust`, `native_overlay_menu_host`, `native_standalone`, the launcher's tests.
@@ -4910,7 +4914,7 @@ bit for bit. Checks: `native_fov_adjust`, `native_overlay_menu_host`, `native_st
 **Why.** The owner: "check EVERYTHING that can be switched on and off on the fly, without opening the game again: the resolution, the
 graphics and so on".
 
-**State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The menu has three pages (Game, Picture, Controls; L1 and R1).
+**State: done. Published in v1.3.0-rc18 and merged into `main` (owner, 2026-12-23); the owner's test in the game is still open.** The menu has three pages (Game, Picture, Controls; L1 and R1).
 New rows: resolution, 60 or 30 FPS, VSync, anti-aliasing, sharpening, small effects, lights glare, road sheen, custom textures, and the
 dead zones and curves of the sticks and triggers. All go back to the launcher. What changes how, what still needs a new start and why:
 `docs/tasks/RC18-LIVE-SETTINGS.md`.
