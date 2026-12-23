@@ -2428,7 +2428,11 @@ Plan and results of the track: `docs/COREGS3-COURSE-CUTOVER.md`.
   (night race) and -20% (licence replay) at 3x, graphics card time +3 to +5%.
 - Also fixed in CoreGS 2.0 for everybody: blocks missing from the licence replay's emblem (`GT4_CORE2_PEEK_ORDER`), present in rc18. To decide
   (owner): whether it goes into the next rc on its own.
-- Next: fewer, larger batches of the track on the GS thread (74% of its ceiling is left), then the car programs.
+- Step 4 done (2026-12-23), awaiting the owner's test: `GT4_COREGS3_CARS=1`, off by default, does the same for the cars, their environment map, the
+  sky and the lit track parts; the paint, lamps and glass are lit by the shader too. Identical in six scenes of both games, showroom included.
+  Processor time at 3x, track and cars against off: -22% licence replay, -8% showroom, -15% night race. In the night race the track alone gives the
+  same -15%: a polling thread of the NVIDIA driver takes what the cars save, cause Unknown.
+- Next: measure the cars at 60 FPS in a window (owner's word needed), then fewer, larger batches on the GS thread (74% of its ceiling is left).
 
 Before, paused (owner, 2026-11-06). Phase 1 work is on branch `task/090-coregs3` at 4c3d3237 (pushed;
 worktree `C:\Antigravity\gt4-wt-090-coregs3`). The plan is `docs/COREGS3-PLAN.md`, and the state is in

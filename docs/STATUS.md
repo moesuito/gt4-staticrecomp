@@ -1,5 +1,17 @@
 # Current Status
 
+## TASK-090: the cars on the graphics card too, behind a second switch (2026-12-23)
+
+`GT4_COREGS3_CARS=1` (off by default, with or without the track's `GT4_COREGS3_COURSE=1`): the graphics card draws the items of every other VU1
+program, the cars and their environment map first. For the paint, lamps and glass no VU1 program runs and the compute shader does the lighting;
+for the rest the output loop alone is replaced. Identical to the normal run in six scenes of both games, showroom included, with the cars alone
+and with track and cars: pictures, cycles, race clock, digest and state (at 1x and 3x).
+
+Processor time of the whole game at 3x without a frame limit, track and cars against off: -22% in the licence replay (track alone -19.5%), -8% in
+the showroom (track alone 0). **In the night race the cars add nothing measurable to the track's -15%**: our threads save 0.8 ms per VBlank and a
+polling thread of the NVIDIA driver takes the same. Why the cars wake it is Unknown. Details: `docs/COREGS3-COURSE-CUTOVER.md`, section 10.
+Open: the owner's test, and the same measurement at 60 FPS in a window.
+
 ## TASK-090: the track drawn by the graphics card in the game, behind a switch (2026-12-23)
 
 `GT4_COREGS3_COURSE=1` (off by default): VU1's track program no longer runs for 81 to 96% of its items; a compute shader does its work inside

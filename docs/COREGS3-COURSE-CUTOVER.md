@@ -1,6 +1,7 @@
-# The track drawn by the graphics card, inside CoreGS 2.0's frame (TASK-090, plan of 2026-12-23)
+# The track and the cars drawn by the graphics card, inside CoreGS 2.0's frame (TASK-090, plan of 2026-12-23)
 
-Status: steps 1 to 4 are done (sections 7, 8 and 9). The game has the track on the graphics card behind `GT4_COREGS3_COURSE=1`, off by default. The plan follows
+Status: the track (sections 7, 8 and 9) and the cars (section 10) are done. The game has the track on the graphics card behind
+`GT4_COREGS3_COURSE=1` and every other VU1 program behind `GT4_COREGS3_CARS=1`, both off by default. The plan follows
 [COREGS3-CEILING](COREGS3-CEILING.md) (what can be saved) and narrows [COREGS3-NATIVE-PIPELINE-HANDOFF](COREGS3-NATIVE-PIPELINE-HANDOFF.md)
 to one provable step.
 
@@ -439,7 +440,189 @@ graphics card 1.47 ms less. The track's share of the VU1 programs (55%) is anoth
 
 ### 9.9 Reproduction
 
-- `ctest -R "native_coregs3_course_item|hw_coregs3_course_front_end|hw_coregs3_course_gpu|hw_core2_peek_order"`, no game data.
+- `ctest -R "native_coregs3_course_item|native_coregs3_vu1_lighting|hw_coregs3_course|hw_core2_peek_order"`, no game data.
 - `SCALE=3 scripts/coregs3_bench/course-identity.sh <night|arcade|licence|spec2-night|spec2-george|george-lap> <exe>`; add
   `GT4_COREGS3_COURSE_POISON=1` for the verify mode.
-- `scripts/coregs3_bench/course-bench.sh <night|licence> <exe>`; `CEILING=1` for the ceiling.
+- `scripts/coregs3_bench/course-bench.sh <night|licence|showroom> <exe>`; `CEILING=1` for the ceiling.
+
+## 10. Step 4: result, the cars (2026-12-23)
+
+`GT4_COREGS3_CARS=1` (off by default, on its own or with the track's switch): the graphics card also draws what every other VU1 program
+makes: the cars, their environment map, the sky, and the track parts with a light of their own.
+
+**Pictures, processor cycles, race clock, simulation digest and state are identical to the normal run (C)**, with the cars alone and with track and
+cars, in v2.00 and in Spec II (10.6). What it saves depends on the scene: 8% of the game's processor time in the showroom, 3% on top of the
+track in the licence replay, and **nothing measurable in the night race** (10.7).
+
+### 10.1 Census: which programs run
+
+`GT4_VU1_CENSUS=<first>-<last VBlank>` counts and times the items of the 24 output stubs. Share of VU1's time, per VBlank of the window;
+the runs shared the PC, so the shares count and the milliseconds do not.
+
+| Program (ITOP) | What it does | Night race | Licence | Arcade race | Showroom | Spec II night | Spec II George V lap |
+|---|---|---|---|---|---|---|---|
+| none, and `0x0080` | the track (steps 1 to 3) | 71.1% | 86.0% | 58.2% | 1.6% | 62.2% | 65.5% |
+| `0x1058`, `0x10A8` | paint, sphere map | 8.2% | 4.1% | 12.4% | 21.0% | 10.9% | 6.9% |
+| `0x1278`, `0x12C8` | paint of the environment map, cube map | 1.0% | 0 | 2.7% | 0 | 0 | 10.0% |
+| `0x0B08`, `0x0B48` | nine qwords, plain | 5.7% | 3.0% | 9.5% | 12.1% | 9.8% | 8.1% |
+| `0x00D8` to `0x0418` | nine qwords, 4th, 8th and 16th power | 6.8% | 5.5% | 10.5% | 0 | 0 | 0 |
+| `0x0570` to `0x0960` | sixteen qwords, 4th, 8th and 16th power | 0 | 0 | 0 | 26.7% | 7.3% | 2.2% |
+| `0x14D8` to `0x1508` | gain, bias and limit on the colour | 3.1% | 1.3% | 6.6% | 38.6% | 6.4% | 3.5% |
+| `0x00A0` | two keys blended | 2.3% | 0 | 0 | 0 | 0 | 0 |
+| `0x16F8` | one brightness from a table | 1.6% | 0.1% | 0.1% | 0 | 3.4% | 3.8% |
+| `0x0C68`, `0x0E60`, `0x1608` | mirror, planar coordinate | 0.2% | 0.1% | 0 | 0 | 0 | 0 |
+
+- The showroom of the Arcade scene is VBlanks 6,800 to 7,800 with the bench's card, not 4,100 to 6,500. It is the scene with the most VU1
+  work, and 98% of it is not the track's: 1,539 items and 67,168 vertices per VBlank.
+- Without the track, VU1 spends 29% of its time in the night race, 14% in the licence replay and 42% in the Arcade race on these programs.
+
+### 10.2 Every program is a conversion, a lighting routine and an output loop
+
+An ITOP address is one of five **conversions** (`0x1908`, `0x1878`, `0x1810`, `0x1990`, `0x1A38`) or none, 0x10 bytes apart, in front of one of 15
+**lighting routines**; the routine works on the item in place and then jumps to one of the six output loops of section 7, which the shader has.
+`native/coregs3/coregs3_vu1_lighting.{hpp,cpp}` is an exact CPU reference of 14 routines with all their conversions. Against the recompiled
+microcode, random memory and random registers: 84 entries, 2,000 items each, all 1,024 qwords of VU1 memory equal, **0 different (C)**
+(`course_oracle/run.sh`). Corrections to [HOOKS](COREGS3-HOOKS.md) section 14, whose formulas were close but not exact:
+
+- `0x0250` adds the constant colour to an accumulator that still holds the *next* vertex's product with the first two matrix rows. That is
+  the slip behind the two pixels HOOKS 14.3 could not explain. The last vertex reads whatever lies after the item.
+- `0x0EA0` applies the matrix before `1/|D|`, `0x0CA8` after it.
+- The paint's colour is not clamped: it goes past 255 and the GS takes the low eight bits.
+- ERLENG rounds its square root and then its division; RSQRT and DIV cut.
+
+### 10.3 Two ways for an item
+
+1. **Nothing runs on the processor** for the nine- and sixteen-qword routines and both paints. The record gains float normals (12 bytes per
+   vertex) and the light block (96 to 256 bytes); the shader lights the vertex and goes on with the output loop. ERLENG, RSQRT and DIV are
+   integer code: long division, and a square root of 48 bits, one bit per step.
+2. **The program runs as microcode, the output loop does not**, for every other program and for numbers the shader does not get. This is exact
+   for any program by construction. The routines left here do little per vertex (`0x1508` family, `0x16F8`, `0x00A0`) or are rare.
+
+`GT4_COREGS3_CAR_LIGHT=0` sends everything the second way, to measure what the first is worth.
+
+**One depth.** The front end rounds the texture coordinates of a batch whose Z are all equal (chapter 02.4) and needs its vertices. The sky is
+such a batch: a flat picture through a matrix whose z and w do not depend on its x and y. The reader sees that from the item's bounds and the
+matrix, and the item stays on the microcode; without the rule all of the sky was sent and then computed on the GS thread again.
+
+**Direct-colour textures.** Step 3 sent items with one back to the CPU, because a texture that is a drawn target is chosen, and copied, by the part
+a batch samples. The paint's environment map is such a texture. Now the whole texture stands for the part, and the vertices are computed on
+the CPU only where that could change the answer: a target that covers the texture partly, a batch that draws into its own texture, or a
+texture pack that looks a clamped texture up by its extent.
+
+### 10.4 What a later program can still see
+
+| Left by a lighting program | Live? | What is done |
+|---|---|---|
+| lit colours at TOP+0x80, the paint's coordinate at TOP+0x40 | rarely | a marker (a NaN that names the item) in their place; whoever reads the channel next has the value computed first |
+| converted positions, UVs, and lane z of the paint's normals | yes | written, as for the track |
+| `vf19.zw`, `vf20.zw` | no | `0x12C8` reads them, but they only reach `vf9.zw`, which every output loop sets again |
+| every other register | no | all 48 stub entries with all 90 item programs: nothing else is read before it is written |
+
+Few items read a lit value of the item before: two per VBlank in the night race. The marks of 64 items are kept; what is still marked when a
+place is used again is computed then. Together that is 300 values per VBlank of the night race run, 170 of the
+licence replay and 65 of the Arcade scene, on the processor.
+
+The proofs are those of section 9.2: the verify mode, garbage in everything called dead, and random items. A repetition of the first found
+that the check itself compared a colour of the paint above 255 with its low byte (216 words, no picture affected); both sides are now cut
+to what the GS reads, and lane by lane the values in VU1 memory are compared whole.
+
+### 10.5 What goes to the graphics card, and what does not
+
+Runs at 1x with track and cars. Shares of the vertices of the car items; the track's are those of section 9.3 within a point.
+
+| Scene | On the graphics card | may reach the clipper | one depth (the sky) |
+|---|---|---|---|
+| v2.00 night race | 97.7% | 0.2% | 2.2% |
+| v2.00 Arcade (menus, showroom, race) | 94.7% | 1.1% | 4.3% |
+| v2.00 licence replay | 87.9% | 0.6% | 11.5% |
+| Spec II night race | 95.4% | 1.0% | 3.6% |
+| Spec II George V race | 93.3% | 1.0% | 5.7% |
+| Spec II George V, recorded lap | 90.8% | 1.3% | 8.0% |
+
+The eye plane and the 4096-pixel window refuse less than 0.01%. In the night race 93% of the car vertices were lit by the shader too, in the
+Arcade scene 56%: in its showroom the `0x1508` family, which stays in the microcode, is 39% of VU1's time. The sampled part of a texture was never needed.
+
+### 10.6 Gates, on the final build (sources at eb00ad48)
+
+`course-identity.sh` runs `off`, `both` (track and cars) and `cars` at the same time. Frames, race clock, digest, state dump and cycles must be
+equal to `off`, and every expected frame must have been compared.
+
+| Scene | Frames, each side | 1x | 3x |
+|---|---|---|---|
+| v2.00 night race | 47 | identical | identical |
+| v2.00 Arcade (menus, showroom, race) | 92 | identical | identical |
+| v2.00 licence replay | 35 | identical | identical |
+| Spec II night race | 121 | identical | identical |
+| Spec II George V race | 171 | identical | identical |
+| Spec II George V, recorded lap | 71 | identical | identical |
+
+- **Switches off, against the build of step 3 (2b78f96b), 3x:** night race, Arcade and licence replay of v2.00 and the recorded lap of Spec II (47, 92,
+  35 and 71 frames), identical, cycles included.
+- **Verify and poison, track and cars, 1x:** night race 5,586,755 items against the microcode, 0 differ; Arcade scene with the showroom 3,412,838 items,
+  0 differ. Garbage in everything called dead, and the pictures, cycles, clock, digest and state are still those of the normal run.
+- **The shader:** 192,112 random lit vertices and 731,781 of the output loops on each card (RTX 3060 Laptop and Intel UHD Graphics), both
+  builds, 0 different. The integer square roots equal the host's on all 16,777,216 mantissas and exponent parities.
+- CTest without a graphics card 51 of 51; on it 42 of 42. Python: 831 run, 0 failures, 54 skipped.
+- Two runs of the first round failed for a reason outside the game: the wrapper of one gate deleted the frames of another. The checker
+  refuses an empty comparison, and both were repeated with the frame count checked.
+- A run of an earlier build differed from its reference by 396 cycles in the licence replay, the number of section 9.6, with everything else
+  equal; the final build did not. The cause given there, the PC's time of day, was not proven here either.
+
+### 10.7 Speed
+
+`course-bench.sh`, kind `bench` (alone on the PC), 3x, no window and no frame limit, order off, track, both, both, track, off, a fresh copy of the
+prepared shader cache per run, plain Release build. Means in ms per VBlank; `+-` is half the distance between equal runs.
+
+| | off | track | track and cars |
+|---|---|---|---|
+| **Night race:** CPU of the whole process | 16.57 +-0.41 | 14.12 +-0.13 (-14.8%) | 14.13 +-0.17 (-14.7%) |
+| GS thread CPU | 6.36 +-0.15 | 5.89 +-0.03 | 5.58 +-0.15 (-12.2%) |
+| VU1 programs | 2.80 +-0.03 | 1.74 +-0.00 | 1.20 +-0.00 (-57.3%) |
+| `gpu_busy` | 5.17 +-0.55 | 5.44 +-0.36 | 4.99 +-0.01 |
+| wall | 8.02 +-0.30 | 7.33 +-0.11 | 6.88 +-0.02 (-14.3%) |
+| **Licence replay:** CPU of the whole process | 20.03 +-0.72 | 16.12 +-0.08 (-19.5%) | 15.62 +-0.04 (-22.0%) |
+| GS thread CPU | 7.37 +-0.33 | 5.83 +-0.02 | 5.62 +-0.12 (-23.7%) |
+| VU1 programs | 4.50 +-0.16 | 2.30 +-0.01 | 2.10 +-0.01 (-53.3%) |
+| `gpu_busy` | 2.91 +-0.06 | 3.05 +-0.05 | 3.11 +-0.04 (+7.0%) |
+| wall | 7.58 +-0.23 | 6.17 +-0.08 | 6.05 +-0.05 (-20.2%) |
+| **Showroom:** CPU of the whole process | 15.91 +-0.34 | 16.04 +-0.68 | 14.68 +-0.12 (-7.8%) |
+| GS thread CPU | 6.52 +-0.12 | 6.52 +-0.17 | 4.18 +-0.07 (-35.9%) |
+| VU1 programs | 3.64 +-0.04 | 3.63 +-0.06 | 1.26 +-0.00 (-65.3%) |
+| `gpu_busy` | 4.05 +-0.04 | 4.19 +-0.00 | 4.42 +-0.03 (+9.0%) |
+| wall | 6.77 +-0.07 | 6.78 +-0.10 | 4.59 +-0.01 (-32.2%) |
+
+**The night race does not pass the bar of this step.** The brief asked the cars for at least 5% of the process CPU; the census, scaled from the track's
+result, promised about 7% there. A longer comparison, four runs a side over 3,600 VBlanks, gives 14.19 +-0.22 ms with the track and 14.30 +-0.28 ms
+with track and cars. CPU time per thread in the race window of those runs says where the gain goes:
+
+| ms per VBlank, mean of 4 | track | track and cars |
+|---|---|---|
+| GS thread | 6.18 | 6.00 |
+| EE thread | 4.49 | 4.47 |
+| VU1 worker | 3.13 | 2.55 |
+| a thread of the NVIDIA driver | 0.00 | **0.77** |
+
+- The driver's thread **polls** (C): sampled, a third of its time reads the clock and the rest is locks, 0.2 ms waits and the driver's own code; no
+  function of the game is on its stack. It took 0.72 to 0.84 ms in every run with the cars and none in every run with the track alone.
+- It wakes with the cars alone, and also with their lighting left to the microcode; not when other programs use the PC. The bench's own GPU
+  timestamps are not the cause. **Why the cars wake it is Unknown**, and nothing in this code was found to change it.
+- The showroom shows the same gap: the two threads save 4.4 ms and the process 1.2 ms. The driver's thread was not measured there.
+- All of this is without a frame limit, on one driver (621.47). Whether it also polls at a steady 60 frames, on AMD or on Intel is **Unknown**.
+- The lighting on the graphics card (the first way of 10.3) was compared with the second in one bench of an earlier build, the licence replay:
+  no difference (16.21 +-0.32 against 16.22 +-0.07 ms). Its worth in the showroom was not measured.
+
+### 10.8 Limits and next steps
+
+- One PC, NVIDIA with pixel interlock. The shader is exact on Intel, the game was not run on it; no AMD, no rain, no split screen.
+- **Next, by what the numbers say:** (1) find out whether the driver's thread also costs at 60 frames per second in a window, which decides whether
+  the night race gains anything for a player; (2) fewer batches on the GS thread, as section 9.8 already asks: a car item is a batch of one or two
+  items, so the cars gain least from the present path; (3) the marks of skipped lit values cost 0.13 ms per VBlank in the night race, most of
+  it for places used again.
+
+### 10.9 Reproduction
+
+- `ctest -R "native_coregs3_vu1_lighting|native_coregs3_course_item|hw_coregs3_course"`, no game data.
+- `gt4_coregs3_course gpu-random-lit <items> [--device n]`; `scripts/coregs3_bench/course_oracle/run.sh` for the microcode and the square roots.
+- `SCALE=3 scripts/coregs3_bench/course-identity.sh <scene> <exe>` compares `both` and `cars` with `off`; `SIDES` picks others.
+- `SIDES="off track both" scripts/coregs3_bench/course-bench.sh <night|licence|showroom> <exe>`.
+- `scripts/coregs3_bench/vu1_disasm.py <image> <from>-<to>` lists the microcode.
