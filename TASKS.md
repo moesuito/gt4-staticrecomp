@@ -4840,7 +4840,7 @@ launcher round-trips.
 **Not in rc17:** #212 (Spec II, a null call when leaving GT Mode after three hours: `missing code at 0x00000000`, `ra
 0x00500700`) is Unknown and needs a reproduction; #201 and #202 are rc11/rc12 reports with no answer on a newer version.
 
-**State:** implemented; owner test pending.
+**State:** published as the pre-release `v1.3.0-rc17` (owner, 2026-12-22; slice428, PGO); players' and owner's tests under way.
 
 ### TASK-217: a switch for the right stick's 360 camera (PR #300 by Pablo-Ortiz-Lopez, issue #269; rc17)
 
