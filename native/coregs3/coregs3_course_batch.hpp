@@ -13,6 +13,9 @@
 namespace gt4::coregs3::course {
 
 inline constexpr std::uint32_t kMaxItemVertices = 64;  // the positions of an item end at TOP+0x40
+// An item whose lighting reads normals has them after its vertices, float, two to a GpuCourseInput; one routine also reads the
+// normal after the last.
+inline constexpr std::uint32_t kMaxItemInputs = kMaxItemVertices + (kMaxItemVertices + 2) / 2;
 
 struct GpuCourseInput {
   std::array<std::uint32_t, 3> position{};  // CourseVertexInput::position
@@ -24,14 +27,14 @@ struct GpuCourseItem {
   std::uint32_t first_vertex = 0;  // of its input and of its output
   std::uint32_t vertex_count = 0;
   std::uint32_t constants = 0;
-  std::uint32_t program = 0;       // bits 0..2 CourseOutput, bit 3 the input is float already
+  std::uint32_t program = 0;       // bits 0..2 CourseOutput, bit 3 the input is float already, bits 4..7 ItemLighting
   std::array<std::uint32_t, 2> strip_start{};
   std::uint32_t first_index = 0;
   std::uint32_t xy_offset = 0;     // XYOFFSET, 12.4, x | y << 16
   std::uint32_t scissor_x = 0;     // SCISSOR in pixels, inclusive: x0 | x1 << 16; read with kFrontEndCull only
   std::uint32_t scissor_y = 0;     // y0 | y1 << 16
   std::uint32_t flags = 0;         // CourseItemFlag
-  std::uint32_t unused = 0;
+  std::uint32_t light = 0;         // index into `constants` of the light block: two entries, sixteen qwords
 };
 // Inside CoreGS 2.0 the shader also does what the GS front end does to a strip it parses (FrontEnd::ShouldDraw and the
 // parser's Q rule), so the graphics card receives exactly the triangles, in the order, of the ordinary path.
@@ -114,15 +117,18 @@ struct CourseDepths {
 struct GpuCourseBatch {
   std::vector<GpuCourseItem> items;
   std::vector<GpuCourseInput> vertices;
-  std::vector<CourseConstants> constants;
+  std::vector<CourseConstants> constants;  // of the draws, and the light blocks
   std::uint32_t index_places = 0;
+  std::uint32_t last_constants = 0, last_light = 0;  // plus one; the next item often has the same
 
   void clear() {
     items.clear();
     vertices.clear();
     constants.clear();
-    index_places = 0;
+    index_places = last_constants = last_light = 0;
   }
+  std::uint32_t place_constants(const CourseConstants &item_constants);  // returns their index
+  std::uint32_t place_light(const Qword *light, std::uint32_t qwords);
   // False, with the reason, for what run_course_program refuses and for more than kMaxItemVertices vertices.
   bool append(const CourseConstants &item_constants, const CourseStub &stub, std::span<const CourseVertexInput> input,
               std::span<const std::uint32_t> strip_lengths, std::uint32_t xy_offset, std::string &error);

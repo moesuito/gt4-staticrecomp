@@ -82,7 +82,7 @@ const char* CourseExpansionName(CourseExpansion why);
 
 // The CPU reference of the track program, given by the renderer so that the front end does not link it.
 struct CourseReference {
-    bool (*run)(const gt4::coregs3::course::CourseRecord& record, const gt4::coregs3::course::GpuCourseInput* vertices,
+    bool (*run)(const gt4::coregs3::course::CourseRecord& record, const gt4::coregs3::course::CoursePayload& payload,
                 gt4::coregs3::course::CourseResult& result, std::string& error) = nullptr;
     void (*scanDepths)(const gt4::coregs3::course::CourseConstants& constants, const gt4::coregs3::course::GpuCourseItem& item,
                        const gt4::coregs3::course::GpuCourseInput* vertices, const gt4::coregs3::course::CourseWindow& window,

@@ -2,7 +2,7 @@
 //
 //   gt4_coregs3_course compare <tap.gt4tap> <capture.gt4scene> [--list <n>]
 //   gt4_coregs3_course gpu <tap.gt4tap> <capture.gt4scene> [--device <n>]
-//   gt4_coregs3_course gpu-random <items> [--device <n>] [--seed <n>]
+//   gt4_coregs3_course gpu-random|gpu-random-lit <items> [--device <n>] [--seed <n>]
 //   gt4_coregs3_course gpu-cost <tap.gt4tap> <capture.gt4scene> [--device <n>]
 //
 // The `gpu` commands (step 2; builds with GT4_HW_GS) run the same items through shaders/coregs3_course.comp and compare its
@@ -758,6 +758,32 @@ int command_gpu_random(std::uint32_t items, std::size_t device, std::uint32_t se
   return exact ? 0 : 1;
 }
 
+// The same for items whose lighting the shader does too.
+int command_gpu_random_lit(std::uint32_t items, std::size_t device, std::uint32_t seed) {
+  CourseGpu gpu;
+  if (!open_device(device, gpu)) return 2;
+  bool exact = true;
+  std::vector<std::uint8_t> memory(course::kVu1Qwords * 16u);
+  for (const CourseShader shader : shaders_of(gpu)) {
+    CourseCheck check(gpu, shader);
+    std::mt19937 random(seed);
+    std::string error;
+    bool ok = true;
+    for (std::uint32_t n = 0; n < items && ok; ++n) {
+      const course::RandomLitItem made = course::place_random_lit_item(n, random, memory.data());
+      course::CourseItemRead item;
+      if (course::read_lit_item(memory.data(), made.top, made.stub, {}, made.program, item) == course::CourseRefusal::none) ok = check.Add(item, error);
+    }
+    if (!ok || !check.Finish(error)) {
+      std::fprintf(stderr, "gt4_coregs3_course: %s\n", error.c_str());
+      return 2;
+    }
+    exact = print_check(gt4::hw::coregs3::course_shader_name(shader), check) && exact;
+    if (!check.first_difference.empty()) std::printf("%s\n", check.first_difference.c_str());
+  }
+  return exact ? 0 : 1;
+}
+
 #endif  // GT4_COREGS3_COURSE_GPU
 
 }  // namespace
@@ -779,9 +805,12 @@ int main(int argc, char **argv) {
   if (argc >= 3 && std::strcmp(argv[1], "gpu-random") == 0)
     return command_gpu_random(static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)), option("--device", 0),
                               static_cast<std::uint32_t>(option("--seed", 90)));
+  if (argc >= 3 && std::strcmp(argv[1], "gpu-random-lit") == 0)
+    return command_gpu_random_lit(static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)), option("--device", 0),
+                                  static_cast<std::uint32_t>(option("--seed", 94)));
 #endif
   std::fprintf(stderr, "usage: gt4_coregs3_course compare <tap.gt4tap> <capture.gt4scene> [--list <n>]\n"
                        "       gt4_coregs3_course gpu|gpu-cost <tap.gt4tap> <capture.gt4scene> [--device <n>]\n"
-                       "       gt4_coregs3_course gpu-random <items> [--device <n>] [--seed <n>]\n");
+                       "       gt4_coregs3_course gpu-random|gpu-random-lit <items> [--device <n>] [--seed <n>]\n");
   return 2;
 }

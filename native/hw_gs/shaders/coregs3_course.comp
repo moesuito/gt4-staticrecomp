@@ -2,12 +2,13 @@
 //
 // CoreGS 3.0, course cutover step 2 (TASK-090). Copyright (c) 2026 GT4Recomp contributors.
 //
-// The VU1 program that draws the race track (ITOP dispatch 0x0080, all six output loops), bit for bit. The specification
-// is the CPU reference native/coregs3/coregs3_course_program.cpp, itself equal to the recompiled microcode; each rule
-// here names the reference function or the microcode address it follows. docs/COREGS3-COURSE-CUTOVER.md section 8.
+// The VU1 programs that draw the race track (ITOP dispatch 0x0080) and the cars (the lighting routines below), with all six
+// output loops, bit for bit. The specification is the CPU references native/coregs3/coregs3_course_program.cpp and
+// coregs3_vu1_lighting.cpp, themselves equal to the recompiled microcode; each rule here names the reference function or the
+// microcode address it follows. docs/COREGS3-COURSE-CUTOVER.md sections 8 and 10.
 //
 // One workgroup runs one item (at most 64 vertices, one per invocation) in three phases:
-//   1. transform and project the vertex, and share what the neighbours need;
+//   1. light, transform and project the vertex, and share what the neighbours need;
 //   2. decide whether the triangle that ends at the vertex is drawn (ADC), and write the vertex;
 //   3. inside CoreGS 2.0, leave out what its front end leaves out (kFrontEndCull), then write the indices of the drawn
 //      triangles, packed in their order inside the item, and the item's draw command.
@@ -15,7 +16,7 @@
 //
 // Why the output is exact on any conformant device:
 //   * a VU value is always held as raw bits, so no driver sees a denormal, an infinity or the sign of a zero as a float
-//     it may change; comparisons, conversions and 1/w are integer code;
+//     it may change; comparisons, conversions, divisions and square roots are integer code;
 //   * only `vu_add` and `vu_multiply` use the float unit, for one rounded operation each. Vulkan rounds them correctly;
 //     the execution modes below fix the direction (to nearest even) and keep infinities. A result below the smallest
 //     normal value, where drivers differ, is settled with integers;
@@ -45,15 +46,16 @@ struct Item {
     uint first_vertex;     // of its input and of its output
     uint vertex_count;     // 3..64
     uint constants;        // index into `constants`
-    uint program;          // bits 0..2 the output loop, bit 3 the input is float already (a direct stub)
+    uint program;          // bits 0..2 the output loop, bit 3 the input is float already (a direct stub), bits 4..7 the lighting
     uint strip_start[2];   // one bit per vertex that starts a strip
     uint first_index;      // its (vertex_count - 2) * 3 places in `indices`
     uint xy_offset;        // XYOFFSET in 12.4, x | y << 16, taken from the output position
     uint scissor_x;        // SCISSOR in pixels, inclusive, x0 | x1 << 16
     uint scissor_y;        // y0 | y1 << 16
     uint flags;            // CourseItemFlag
-    uint unused;
+    uint light;            // index into `constants` of its light block, two blocks of eight qwords
 };
+// An item with lighting that reads normals has them after its vertices, two to a record: 3 words each, float.
 struct InputVertex {
     uint position[3];
     uint uv[2];
@@ -279,11 +281,112 @@ uint vu_to_fixed4(uint bits) {
     return negative ? 0u - magnitude : magnitude;
 }
 
+// FTOI0, the low byte: all the GS reads of a colour lane.
+uint vu_to_byte(uint bits) {
+    int exponent = int((bits & kExponent) >> 23) - 127;
+    if (exponent < 0) return 0u;
+    bool negative = (bits & kSign) != 0u;
+    if (exponent >= 31) return negative ? 0u : 0xFFu;
+    uint mantissa = (bits & kMantissa) | kHidden;
+    uint magnitude = exponent > 23 ? mantissa << (exponent - 23) : mantissa >> (23 - exponent);
+    return (negative ? 0u - magnitude : magnitude) & 0xFFu;
+}
+
+// divide(), DIV: a / b cut toward zero.
+uint vu_divide(uint a, uint b) {
+    uint sign = (a ^ b) & kSign;
+    int exponent_a = int((a & kExponent) >> 23), exponent_b = int((b & kExponent) >> 23);
+    if (exponent_b == 0) return sign | kLargest;
+    if (exponent_a == 0) return sign;
+    uint divisor = (b & kMantissa) | kHidden, remainder = (a & kMantissa) | kHidden;
+    int exponent = exponent_a - exponent_b + 127;
+    if (remainder < divisor) {
+        remainder <<= 1;
+        exponent -= 1;
+    }
+    // One bit before the point, then 23 in digits of 8, 8 and 7; the remainder is below 2^24.
+    uint quotient = 1u;
+    remainder -= divisor;
+    for (int digit = 0; digit < 3; ++digit) {
+        int bits = digit == 2 ? 7 : 8;
+        remainder <<= bits;
+        quotient = (quotient << bits) | (remainder / divisor);
+        remainder %= divisor;
+    }
+    if (exponent <= 0) return sign;
+    if (exponent >= 255) return sign | kLargest;
+    return sign | (uint(exponent) << 23) | (quotient & kMantissa);
+}
+
+// The square root of a whole number of 48 bits, cut, and what is left: one bit of the root per step.
+uint integer_root(uint high, uint low, out uint rest) {
+    uint root = 0u;
+    rest = 0u;
+    for (int bit = 46; bit >= 0; bit -= 2) {
+        uint pair = (bit >= 32 ? high >> (bit - 32) : low >> bit) & 3u;
+        rest = (rest << 2) | pair;
+        uint trial = (root << 2) | 1u;
+        root <<= 1;
+        if (rest >= trial) {
+            rest -= trial;
+            root |= 1u;
+        }
+    }
+    return root;
+}
+
+// reciprocal_length(), ERLENG: 1 / sqrt(square) with both steps rounded to nearest, as the host does them. `square` is positive;
+// the reader refuses items where x^2 + y^2 + z^2 could leave the normal range on the way.
+uint reciprocal_length(uint square) {
+    if (square == 0u) return 0x7F7FC99Eu;  // 3.4e38, the donor's answer for no length
+    int exponent = int(square >> 23) - 127;
+    uint mantissa = (square & kMantissa) | kHidden;
+    bool odd = (exponent & 1) != 0;
+    uint rest;
+    uint root = integer_root(mantissa >> (odd ? 8 : 9), mantissa << (odd ? 24 : 23), rest);
+    if (rest > root) root += 1u;
+    int root_exponent = (odd ? exponent - 1 : exponent) / 2;
+    if (root == kHidden) return uint(127 - root_exponent) << 23;
+    // 2^47 / root, rounded; a tie is impossible.
+    uint quotient = kSign / root, remainder = kSign % root;
+    for (int digit = 0; digit < 2; ++digit) {
+        remainder <<= 8;
+        quotient = (quotient << 8) | (remainder / root);
+        remainder %= root;
+    }
+    if (2u * remainder > root) quotient += 1u;
+    return (uint(126 - root_exponent) << 23) + (quotient - kHidden);
+}
+
+// reciprocal_root(), RSQRT: 2^scale / sqrt(square), cut toward zero, through the square root of 2^70 / mantissa or 2^71 / mantissa.
+uint reciprocal_root(uint square, int scale) {
+    if ((square & kExponent) == 0u) return kLargest;
+    int exponent = int((square & kExponent) >> 23) - 127;
+    uint mantissa = (square & kMantissa) | kHidden;
+    bool odd = (exponent & 1) != 0;
+    if (mantissa == kHidden && !odd) return uint(127 + scale - exponent / 2) << 23;
+    uint first = odd ? 0x40000000u : 0x80000000u;
+    uint low = first / mantissa, high = 0u, remainder = first % mantissa;
+    for (int digit = 0; digit < 5; ++digit) {
+        remainder <<= 8;
+        high = (high << 8) | (low >> 24);
+        low = (low << 8) | (remainder / mantissa);
+        remainder %= mantissa;
+    }
+    uint rest;
+    uint root = integer_root(high, low, rest);
+    int half_exponent = odd ? (-exponent - 1) / 2 : -exponent / 2 - 1;
+    return (uint(127 + scale + half_exponent) << 23) | (root & kMantissa);
+}
+
 // ---- The program ---------------------------------------------------------------------------------------------------
 
 // CourseOutput.
 const uint kKeepPositive = 1u, kKeepNegative = 2u, kClipTwoSided = 3u, kClipKeepPositive = 4u, kClipKeepNegative = 5u;
 const uint kFloatInput = 8u;
+// ItemLighting, the routines that run here.
+const uint kNinePow4 = 1u, kNinePow8 = 2u, kNinePow16 = 3u, kSixteenPow4 = 4u, kSixteenPow8 = 5u, kSixteenPow16 = 6u, kNineLinear = 7u;
+const uint kBody = 10u, kBodyCube = 11u;
 // CourseItemFlag.
 const uint kFrontEndCull = 1u, kCullUncovered = 2u, kTriangleList = 4u;
 // CourseCull.
@@ -336,6 +439,97 @@ bool front_end_draws(Item item, uint vertex) {
     return all(lessThanEqual(max(first, low_scissor), min(last, high_scissor)));
 }
 
+// ---- Lighting (coregs3_vu1_lighting.cpp), before the output loop ----------------------------------------------------
+
+// Qword `i` of the item's light block, TOP+0xC9+i.
+uvec4 light_qword(uint light, uint i) {
+    Constants block = constants[light + (i >> 3)];
+    uint at = i & 7u;
+    return vu_normal(at < 4u ? block.column[at] : at == 4u ? block.scale : at == 5u ? block.offset : at == 6u ? block.limit : block.guard);
+}
+uvec4 input_normal(Item item, uint vertex) {
+    InputVertex pair = input_vertices[item.first_vertex + item.vertex_count + (vertex >> 1)];
+    uvec3 lanes = (vertex & 1u) == 0u ? uvec3(pair.position[0], pair.position[1], pair.position[2]) : uvec3(pair.uv[0], pair.uv[1], pair.rgba);
+    return uvec4(vu_normal(lanes.xyzz).xyz, 0u);
+}
+uvec4 not_negative(uvec4 v) { return mix(uvec4(0u), v, greaterThanEqual(vu_order(v), ivec4(0))); }
+uvec4 at_most(uvec4 v, uvec4 limit) { return mix(limit, v, lessThanEqual(vu_order(v), vu_order(limit))); }
+uvec4 combine(uvec4 a0, uvec4 a1, uvec4 a2, uvec4 v) {
+    return vu_add(vu_add(vu_multiply(a0, v.xxxx), vu_multiply(a1, v.yyyy)), vu_multiply(a2, v.zzzz));
+}
+uvec4 raised(uvec4 v, uint squarings) {
+    for (; squarings != 0u; --squarings) v = vu_multiply(v, v);
+    return v;
+}
+// Four colours from qword `first` on, each times one lane of `strength`, added in order.
+uvec4 add_terms(uint light, uint first, uvec4 strength, uvec4 sum) {
+    sum = vu_add(sum, vu_multiply(light_qword(light, first), strength.xxxx));
+    sum = vu_add(sum, vu_multiply(light_qword(light, first + 1u), strength.yyyy));
+    sum = vu_add(sum, vu_multiply(light_qword(light, first + 2u), strength.zzzz));
+    return vu_add(sum, vu_multiply(light_qword(light, first + 3u), strength.wwww));
+}
+uint pack_colour(uvec4 v) { return vu_to_byte(v.x) | vu_to_byte(v.y) << 8 | vu_to_byte(v.z) << 16 | vu_to_byte(v.w) << 24; }
+
+// light_nine() and light_sixteen(): the colour alone.
+uint light_directions(Item item, uint lighting, uint vertex) {
+    uint light = item.light;
+    uvec4 n = input_normal(item, vertex);
+    uvec4 m0 = light_qword(light, 0u), m1 = light_qword(light, 1u), m2 = light_qword(light, 2u);
+    uvec4 strength = not_negative(combine(m0, m1, m2, n));
+    uvec4 sum = light_qword(light, 3u);
+    if (lighting >= kSixteenPow4 && lighting <= kSixteenPow16) {
+        sum = add_terms(light, 4u, strength, sum);
+        uvec4 second = not_negative(combine(light_qword(light, 8u), light_qword(light, 9u), light_qword(light, 10u), n));
+        sum = add_terms(light, 11u, raised(second, lighting - kSixteenPow4 + 2u), sum);
+        return pack_colour(at_most(not_negative(sum), light_qword(light, 15u)));
+    }
+    if (lighting == kNinePow8) {  // 0x0310, 0x0368: the accumulator still holds the next vertex's product
+        uvec4 next = input_normal(item, vertex + 1u);
+        sum = vu_add(vu_add(vu_multiply(m0, next.xxxx), vu_multiply(m1, next.yyyy)), sum);
+    }
+    uvec4 power = raised(strength, lighting == kNineLinear ? 0u : lighting + 1u);
+    sum = add_terms(light, 4u, uvec4(strength.xy, power.zw), sum);
+    return pack_colour(at_most(not_negative(sum), light_qword(light, 8u)));
+}
+
+// light_body() and light_body_cube(): the colour, and the coordinate on the environment map in `uv`.
+uint light_body(Item item, uint lighting, uint vertex, uvec4 position, uint rgba, out uvec2 uv) {
+    uint light = item.light;
+    uvec4 n = input_normal(item, vertex);
+    uvec4 k0 = light_qword(light, 0u), k1 = light_qword(light, 1u), k2 = light_qword(light, 2u), k3 = light_qword(light, 3u);
+    uvec4 d = vu_subtract(position, k3);
+    uvec4 product = vu_multiply(d, n), square = vu_multiply(d, d);
+    uint along = vu_add(vu_add(product.x, product.y), product.z);
+    uint over_length = reciprocal_length(vu_add(vu_add(square.x, square.y), square.z));
+    uvec4 back = vu_multiply(n, uvec4(along));
+    uvec4 v = combine(k0, k1, k2, vu_subtract(vu_subtract(d, back), back));
+    uint facing = vu_multiply(uvec4(vu_order(uvec4(along)).x <= 0 ? along : 0u), uvec4(over_length)).x;
+    uvec4 colour = uvec4(rgba & 0xFFu, (rgba >> 8) & 0xFFu, (rgba >> 16) & 0xFFu, rgba >> 24);
+    colour = uvec4(vu_from_integer(colour.x, 0), vu_from_integer(colour.y, 0), vu_from_integer(colour.z, 0), vu_from_integer(colour.w, 0));
+    colour = vu_multiply(colour, vu_add(light_qword(light, 4u), vu_multiply(light_qword(light, 5u), uvec4(facing))));
+
+    const uint kHalf = 0x3F000000u, kOne = 0x3F800000u;
+    if (lighting == kBody) {  // 0x1130..0x1240: a sphere map
+        uvec4 w = vu_multiply(v, uvec4(over_length));
+        w.z = vu_add(w.z, kOne);
+        uvec4 squares = vu_multiply(w, w);
+        uint q = reciprocal_root(vu_add(vu_add(squares.x, squares.y), squares.z), -1);
+        uvec4 scaled = vu_multiply(w, uvec4(q));
+        uv = vu_add(uvec4(scaled.x, kHalf, 0u, 0u), uvec4(kHalf, scaled.y ^ kSign, 0u, 0u)).xy;
+    } else {  // 0x1388..0x1460: the four sides of a cube map
+        bool below = (vu_subtract(v.xxxx, v.zzzz).x & kSign) != 0u, left = (vu_add(v.x, v.z) & kSign) != 0u;
+        uint side = below ? (left ? 0x40800000u : 0x40000000u) : (left ? 0x40C00000u : 0u);  // 4, 2, 6, 0
+        bool along_x = below == left;
+        uint a = along_x ? vu_add(0u, v.z) : vu_add(0u, v.x ^ kSign), b = vu_add(0u, along_x ? v.x : v.z);
+        uint y = vu_multiply(uvec4(over_length), v.yyyy).x;
+        uint s = vu_add(vu_add(0u, side), vu_divide(a, b));
+        uint t = vu_add(vu_multiply(vu_multiply(uvec4(y), uvec4(y)), uvec4(y)).x, vu_add(y, y));
+        uvec4 scale = vu_add(uvec4(0u), uvec4(k0.w, k2.w, 0u, 0u)), offset = vu_add(uvec4(0u), uvec4(k1.w, k3.w, 0u, 0u));
+        uv = vu_add(offset, vu_multiply(scale, uvec4(s, t, 0u, 0u))).xy;
+    }
+    return pack_colour(colour);
+}
+
 // Bits of the two-word vertex masks.
 uint bits_below(uint word, uint vertex) {  // the mask of the vertices before `vertex` in word 0 or 1
     uint base = word * 32u;
@@ -370,6 +564,11 @@ void main() {
             uv = uvec2(vu_from_integer(uv.x, 12), vu_from_integer(uv.y, 12));
         }
         position = vu_normal(position);
+        uint lighting = (item.program >> 4) & 15u;
+        [[branch]] if (lighting != 0u) {
+            if (lighting == kBody || lighting == kBodyCube) source.rgba = light_body(item, lighting, vertex, position, source.rgba, uv);
+            else source.rgba = light_directions(item, lighting, vertex);
+        }
         uv = vu_normal(uv.xyxy).xy;
 
         // 0x2308..0x2320: ((c0 * x + c1 * y) + c2 * z) + c3, every step rounded.

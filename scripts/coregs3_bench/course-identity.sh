@@ -1,15 +1,17 @@
 #!/bin/bash
-# TASK-090 course cutover, step 3: the track drawn by the graphics card against the normal run, on one scene.
+# TASK-090 course cutover, steps 3 and 4: the track and the cars drawn by the graphics card against the normal run, on one scene.
 #
-#   course-identity.sh <scene> <exe> [ENV=VAL ... for the second run]
+#   course-identity.sh <scene> <exe> [ENV=VAL ... for the other runs]
 #
 # scene: night (Hong Kong Reverse), arcade (menus, showroom, race start), licence (the licence replay); with a Spec II exe also
-# spec2-night (C.S. Route 5), spec2-george (George V Paris, from the menus) and george-lap (the recorded lap of George V). Both runs go at the same time, without a window: `off` with the switch off, `on` with
-# GT4_COREGS3_COURSE=1. Then every dumped frame, the race clock, the simulation digest, the state dump and the cycle count are
-# compared. Exit code 1 on any difference.
+# spec2-night (C.S. Route 5), spec2-george (George V Paris, from the menus) and george-lap (the recorded lap of George V).
+# The runs go at the same time, without a window (the game reads the PC's clock, so cycles only compare between runs that start
+# together): `off` with the switches off, and the others SIDES names: `both` (track and cars), `cars` (alone), `track` (alone).
+# Then every dumped frame, the race clock, the simulation digest, the state dump and the cycle count of each are compared with
+# `off`. Exit code 1 on any difference.
 #
 # env: NAME=<run prefix, default the scale> SCALE=3 EVERY=100 FROM/FRAMES/DUMP_AT=<of the scene>
-#      REUSE_OFF=1 keeps the `off` run of the same NAME (for a second look at the other side with another switch)
+#      SIDES="both cars" (default)  REUSE_OFF=1 keeps the `off` run of the same NAME
 here=$(cd "$(dirname "$0")" && pwd)
 bench=$(cd "$here/../coregs2_bench" && pwd)
 scene=$1; exe=$2; shift 2
@@ -40,12 +42,26 @@ run() {  # <off|on> [ENV=VAL ...]
     george-lap) LAST=$frames bash "$bench/replay-run.sh" george-volta2 "$name-$side" "$exe" "${common[@]}" "$@" ;;
   esac > "$out/exit.txt"
 }
-if [ -z "$REUSE_OFF" ]; then run off & fi
-run on GT4_COREGS3_COURSE=1 "$@" &
+sides=(${SIDES:-both cars})
+if [ -z "$REUSE_OFF" ]; then run off GT4_COREGS3_COURSE=0 GT4_COREGS3_CARS=0 & fi
+for side in "${sides[@]}"; do
+  case $side in
+    both) switches=(GT4_COREGS3_COURSE=1 GT4_COREGS3_CARS=1) ;;
+    cars) switches=(GT4_COREGS3_COURSE=0 GT4_COREGS3_CARS=1) ;;
+    track) switches=(GT4_COREGS3_COURSE=1 GT4_COREGS3_CARS=0) ;;
+    *) echo "unknown side $side"; exit 2 ;;
+  esac
+  run "$side" "${switches[@]}" "$@" &
+done
 wait
-for side in off on; do echo "$side: $(tail -1 "$(folder $side)/exit.txt")"; done
+echo "off: $(tail -1 "$(folder off)/exit.txt")"
 wrong=0
-python "$(cygpath -w "$here/course_identity.py")" "$(cygpath -w "$(folder off)")" "$(cygpath -w "$(folder on)")" || wrong=1
-grep -h "^\[course\]" "$(folder on)/log.txt" | tail -40
-[ $wrong = 0 ] && echo "COURSE-IDENTITY-OK $scene ${scale}x" || echo "COURSE-IDENTITY-WRONG $scene ${scale}x"
+for side in "${sides[@]}"; do
+  echo "-- $side: $(tail -1 "$(folder "$side")/exit.txt")"
+  same=OK
+  python "$(cygpath -w "$here/course_identity.py")" "$(cygpath -w "$(folder off)")" "$(cygpath -w "$(folder "$side")")" || same=WRONG
+  [ $same = OK ] || wrong=1
+  grep -h "^\[course\]" "$(folder "$side")/log.txt" | tail -40
+  echo "COURSE-IDENTITY-$same $scene ${scale}x $side"
+done
 exit $wrong

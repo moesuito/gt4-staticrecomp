@@ -1345,10 +1345,8 @@ CourseExpansion FrontEnd::CourseExpansionNeeded(uint64_t prim) const {
 bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
                           const gt4::coregs3::course::GpuCourseInput* vertices) {
     namespace course = gt4::coregs3::course;
-    if (courseReference_.run == nullptr || record.vertex_count < 3u || record.vertex_count > course::kMaxItemVertices ||
-        parser_.Busy(1)) {
-        return false;
-    }
+    if (courseReference_.run == nullptr || !course::plausible(record) || parser_.Busy(1)) return false;
+    const course::CoursePayload payload = course::payload_after(record, vertices);
     ++courseCounters_.items;
     courseCounters_.vertices += record.vertex_count;
     // As GifParser::ReadTag for a tag with PRE.
@@ -1365,7 +1363,7 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
     parser_.NoteCoursePacket(record.vertex_count);
     counters_.Add(Counter::Vertices, record.vertex_count);
     courseLast_.record = record;
-    std::copy(vertices, vertices + record.vertex_count, courseLast_.vertices.begin());
+    std::memcpy(courseLast_.vertices.data(), vertices, record.bytes() - sizeof record);
     courseLatch_ = kLatchSt | kLatchRgbaq | kLatchFog | kLatchQueue;
     // As Kick does for every vertex: a class or XYOFFSET change ends the batch even when nothing is drawn.
     const auto endBatch = [&] {
@@ -1386,7 +1384,7 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
     const PixelRect rect = scissor.Empty() ? PixelRect{} : IntersectRects(box, scissor);
     course::GpuCourseItem item;
     item.vertex_count = record.vertex_count;
-    item.program = record.output | 8u;  // float input
+    item.program = record.output;  // for the scan below; append_course_record writes the whole item
     item.strip_start = record.strip_start;
     item.xy_offset = static_cast<uint32_t>(offsetX) | static_cast<uint32_t>(offsetY) << 16;
     item.scissor_x = static_cast<uint32_t>(scissor.x0) | static_cast<uint32_t>(scissor.x1) << 16;
@@ -1417,18 +1415,12 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
         batch_.course.scanned = 1;
     }
     course::GpuCourseBatch& data = batch_.course.data;
-    if (data.constants.empty() || !(data.constants.back() == record.constants)) data.constants.push_back(record.constants);
-    item.first_vertex = static_cast<uint32_t>(data.vertices.size());
-    item.constants = static_cast<uint32_t>(data.constants.size() - 1u);
-    item.first_index = data.index_places;
-    data.items.push_back(item);
-    data.index_places += 3u * (record.vertex_count - 2u);
-    data.vertices.insert(data.vertices.end(), vertices, vertices + record.vertex_count);
+    course::append_course_record(data, record, payload, item);
     batch_.course.primsBefore.push_back(static_cast<uint32_t>(batch_.prims.size()));
     batch_.course.rect = UnionRects(batch_.course.rect, rect);
     batch_.drawRect = UnionRects(batch_.drawRect, rect);
     if (batch_.vertices.size() + 3u * data.vertices.size() >= kLimitTriangle || data.items.size() >= CourseItems::kMaxItems ||
-        data.constants.size() >= CourseItems::kMaxConstants) {
+        data.constants.size() + 3u >= CourseItems::kMaxConstants) {
         FlushBatch(FlushReason::Capacity);
     }
     return true;
@@ -1438,7 +1430,8 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
 bool FrontEnd::ExpandCourseRecord(const gt4::coregs3::course::CourseRecord& record,
                                   const gt4::coregs3::course::GpuCourseInput* vertices) {
     std::string error;
-    if (!courseReference_.run(record, vertices, courseResult_, error) || !courseResult_.polygons.empty()) return false;
+    const gt4::coregs3::course::CoursePayload payload = gt4::coregs3::course::payload_after(record, vertices);
+    if (!courseReference_.run(record, payload, courseResult_, error) || !courseResult_.polygons.empty()) return false;
     coursePacket_.clear();
     const uint64_t strip = record.vertex_count;
     coursePacket_.push_back(Qword{strip | 0x8000u | (uint64_t{1} << 46) | (static_cast<uint64_t>(record.prim & 0x7FFu) << 47) |
@@ -1462,7 +1455,7 @@ void FrontEnd::RebuildCourseLatch() {
     courseLatch_ = 0;
     ++courseCounters_.latchesRebuilt;
     std::string error;
-    if (!courseReference_.run(courseLast_.record, courseLast_.vertices.data(), courseResult_, error)) return;
+    if (!courseReference_.run(courseLast_.record, courseLast_.payload(), courseResult_, error)) return;
     const uint64_t st = st_, rgbaq = rgbaq_;
     const uint8_t fog = fog_;
     const size_t count = courseResult_.strip.size();
@@ -1516,13 +1509,8 @@ void FrontEnd::AppendCourseTriangles(const Batch& batch, size_t index, std::vect
     namespace course = gt4::coregs3::course;
     const course::GpuCourseBatch& data = batch.course.data;
     const course::GpuCourseItem& item = data.items[index];
-    course::CourseRecord record;
-    record.constants = data.constants[item.constants];
-    record.vertex_count = item.vertex_count;
-    record.output = item.program & 7u;
-    record.strip_start = item.strip_start;
     std::string error;
-    if (!courseReference_.run(record, &data.vertices[item.first_vertex], courseResult_, error)) return;
+    if (!courseReference_.run(course::record_of(data, item), course::payload_of(data, item), courseResult_, error)) return;
     const course::CourseWindow window = WindowOf(item);
     for (size_t v = 2; v < courseResult_.strip.size(); ++v) {
         const course::CourseVertex* corner = &courseResult_.strip[v - 2];

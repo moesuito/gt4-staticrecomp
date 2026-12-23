@@ -80,7 +80,7 @@ void test_random_items() {
     if (refusal != CourseRefusal::none) continue;
     check(to_clipper == 0, "no item that reaches the clipper is taken");
     CourseResult result;
-    check(run_course_record(read.record, read.vertices.data(), result, error), "the record runs");
+    check(run_course_record(read.record, read.payload(), result, error), "the record runs");
     check(result.strip.size() == expected.strip.size() && result.polygons.empty(), "the record holds the same strip");
     bool equal = true, held = true, drew = false;
     for (std::size_t v = 0; v < expected.strip.size() && equal; ++v) {
@@ -142,6 +142,56 @@ void test_random_items() {
     check(seen[static_cast<std::size_t>(wanted)] != 0, course_refusal_name(wanted));
 }
 
+// The lit reader against the item program run on the memory itself and the output loop on what it leaves.
+void test_lit_items() {
+  std::mt19937 random(909);
+  std::array<std::uint64_t, kItemLightingCount> taken{};
+  std::array<std::uint64_t, kCourseRefusalCount> seen{};
+  for (std::uint32_t n = 0; n < 40000; ++n) {
+    Memory memory(16384);
+    const RandomLitItem item = place_random_lit_item(n, random, memory.data());
+    const Memory before = memory;
+    CourseItemRead lit, unlit;
+    const CourseRefusal refusal = read_lit_item(memory.data(), item.top, item.stub, {}, item.program, lit);
+    check(memory == before, "the lit reader changes nothing");
+    seen[static_cast<std::size_t>(refusal)] += 1;
+    if (refusal != CourseRefusal::none) continue;
+    taken[static_cast<std::size_t>(item.program.lighting)] += 1;
+    run_item_program(item.program, memory.data(), item.top);
+    CourseStub converted = item.stub;
+    converted.dispatches_itop = false;
+    check(read_course_item(memory.data(), item.top, converted, {}, unlit) == CourseRefusal::none, "the same item after its program is taken too");
+    check(unlit.record.box == lit.record.box && unlit.record.draws_nothing == lit.record.draws_nothing, "the same box");
+    CourseResult wanted, got;
+    std::string error;
+    check(run_course_record(unlit.record, unlit.payload(), wanted, error) && run_course_record(lit.record, lit.payload(), got, error), "both records run");
+    bool equal = wanted.strip.size() == got.strip.size();
+    for (std::size_t v = 0; v < wanted.strip.size() && equal; ++v) {
+      const CourseVertex &a = wanted.strip[v], &b = got.strip[v];
+      equal = a.stq == b.stq && a.xyzf == b.xyzf && a.cull == b.cull;
+      for (std::size_t c = 0; c < 4; ++c) equal = equal && (a.rgba[c] & 0xFFu) == (b.rgba[c] & 0xFFu);
+    }
+    check(equal, "the lit record gives the vertices of the program");
+    // Through a batch and back.
+    GpuCourseBatch batch;
+    append_course_record(batch, unlit.record, unlit.payload(), {});
+    append_course_record(batch, lit.record, lit.payload(), {});
+    append_course_record(batch, lit.record, lit.payload(), {});
+    check(batch.items[1].light == batch.items[2].light && batch.items[0].constants == batch.items[2].constants, "a repeated block is kept once");
+    CourseResult again;
+    check(run_course_record(record_of(batch, batch.items[2]), payload_of(batch, batch.items[2]), again, error) && again.strip.size() == got.strip.size(), "the batch holds the record");
+    for (std::size_t v = 0; v < got.strip.size() && v < again.strip.size(); ++v)
+      check(again.strip[v].stq == got.strip[v].stq && again.strip[v].rgba == got.strip[v].rgba && again.strip[v].xyzf == got.strip[v].xyzf, "a vertex of the batch's record");
+  }
+  std::printf("lit items: taken");
+  for (std::size_t i = 0; i < taken.size(); ++i) {
+    if (!lights_on_graphics_card(static_cast<ItemLighting>(i))) continue;
+    std::printf(" %s %llu,", item_lighting_name(static_cast<ItemLighting>(i)), static_cast<unsigned long long>(taken[i]));
+    check(taken[i] > 100, "items of every routine are taken");
+  }
+  std::printf(" refused for their numbers %llu\n", static_cast<unsigned long long>(seen[static_cast<std::size_t>(CourseRefusal::numbers)]));
+}
+
 void test_refusals() {
   std::mt19937 random(1);
   RandomCourseItem item;
@@ -179,6 +229,7 @@ void test_refusals() {
 
 int main() {
   test_random_items();
+  test_lit_items();
   test_refusals();
   std::printf(g_failures == 0 ? "native_coregs3_course_item: all checks passed\n" : "native_coregs3_course_item: %d failures\n", g_failures);
   return g_failures == 0 ? 0 : 1;

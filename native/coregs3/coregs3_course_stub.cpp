@@ -10,8 +10,11 @@
 //   * qword 0x366 of the clip loops: the address of the output packet in lane x (one-sided loops), and in lane y the clipper's
 //     count, which every item starts at zero;
 //   * TPC, though only a VIF MSCNT reads it and GT4 sends none (docs/MTVU-PLAN.md section 2).
-// An item of another program (GT4_COREGS3_CARS=1) runs that program as microcode, the lighting included; the graphics card then takes
-// the place of the output loop alone, with the same rules.
+// An item of another program (GT4_COREGS3_CARS=1) goes one of two ways:
+//   * its program is one the shader has: nothing runs here. What the lighting would leave in VU1 memory, a colour and for the
+//     paint a texture coordinate per vertex, is left as a marker and computed only if a later item reads it (LazyLight);
+//   * any other, or numbers the shader does not get: the program runs as microcode, the lighting included, and the graphics card
+//     takes the place of the output loop alone, with the same rules.
 // Nothing else a course loop writes is read by a program that starts after it: scripts/coregs3_bench/vu1_liveness.py on the
 // microcode, and runs with garbage in everything else (GT4_COREGS3_COURSE_POISON=1).
 #include "coregs3_course_item.hpp"
@@ -20,6 +23,7 @@
 #include "mtvu_runtime.hpp"
 #include "vu_recomp_contract.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -66,7 +70,7 @@ CourseConstants held_constants(const Vu0Regs &r) {
 
 void leave_state(Vu0Regs &r, std::uint8_t *memory, std::uint32_t top, const CourseStub &stub, const CourseItemRead &item) {
   const CourseRecord &record = item.record;
-  if (stub.dispatches_itop) convert_item_in_place(memory, top, item);
+  if (record.lighting == 0 && stub.dispatches_itop) convert_item_in_place(memory, top, item);
   if (record.output >= 3) {
     const std::uint32_t packet = (top + kOutputArea) & 0xFFFFu, count = 0;
     if (record.output >= 4) std::memcpy(memory + kPacketAddress * 16u, &packet, 4);
@@ -90,6 +94,114 @@ std::uint64_t switch_number(const char *name) {
   return value == nullptr ? 0 : std::strtoull(value, nullptr, 10);
 }
 
+// ---- What a skipped lighting routine would leave in VU1 memory -------------------------------------------------------
+
+// The next item of the same half of VU1's double buffer nearly always uploads its own colours and coordinates over the old
+// ones, so the lit values are not computed. Each vertex keeps a marker, which names the item it came from, in the place of its
+// colour (four lanes at 0x80) and of the coordinate the paint's routine writes (two lanes at 0x40). Whoever is about to read a
+// channel settles it first. A marker is a NaN: no unpacked whole number and no finite float has its bits.
+class LazyLight {
+public:
+  static constexpr std::uint32_t kItems = 64;
+
+  // A place for the next item; what is still marked with its last use is computed first.
+  CourseItemRead &next(std::uint8_t *memory) {
+    place_ = (place_ + 1) % kItems;
+    Entry &entry = entries_[place_];
+    if (entry.live) {
+      settle(memory, entry.top + 0x40u, entry.item.record.vertex_count, place_);
+      settle(memory, entry.top + 0x80u, entry.item.record.vertex_count, place_);
+      entry.live = false;
+    }
+    return entry.item;
+  }
+
+  // An item starts at `top`. The game has two places that do not touch, the halves of the double buffer; with any other layout the
+  // channels of one item could lie over other channels of an older one, so nothing stays marked across the change.
+  void enter(std::uint8_t *memory, std::uint32_t top) {
+    if (tops_[0] == top || tops_[1] == top) return;
+    if (tops_[0] != kNoTop && tops_[1] == kNoTop && apart(tops_[0], top)) {
+      tops_[1] = top;
+      return;
+    }
+    settle(memory, 0, kVu1Qwords, kItems);
+    tops_ = {top, kNoTop};
+  }
+
+  // Marks the vertices of the item last read into next().
+  void mark(std::uint8_t *memory, std::uint32_t top) {
+    Entry &entry = entries_[place_];
+    entry.top = top;
+    entry.live = any_ = true;
+    const std::uint32_t marker = kMarker | place_, both[4] = {marker, marker, marker, marker};
+    const bool uv = writes_uv(static_cast<ItemLighting>(entry.item.record.lighting));
+    for (std::uint32_t v = 0; v < entry.item.record.vertex_count; ++v) {
+      std::memcpy(at(memory, top + 0x80u + v), both, 16);
+      if (uv) std::memcpy(at(memory, top + 0x40u + v), both, 8);
+    }
+  }
+
+  // Computes what is marked in the first `uvs` qwords from TOP+0x40 and the first `colours` from TOP+0x80.
+  void settle_channels(std::uint8_t *memory, std::uint32_t top, std::uint32_t uvs, std::uint32_t colours) {
+    if (!any_) return;
+    settle(memory, top + 0x40u, uvs, kItems);
+    settle(memory, top + 0x80u, colours, kItems);
+  }
+
+private:
+  static constexpr std::uint32_t kMarker = 0xFFB1D100u, kNoTop = ~0u;
+  struct Entry {
+    CourseItemRead item;
+    std::uint32_t top = 0;
+    bool live = false;
+  };
+
+  static std::uint8_t *at(std::uint8_t *memory, std::uint32_t qword) { return memory + (qword & (kVu1Qwords - 1)) * 16u; }
+  // An item and its output packet take 0x1B3 qwords.
+  static bool apart(std::uint32_t a, std::uint32_t b) { return ((b - a) & (kVu1Qwords - 1)) >= 0x1B3u && ((a - b) & (kVu1Qwords - 1)) >= 0x1B3u; }
+
+  // `only`: the markers of one item, or kItems for every one.
+  void settle(std::uint8_t *memory, std::uint32_t first, std::uint32_t count, std::uint32_t only) {
+    for (std::uint32_t q = first; q < first + count; ++q) {
+      std::uint32_t lane;
+      std::memcpy(&lane, at(memory, q), 4);
+      if ((lane & ~(kItems - 1)) != kMarker || (only != kItems && (lane & (kItems - 1)) != only)) continue;
+      const Entry &entry = entries_[lane & (kItems - 1)];
+      const std::uint32_t offset = (q - entry.top) & (kVu1Qwords - 1), vertex = offset & 0x3Fu;
+      const CoursePayload payload = entry.item.payload();
+      const LitVertex lit = light_record_vertex(entry.item.record, payload, light_block_of(entry.item.record, payload), vertex);
+      if (offset >= 0x80u) std::memcpy(at(memory, q), lit.colour.data(), 16);
+      else std::memcpy(at(memory, q), lit.uv.data(), 8);
+      ++course_worker_counters().settled_values;
+    }
+  }
+
+  std::array<Entry, kItems> entries_{};
+  std::uint32_t place_ = 0;
+  bool any_ = false;
+  std::array<std::uint32_t, 2> tops_{kNoTop, kNoTop};
+};
+LazyLight &lazy_light() {
+  static LazyLight light;  // the VU1 worker's
+  return light;
+}
+
+// What leave_state does for an item whose lighting is skipped too: the conversion in place, then the markers.
+void leave_lit_channels(std::uint8_t *memory, std::uint32_t top, const ItemProgram &program, const CourseItemRead &item) {
+  const std::uint32_t count = item.record.vertex_count;
+  const bool uv = program.conversion == ItemConversion::uv_and_normal || program.conversion == ItemConversion::uv;
+  const auto *normals = reinterpret_cast<const std::uint8_t *>(item.vertices.data() + count);
+  if (program.conversion != ItemConversion::none) {
+    for (std::uint32_t v = 0; v < count; ++v) {
+      std::memcpy(memory + ((top + v) & (kVu1Qwords - 1)) * 16u, item.vertices[v].position.data(), 12);
+      std::uint8_t *second = memory + ((top + 0x40u + v) & (kVu1Qwords - 1)) * 16u;
+      if (uv) std::memcpy(second, item.vertices[v].uv.data(), 8);
+      else std::memcpy(second, normals + 12 * v, 12);  // the routine writes over lanes x and y
+    }
+  }
+  lazy_light().mark(memory, top);
+}
+
 // ---- GT4_COREGS3_COURSE_VERIFY=N and GT4_COREGS3_COURSE_POISON=1 -----------------------------------------------------
 
 struct Snapshot {
@@ -101,7 +213,7 @@ struct Snapshot {
 std::vector<Qword> packet_of(const CourseItemRead &item, std::size_t &polygons, std::string &error) {
   CourseResult result;
   std::vector<Qword> packet(1);
-  if (!run_course_record(item.record, item.vertices.data(), result, error)) return {};
+  if (!run_course_record(item.record, item.payload(), result, error)) return {};
   polygons = result.polygons.size();
   for (const CourseVertex &vertex : result.strip) {
     packet.push_back(vertex.stq);
@@ -142,6 +254,8 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
   const Vu0Regs native = r;
   const std::vector<std::uint8_t> native_memory(memory, memory + kVu1Qwords * 16u);
   const std::uint32_t top = ps2::vu::top();
+  std::vector<std::uint8_t> settled = native_memory;  // with the values the markers stand for
+  lazy_light().settle_channels(settled.data(), top, kMaxItemVertices, kMaxItemVertices);
 
   r = before.registers;
   std::memcpy(memory, before.memory.data(), before.memory.size());
@@ -169,7 +283,7 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
     if (from_output < output_end - (top + kOutputArea) || (q >= kClipSpill && q < kClipSpillEnd)) continue;
     for (std::uint32_t lane = 0; lane < 4; ++lane) {
       std::uint32_t mine, theirs;
-      std::memcpy(&mine, native_memory.data() + q * 16 + lane * 4, 4);
+      std::memcpy(&mine, settled.data() + q * 16 + lane * 4, 4);
       std::memcpy(&theirs, memory + q * 16 + lane * 4, 4);
       if (mine != theirs) report_difference(entry, "memory word", q * 4 + lane, mine, theirs);
     }
@@ -188,7 +302,8 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
       const bool colour = q != 0 && q % 3 == 2, stq = q % 3 == 1;
       for (std::size_t lane = 0; lane < 4; ++lane) {
         if (stq && lane == 3) continue;
-        const std::uint32_t mine = expected[q][lane], theirs = colour ? kicked[lane] & 0xFFu : kicked[lane];
+        // The GS reads eight bits of a colour, and the paint's light does go beyond them.
+        const std::uint32_t read = colour ? 0xFFu : ~0u, mine = expected[q][lane] & read, theirs = kicked[lane] & read;
         if (mine != theirs) report_difference(entry, "GIF word", static_cast<std::uint32_t>(q * 4 + lane), mine, theirs);
       }
     }
@@ -303,24 +418,30 @@ RunStatus run_for_census(std::uint32_t entry, ProgramFunction original, Vu0Regs 
   return RunStatus::Completed;
 }
 
-// Takes one item to the graphics card, or says why not. `entry` and `original` are what the microcode would run.
-CourseRefusal take_item(std::uint32_t entry, ProgramFunction original, const CourseStub &stub, bool kicks_state, Vu0Regs &r, std::uint8_t *memory) {
+// Takes one item to the graphics card, or says why not. `entry` and `original` are what the microcode would run. With `program`
+// the graphics card also does the lighting.
+CourseRefusal take_item(std::uint32_t entry, ProgramFunction original, const CourseStub &stub, const ItemProgram *program, bool kicks_state,
+                        Vu0Regs &r, std::uint8_t *memory) {
   static const std::uint64_t verify_every = switch_number("GT4_COREGS3_COURSE_VERIFY");
   static const bool poison = switch_number("GT4_COREGS3_COURSE_POISON") != 0;
   static std::uint64_t taken = 0;
+  static CourseItemRead unlit;
   if (!course_consumer()) return CourseRefusal::not_ready;
   const std::uint32_t top = ps2::vu::top();
-  CourseItemRead item;
-  const CourseRefusal refusal = read_course_item(memory, top, stub, held_constants(r), item);
+  CourseItemRead &item = program != nullptr ? lazy_light().next(memory) : unlit;
+  const CourseRefusal refusal = program != nullptr ? read_lit_item(memory, top, stub, held_constants(r), *program, item)
+                                                   : read_course_item(memory, top, stub, held_constants(r), item);
   if (refusal == CourseRefusal::fog) note_refused_fog(item.record.constants);
   if (refusal != CourseRefusal::none) return refusal;
 
   const bool checked = poison || (verify_every != 0 && ++taken % verify_every == 0);
   Snapshot before;
   if (checked) {
+    lazy_light().settle_channels(memory, top, kMaxItemVertices, kMaxItemVertices);
     before.registers = r;
     before.memory.assign(memory, memory + kVu1Qwords * 16u);
   }
+  if (program != nullptr) leave_lit_channels(memory, top, *program, item);
   leave_state(r, memory, top, stub, item);
   if (checked) verify(entry, original, before, item, kicks_state, r, memory, poison);
   CourseWorkerCounters &counters = course_worker_counters();
@@ -329,6 +450,10 @@ CourseRefusal take_item(std::uint32_t entry, ProgramFunction original, const Cou
     ++counters.state_packets;
   }
   counters.draws_nothing += item.record.draws_nothing;
+  if (program != nullptr) {
+    ++counters.lit_items;
+    counters.lit_vertices += item.record.vertex_count;
+  }
   gt4::mtvu::worker_course_item(&item, item.bytes());
   return CourseRefusal::none;
 }
@@ -339,26 +464,48 @@ RunStatus run_stub(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, st
   CourseStub stub;
   if (!gt4::mtvu::course_intake() || !decode_course_stub(entry, stub)) return original(r, memory, context);  // off, or off the VU1 worker
   CourseWorkerCounters &counters = course_worker_counters();
-  const bool track = !stub.dispatches_itop || ((ps2::vu::itop() * 8u) & 0x3FFFu) == kTrackProgram;
+  const std::uint32_t top = ps2::vu::top(), itop_program = (ps2::vu::itop() * 8u) & 0x3FFFu;
+  const bool track = !stub.dispatches_itop || itop_program == kTrackProgram;
+  lazy_light().enter(memory, top);
   std::uint16_t tag = 0;
-  std::memcpy(&tag, memory + ((ps2::vu::top() + 0xC0u) & (kVu1Qwords - 1)) * 16u, 2);
+  std::memcpy(&tag, memory + ((top + 0xC0u) & (kVu1Qwords - 1)) * 16u, 2);
+  const std::uint32_t vertices = std::min<std::uint32_t>(tag & 0x7FFFu, kMaxItemVertices);
   const auto count = [&](CourseRefusal refusal) {
     const std::size_t why = static_cast<std::size_t>(refusal);
     (track ? counters.items : counters.car_items)[why] += 1;
     (track ? counters.vertices : counters.car_vertices)[why] += tag & 0x7FFFu;
   };
+  const auto run_microcode = [&] {
+    lazy_light().settle_channels(memory, top, kMaxItemVertices, kMaxItemVertices);
+    return original(r, memory, context);
+  };
   if (!(track ? track_requested() : cars_requested())) {
     count(CourseRefusal::other_program);
-    return original(r, memory, context);
+    return run_microcode();
   }
   if (track) {
-    const CourseRefusal refusal = take_item(entry, original, stub, stub.kicks_state, r, memory);
+    lazy_light().settle_channels(memory, top, vertices, vertices);
+    const CourseRefusal refusal = take_item(entry, original, stub, nullptr, stub.kicks_state, r, memory);
     count(refusal);
-    return refusal == CourseRefusal::none ? RunStatus::Completed : original(r, memory, context);
+    return refusal == CourseRefusal::none ? RunStatus::Completed : run_microcode();
+  }
+
+  static const bool light_in_microcode = [] {  // GT4_COREGS3_CAR_LIGHT=0, to measure what the shader's lighting is worth
+    const char *value = std::getenv("GT4_COREGS3_CAR_LIGHT");
+    return value != nullptr && std::strcmp(value, "0") == 0;
+  }();
+  ItemProgram program;
+  if (!light_in_microcode && decode_item_program(itop_program, program) && lights_on_graphics_card(program.lighting)) {
+    lazy_light().settle_channels(memory, top, vertices, normals_read(program.lighting, vertices));
+    const CourseRefusal refusal = take_item(entry, original, stub, &program, stub.kicks_state, r, memory);
+    if (refusal == CourseRefusal::none) {
+      count(refusal);
+      return RunStatus::Completed;
+    }
   }
 
   // The stub loads the constants, and the program converts and lights the item in place.
-  const RunStatus status = original(r, memory, context);
+  const RunStatus status = run_microcode();
   if (status != RunStatus::Completed) {
     count(CourseRefusal::not_ready);
     return status;
@@ -373,7 +520,7 @@ RunStatus run_stub(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, st
   converted.dispatches_itop = false;
   converted.loads_constants = false;
   ps2::vu::g_chained = -1;
-  const CourseRefusal refusal = take_item(loop, nullptr, converted, stub.kicks_state, r, memory);
+  const CourseRefusal refusal = take_item(loop, nullptr, converted, nullptr, stub.kicks_state, r, memory);
   count(refusal);
   if (refusal != CourseRefusal::none) ps2::vu::g_chained = loop;  // the runtime goes on with the microcode
   return RunStatus::Completed;

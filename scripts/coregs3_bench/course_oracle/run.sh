@@ -22,6 +22,9 @@ wait $PROGRAMS
 "$CXX" "$OUT/programs.o" "$OUT/lighting_oracle.o" "$OUT/lighting.o" -o "$OUT/lighting_oracle.exe"
 "$OUT/oracle.exe" "${1:-5000}" &
 ORACLE=$!
+"$OUT/lighting_oracle.exe" roots &
+ROOTS=$!
 "$OUT/lighting_oracle.exe" "${2:-2000}" > "$OUT/lighting.txt" || { cat "$OUT/lighting.txt"; wait $ORACLE; exit 1; }
 wait $ORACLE
+wait $ROOTS
 cat "$OUT/lighting.txt"

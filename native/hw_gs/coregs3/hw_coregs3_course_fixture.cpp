@@ -128,6 +128,36 @@ void test_device(CourseGpu &gpu, const std::vector<RandomCourseItem> &items) {
   }
 }
 
+// Step 4: items whose lighting the shader does too, routine by routine.
+void test_lighting(CourseGpu &gpu) {
+  for (const CourseShader shader : {CourseShader::float_unit, CourseShader::integer}) {
+    if (shader == CourseShader::float_unit && !gpu.FloatUnitExact()) continue;
+    std::array<std::vector<CourseItemRead>, kItemLightingCount> items;
+    std::mt19937 random(94);
+    std::vector<std::uint8_t> memory(kVu1Qwords * 16u);
+    for (std::uint32_t n = 0; n < 5400; ++n) {
+      const RandomLitItem made = place_random_lit_item(n, random, memory.data());
+      CourseItemRead item;
+      if (read_lit_item(memory.data(), made.top, made.stub, {}, made.program, item) == CourseRefusal::none)
+        items[static_cast<std::size_t>(made.program.lighting)].push_back(item);
+    }
+    std::printf("  %-10s lighting:", gt4::hw::coregs3::course_shader_name(shader));
+    for (std::size_t lighting = 0; lighting < items.size(); ++lighting) {
+      if (!lights_on_graphics_card(static_cast<ItemLighting>(lighting))) continue;
+      CourseCheck run(gpu, shader);
+      std::string error;
+      bool ok = true;
+      for (const CourseItemRead &item : items[lighting]) ok = ok && run.Add(item, error);
+      ok = ok && run.Finish(error);
+      const char *name = item_lighting_name(static_cast<ItemLighting>(lighting));
+      std::printf(" %s %llu of %llu,", name, static_cast<unsigned long long>(run.fields.exact_items), static_cast<unsigned long long>(run.fields.items));
+      check(ok, error);
+      check(run.fields.exact() && run.fields.items > 50, std::string(name) + ": " + run.first_difference);
+    }
+    std::printf(" items equal\n");
+  }
+}
+
 // Step 3: with kFrontEndCull the index lists hold the triangles CoreGS 2.0's front end would keep (front_end_draws, which
 // hw_coregs3_course_front_end compares with the front end itself), and the places after them have no area.
 void test_front_end_cull(CourseGpu &gpu, const std::vector<RandomCourseItem> &items) {
@@ -228,6 +258,7 @@ int main() {
     if (device == 0) test_comparison(gpu, items);
     test_device(gpu, items);
     test_front_end_cull(gpu, items);
+    test_lighting(gpu);
   }
   std::printf(g_failures == 0 ? "hw_coregs3_course_gpu: all checks passed\n" : "hw_coregs3_course_gpu: %d failures\n", g_failures);
   return g_failures == 0 ? 0 : 1;

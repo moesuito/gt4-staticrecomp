@@ -25,8 +25,8 @@ namespace hwgs::core2 {
 class CourseStage {
 public:
   // Per recording. A race frame has about 1,300 items and 64,000 vertices, over several recordings.
-  static constexpr std::uint32_t kItems = 4096, kVertices = 32768, kConstants = 2048;
-  static constexpr std::uint32_t kTriangleVertices = 3 * kVertices;  // three whole vertices per triangle (kTriangleList)
+  static constexpr std::uint32_t kItems = 4096, kInputs = 49152, kConstants = 4096;  // inputs: vertices, and normals two to one
+  static constexpr std::uint32_t kTriangleVertices = 3 * 32768;  // three whole vertices per triangle (kTriangleList)
   static constexpr std::uint32_t kBindings = 6;
 
   struct HostBuffer {  // the renderer's make_buffer result
@@ -39,11 +39,12 @@ public:
 
   bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
   bool fits(const gt4::coregs3::course::GpuCourseBatch &batch) const {
-    return items_ + batch.items.size() <= kItems && vertices_ + batch.vertices.size() <= kVertices &&
-           constants_ + batch.constants.size() <= kConstants;
+    return items_ + batch.items.size() <= kItems && vertices_ + batch.vertices.size() <= kInputs &&
+           constants_ + batch.constants.size() <= kConstants && places_ + batch.index_places <= kTriangleVertices;
   }
   bool can_ever_fit(const gt4::coregs3::course::GpuCourseBatch &batch) const {
-    return batch.items.size() <= kItems && batch.vertices.size() <= kVertices && batch.constants.size() <= kConstants;
+    return batch.items.size() <= kItems && batch.vertices.size() <= kInputs && batch.constants.size() <= kConstants &&
+           batch.index_places <= kTriangleVertices;
   }
 
   // `input` is host visible and holds `slots` shares of input_bytes(); `output` is device local with output_bytes() each.
@@ -149,6 +150,7 @@ public:
       gt4::coregs3::course::GpuCourseItem placed = item;
       placed.first_vertex += vertices_;
       placed.constants += constants_;
+      placed.light += constants_;
       placed.first_index += places_;
       std::memcpy(items++, &placed, sizeof placed);
     }
@@ -222,7 +224,7 @@ private:
   using Item = gt4::coregs3::course::GpuCourseItem;
   // Every part is a multiple of 4 KiB, more than any storage buffer offset rule (256 bytes at most).
   static constexpr VkDeviceSize kItemBytes = kItems * sizeof(Item);
-  static constexpr VkDeviceSize kInputBytes = kVertices * sizeof(gt4::coregs3::course::GpuCourseInput);
+  static constexpr VkDeviceSize kInputBytes = kInputs * sizeof(gt4::coregs3::course::GpuCourseInput);
   static constexpr VkDeviceSize kConstantBytes = kConstants * sizeof(gt4::coregs3::course::CourseConstants);
   static constexpr VkDeviceSize kVertexBytes = kTriangleVertices * sizeof(gt4::coregs3::course::GpuCourseVertex);
   static constexpr VkDeviceSize kDrawBytes = kItems * sizeof(gt4::coregs3::course::GpuCourseDraw);

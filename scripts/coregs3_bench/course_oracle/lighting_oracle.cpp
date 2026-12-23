@@ -7,6 +7,7 @@
 #include "vu_recomp_contract.hpp"
 
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,7 +49,62 @@ void interpret(int, std::uint32_t pc) {
 }
 }  // namespace ps2::vu
 
+// The integer square roots of shaders/coregs3_course.comp, on every mantissa and both parities of the exponent, against the host's
+// ERLENG and RSQRT. The shader cuts the exact value; the host rounds a double on the way, so this also shows that no double lands
+// on the wrong side of a single. The twins below follow the shader line by line.
+std::uint32_t integer_root(std::uint32_t high, std::uint32_t low, std::uint32_t &rest) {
+  std::uint32_t root = 0;
+  rest = 0;
+  for (int bit = 46; bit >= 0; bit -= 2) {
+    const std::uint32_t pair = (bit >= 32 ? high >> (bit - 32) : low >> bit) & 3u;
+    rest = (rest << 2) | pair;
+    const std::uint32_t trial = (root << 2) | 1u;
+    root <<= 1;
+    if (rest >= trial) rest -= trial, root |= 1u;
+  }
+  return root;
+}
+std::uint32_t integer_reciprocal_length(std::uint32_t square) {
+  const int exponent = static_cast<int>(square >> 23) - 127;
+  const std::uint32_t mantissa = (square & 0x7FFFFFu) | 0x800000u;
+  const bool odd = (exponent & 1) != 0;
+  std::uint32_t rest;
+  std::uint32_t root = integer_root(mantissa >> (odd ? 8 : 9), mantissa << (odd ? 24 : 23), rest);
+  if (rest > root) root += 1;
+  const int root_exponent = (odd ? exponent - 1 : exponent) / 2;
+  if (root == 0x800000u) return static_cast<std::uint32_t>(127 - root_exponent) << 23;
+  std::uint32_t quotient = 0x80000000u / root, remainder = 0x80000000u % root;
+  for (int digit = 0; digit < 2; ++digit) remainder <<= 8, quotient = (quotient << 8) | (remainder / root), remainder %= root;
+  if (2 * remainder > root) quotient += 1;
+  return (static_cast<std::uint32_t>(126 - root_exponent) << 23) + (quotient - 0x800000u);
+}
+std::uint32_t integer_reciprocal_root(std::uint32_t square) {
+  const int exponent = static_cast<int>(square >> 23) - 127;
+  const std::uint32_t mantissa = (square & 0x7FFFFFu) | 0x800000u;
+  const bool odd = (exponent & 1) != 0;
+  if (mantissa == 0x800000u && !odd) return static_cast<std::uint32_t>(127 - exponent / 2) << 23;
+  const std::uint32_t first = odd ? 0x40000000u : 0x80000000u;
+  std::uint32_t low = first / mantissa, high = 0, remainder = first % mantissa;
+  for (int digit = 0; digit < 5; ++digit) remainder <<= 8, high = (high << 8) | (low >> 24), low = (low << 8) | (remainder / mantissa), remainder %= mantissa;
+  std::uint32_t rest;
+  const std::uint32_t root = integer_root(high, low, rest);
+  return (static_cast<std::uint32_t>(127 + (odd ? (-exponent - 1) / 2 : -exponent / 2 - 1)) << 23) | (root & 0x7FFFFFu);
+}
+int check_roots() {
+  std::uint64_t length = 0, root = 0;
+  for (std::uint32_t exponent = 126; exponent < 128; ++exponent)  // one of each parity; the others only move the exponent
+    for (std::uint32_t mantissa = 0; mantissa < 0x800000u; ++mantissa) {
+      const std::uint32_t square = exponent << 23 | mantissa;
+      const float host = 1.0f / std::sqrt(std::bit_cast<float>(square));  // what reciprocal_length does with the sum of squares
+      length += integer_reciprocal_length(square) != std::bit_cast<std::uint32_t>(host) ? 1 : 0;
+      root += integer_reciprocal_root(square) != reciprocal_root(0x3F800000u, square) ? 1 : 0;
+    }
+  std::printf("square roots, 16777216 values: 1/|v| %llu different, RSQRT %llu different\n", static_cast<unsigned long long>(length), static_cast<unsigned long long>(root));
+  return length + root == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && std::strcmp(argv[1], "roots") == 0) return check_roots();
   const int items = argc > 1 ? std::atoi(argv[1]) : 2000;
   std::mt19937 random(904);
   const auto between = [&](int low, int high) { return static_cast<int>(random() % static_cast<unsigned>(high - low + 1)) + low; };

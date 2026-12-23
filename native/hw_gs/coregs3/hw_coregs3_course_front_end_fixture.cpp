@@ -66,14 +66,9 @@ public:
 
 private:
     void Expand(const Batch& batch, const course::GpuCourseBatch& data, const course::GpuCourseItem& item) {
-        course::CourseRecord record;
-        record.constants = data.constants[item.constants];
-        record.vertex_count = item.vertex_count;
-        record.output = item.program & 7u;
-        record.strip_start = item.strip_start;
         course::CourseResult result;
         std::string error;
-        check(course::run_course_record(record, &data.vertices[item.first_vertex], result, error), "an item in a batch runs: " + error);
+        check(course::run_course_record(course::record_of(data, item), course::payload_of(data, item), result, error), "an item in a batch runs: " + error);
         course::CourseWindow window;
         window.offset_x = static_cast<int32_t>(item.xy_offset & 0xFFFFu);
         window.offset_y = static_cast<int32_t>(item.xy_offset >> 16);
@@ -130,7 +125,7 @@ void Registers(FrontEnd& front, uint32_t variant, uint32_t psm) {
 std::vector<Qword> PacketOf(const course::CourseItemRead& item) {
     course::CourseResult result;
     std::string error;
-    check(course::run_course_record(item.record, item.vertices.data(), result, error), "the reference runs: " + error);
+    check(course::run_course_record(item.record, item.payload(), result, error), "the reference runs: " + error);
     std::vector<Qword> packet{{item.record.vertex_count | 0x8000ull | 1ull << 46 | static_cast<uint64_t>(item.record.prim) << 47 | 3ull << 60, 0x412u}};
     const auto pack = [](const course::Qword& q) { return Qword{q[0] | static_cast<uint64_t>(q[1]) << 32, q[2] | static_cast<uint64_t>(q[3]) << 32}; };
     for (const course::CourseVertex& v : result.strip) {

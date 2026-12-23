@@ -3,8 +3,28 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 
 namespace gt4::coregs3::course {
+
+std::uint32_t GpuCourseBatch::place_constants(const CourseConstants &item_constants) {
+  if (last_constants == 0 || !(constants[last_constants - 1] == item_constants)) {
+    constants.push_back(item_constants);
+    last_constants = static_cast<std::uint32_t>(constants.size());
+  }
+  return last_constants - 1;
+}
+
+std::uint32_t GpuCourseBatch::place_light(const Qword *light, std::uint32_t qwords) {
+  std::array<CourseConstants, 2> block{};
+  static_assert(sizeof block == 16 * sizeof(Qword));
+  std::memcpy(block.data(), light, qwords * sizeof(Qword));
+  if (last_light == 0 || !(constants[last_light - 1] == block[0]) || !(constants[last_light] == block[1])) {
+    constants.insert(constants.end(), block.begin(), block.end());
+    last_light = static_cast<std::uint32_t>(constants.size()) - 1;
+  }
+  return last_light - 1;
+}
 
 bool GpuCourseBatch::append(const CourseConstants &item_constants, const CourseStub &stub,
                             std::span<const CourseVertexInput> input, std::span<const std::uint32_t> strip_lengths,
@@ -27,10 +47,9 @@ bool GpuCourseBatch::append(const CourseConstants &item_constants, const CourseS
     error = "the strips do not cover the vertices";
     return false;
   }
-  if (constants.empty() || !(constants.back() == item_constants)) constants.push_back(item_constants);
   item.first_vertex = static_cast<std::uint32_t>(vertices.size());
   item.vertex_count = static_cast<std::uint32_t>(input.size());
-  item.constants = static_cast<std::uint32_t>(constants.size() - 1);
+  item.constants = place_constants(item_constants);
   item.program = static_cast<std::uint32_t>(stub.output) | (stub.dispatches_itop ? 0u : 8u);
   item.first_index = index_places;
   item.xy_offset = xy_offset;

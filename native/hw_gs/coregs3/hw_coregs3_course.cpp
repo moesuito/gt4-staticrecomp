@@ -453,6 +453,14 @@ bool CourseCheck::Add(const CourseConstants &constants, const CourseStub &stub, 
   return batch_.items.size() < 4096 || Finish(error);
 }
 
+bool CourseCheck::Add(const CourseItemRead &item, std::string &error) {
+  CourseResult result;
+  if (!run_course_record(item.record, item.payload(), result, error)) return false;
+  append_course_record(batch_, item.record, item.payload(), {});
+  expected_.push_back(std::move(result));
+  return batch_.items.size() < 4096 || Finish(error);
+}
+
 bool CourseCheck::Finish(std::string &error) {
   if (!gpu_.Run(batch_, shader_, output_, error)) return false;
   for (std::size_t i = 0; i < batch_.items.size(); ++i) compare_course_item(batch_, i, output_, expected_[i], fields, first_difference);

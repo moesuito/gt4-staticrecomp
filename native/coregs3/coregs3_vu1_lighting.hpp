@@ -50,6 +50,10 @@ std::uint32_t light_block_qwords(ItemLighting lighting) noexcept;  // read from 
 bool reads_normals(ItemLighting lighting) noexcept;
 bool normals_over_uv(ItemLighting lighting) noexcept;  // at 0x40, else at 0x80
 bool writes_uv(ItemLighting lighting) noexcept;
+// The routines shaders/coregs3_course.comp has. The others either do little per vertex (gain) or are rare; the microcode runs them.
+bool lights_on_graphics_card(ItemLighting lighting) noexcept;
+// How many normals an item of `vertices` vertices needs for that.
+std::uint32_t normals_read(ItemLighting lighting, std::uint32_t vertices) noexcept;
 
 struct ItemProgram {
   ItemConversion conversion = ItemConversion::none;

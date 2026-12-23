@@ -195,6 +195,14 @@ bool reads_normals(ItemLighting lighting) noexcept {
 }
 bool writes_uv(ItemLighting lighting) noexcept { return normals_over_uv(lighting) || lighting == ItemLighting::plane_texture; }
 
+bool lights_on_graphics_card(ItemLighting lighting) noexcept {
+  return lighting != ItemLighting::none && (lighting <= ItemLighting::nine_linear || normals_over_uv(lighting));
+}
+std::uint32_t normals_read(ItemLighting lighting, std::uint32_t vertices) noexcept {
+  if (!lights_on_graphics_card(lighting)) return 0;
+  return lighting == ItemLighting::nine_pow8 ? vertices + 1 : vertices;
+}
+
 bool decode_item_program(std::uint32_t entry, ItemProgram &program) noexcept {
   for (std::size_t i = 0; i < kRoutine.size(); ++i) {
     if (entry > kRoutine[i] || entry + 0x50u < kRoutine[i] || (entry & 0xFu) != (kRoutine[i] & 0xFu)) continue;

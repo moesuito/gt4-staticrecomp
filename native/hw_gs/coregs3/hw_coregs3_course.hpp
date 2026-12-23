@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "coregs3_course_batch.hpp"
+#include "coregs3_course_item.hpp"
 
 namespace gt4::hw::coregs3 {
 
@@ -55,6 +56,8 @@ public:
   bool Add(const gt4::coregs3::course::CourseConstants &constants, const gt4::coregs3::course::CourseStub &stub,
            std::span<const gt4::coregs3::course::CourseVertexInput> vertices, std::span<const std::uint32_t> strips,
            std::uint32_t xy_offset, std::string &error);
+  // An item as the game sends it, lighting included.
+  bool Add(const gt4::coregs3::course::CourseItemRead &item, std::string &error);
   bool Finish(std::string &error);
 
   gt4::coregs3::course::GpuCourseFields fields;

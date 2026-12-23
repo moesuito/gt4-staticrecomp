@@ -6598,8 +6598,7 @@ bool Renderer::CourseItem(const std::uint8_t *bytes, std::size_t byteCount) {
     course::CourseRecord record;
     if (byteCount < sizeof record) return false;
     std::memcpy(&record, bytes, sizeof record);
-    if (record.vertex_count > course::kMaxItemVertices ||
-        byteCount != sizeof record + record.vertex_count * sizeof(course::GpuCourseInput)) {
+    if (!course::plausible(record) || byteCount != record.bytes()) {
         return false;
     }
     // The VU1 output ring keeps every record at 16-byte steps.
