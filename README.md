@@ -9,9 +9,9 @@ No JIT, no emulator window, full speed.
 ![Windows](https://img.shields.io/badge/Windows%20x64-Vulkan-2ea44f?style=for-the-badge)
 ![MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=for-the-badge)
 ![Release](https://img.shields.io/badge/release-1.2.5-2ea44f?style=for-the-badge)
-![Beta](https://img.shields.io/badge/beta-1.3.0--rc14-d29922?style=for-the-badge)
+![Beta](https://img.shields.io/badge/beta-1.3.0--rc17-d29922?style=for-the-badge)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/moesuito)
-[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/kHfGk4qJt)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/7P8b996BDV)
 
 ![Code](https://img.shields.io/badge/code-EE%20%C2%B7%20VU0%20%C2%B7%20VU1%20100%25%20AOT%20%C2%B7%20IOP%20libraries%20native-2ea44f)
 ![GS](https://img.shields.io/badge/GS-CoreGS%202.0%20%2B%20GSdx-1f6feb)
@@ -53,7 +53,7 @@ reproduced in software, and graphics run on **Vulkan**. Nothing generates code w
 | Channel | Version | Renderer | |
 |---|---|---|---|
 | **Stable** | 1.2.5 | GSdx | The latest final release |
-| **Beta** | 1.3.0-rc14 | **CoreGS 2.0** (default) · GSdx | Release candidate: Spec II, CoreGS 2.0, new launcher |
+| **Beta** | 1.3.0-rc17 | **CoreGS 2.0** (default) · GSdx | Release candidate: Spec II, CoreGS 2.0, new launcher |
 
 Choose the channel in the launcher (Settings > General > Channel). Every piece of work is a numbered task in
 [TASKS.md](TASKS.md), tested in game before it is released.
@@ -63,6 +63,8 @@ Choose the channel in the launcher (Settings > General > Channel). Every piece o
 - **Busy driving views on laptop processors (CoreGS 2.0):** the player's view with the HUD and the rear-view mirror can
   drop below 60 FPS on mid-range laptops (the first license, some city tracks). The cause is known (palette changes split
   the drawing into too many batches) and the fix is planned for the next release candidate.
+- **Logitech G920 and Xbox G923:** some players feel no force feedback in the game. 1.3.0-rc17 starts it another way; it still
+  needs confirmation on the wheel ([#298](https://github.com/moesuito/gt4-staticrecomp/issues/298)).
 - **Photo mode on slower graphics cards (CoreGS 2.0):** frame times can be uneven.
 - **Some AMD Radeon RX 5000/6000 drivers closed the game while CoreGS 2.0 prepared its shaders.** 1.3.0-rc14 guards
   against it; GSdx works on those PCs.
@@ -140,7 +142,7 @@ can be remapped in the launcher (Settings > Controls). The keyboard has a fixed 
 - **Contribute:** read [CONTRIBUTING.md](CONTRIBUTING.md), then pick a task from [TASKS.md](TASKS.md) or an
   [issue](https://github.com/moesuito/gt4-staticrecomp/issues).
 - **Report bugs:** open an issue with the log bundle (Settings > About > Export logs).
-- **Talk with us:** join the [GT4Recomp Discord server](https://discord.gg/kHfGk4qJt).
+- **Talk with us:** join the [GT4Recomp Discord server](https://discord.gg/7P8b996BDV).
 
 ## Credits
 
