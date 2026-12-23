@@ -1,5 +1,18 @@
 # Current Status
 
+## TASK-090: less time on the graphics card, on the RTX only (2026-12-23)
+
+The native path also runs on the Intel UHD Graphics of the notebook, with pictures and simulation identical to the normal run (v2.00, 1x and 2x). A crash at the start
+with a prepared shader cache on that card is fixed.
+
+Two exact switches, off by default, lower the time of the graphics card on the RTX 3060 Laptop at 3x with track and cars on: `GT4_CORE2_HAZARD_RECTS=1` (work waits only for work
+on the same pixels) and `GT4_CORE2_LAZY_CLUT=1` (palette loads nobody reads are never done). Licence replay -14%, showroom about -9%, night race -8%, no measurable processor
+cost, identical in six scenes of both games. **On the Intel card, the stand-in for a weak PC, nothing helps the races** (showroom -3%); why is Unknown.
+
+`GT4_CORE2_ROP_DEPTH=1`, an exact depth test by a real depth attachment, gives up to 7 points more on the RTX but costs 7 to 17% of the GS thread. It stays off, as groundwork for tile-based
+phones. Reading textures through the texture unit (`GT4_CORE2_SAMPLED`) is exact and slower. Details: `docs/COREGS3-COURSE-CUTOVER.md`, section 11. Open: the owner's test, and whether
+the two switches become the default.
+
 ## TASK-090: the cars on the graphics card too, behind a second switch (2026-12-23)
 
 `GT4_COREGS3_CARS=1` (off by default, with or without the track's `GT4_COREGS3_COURSE=1`): the graphics card draws the items of every other VU1

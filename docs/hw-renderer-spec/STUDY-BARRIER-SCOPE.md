@@ -700,3 +700,7 @@ effect. The 480p races are unchanged (they deinterlace nothing).
   the pixels, so its cost is dominated by per-pass and per-barrier work, not by the kernel's arithmetic. The skip removes
   work inside the kernel and should pay in proportion to the decision share there; that share is unmeasured on Adreno.
 - **Skipping an unchanged frame, present, and `GT4_CORE2_POST_AT_SCREEN`** are unchanged from section 6 of step 2b.
+
+## Row R2 implemented (2026-12-23, TASK-090 step 5)
+
+`GT4_CORE2_HAZARD_RECTS=1` (IN-562) and, for the palette loads of R3, `GT4_CORE2_LAZY_CLUT=1` (IN-563). Counts and measurements: `docs/COREGS3-COURSE-CUTOVER.md`, sections 11.3 to 11.6.

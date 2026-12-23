@@ -2433,6 +2433,8 @@ Plan and results of the track: `docs/COREGS3-COURSE-CUTOVER.md`.
   Processor time at 3x, track and cars against off: -22% licence replay, -8% showroom, -15% night race. In the night race the track alone gives the
   same -15%: a polling thread of the NVIDIA driver takes what the cars save, cause Unknown.
 - Next: measure the cars at 60 FPS in a window (owner's word needed), then fewer, larger batches on the GS thread (74% of its ceiling is left).
+- Step 5 done (2026-12-23), awaiting the owner's test: the graphics card's time. RTX at 3x -8 to -14% with two exact switches (`GT4_CORE2_HAZARD_RECTS`,
+  `GT4_CORE2_LAZY_CLUT`), off by default. The native path runs on the Intel card, identical, but nothing lowers its time in the races: open. Section 11 of the plan.
 
 Before, paused (owner, 2026-11-06). Phase 1 work is on branch `task/090-coregs3` at 4c3d3237 (pushed;
 worktree `C:\Antigravity\gt4-wt-090-coregs3`). The plan is `docs/COREGS3-PLAN.md`, and the state is in
@@ -4448,6 +4450,10 @@ games). Next: the owner's G27 test on that build (`docs/WHEEL-NATIVE-DFP.md`).
 **State (2026-12-23): steps 1 to 2c are in 1.3.0-rc18.** The two exact menu savings, `GT4_CORE2_DEINT_FIELD_COMPOSE` and
 `GT4_CORE2_DEINT_SKIP_DECISION`, are on by default (`=0` switches each off); `GT4_CORE2_SELF_COPY_DRAW` stays off. The narrower barriers
 and the render passes of the races remain open. Measurements: journal 2026-12-23.
+
+**Row R2 and part of R3 done (2026-12-23, with TASK-090 step 5), off by default:** `GT4_CORE2_HAZARD_RECTS=1` (hazards by rectangle) and `GT4_CORE2_LAZY_CLUT=1`
+(palette loads nobody reads). RTX 3060 Laptop at 3x: `gpu_busy` -14% in the licence replay, -9% in the showroom, -8% in the night race; Intel UHD at 1x: nothing in the
+races. Leaving out every such barrier (wrong pictures) gives -17% in the licence replay, so little is left there. Open: the default, R4 to R7, a phone.
 
 **Why.** CoreGS issues about 660-680 FULL barriers (all commands to all commands) per VBlank on the desktop (George V, Hong
 Kong). On the S23's Adreno 740 (tile-based), the Nordschleife race costs about 11.5 ms of GPU time per VBlank at both 1x and

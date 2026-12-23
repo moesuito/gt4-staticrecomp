@@ -1,6 +1,6 @@
 # The track and the cars drawn by the graphics card, inside CoreGS 2.0's frame (TASK-090, plan of 2026-12-23)
 
-Status: the track (sections 7, 8 and 9) and the cars (section 10) are done. The game has the track on the graphics card behind
+Status: the track (sections 7, 8 and 9) and the cars (section 10) are done; section 11 is about the time of the graphics card. The game has the track on the graphics card behind
 `GT4_COREGS3_COURSE=1` and every other VU1 program behind `GT4_COREGS3_CARS=1`, both off by default. The plan follows
 [COREGS3-CEILING](COREGS3-CEILING.md) (what can be saved) and narrows [COREGS3-NATIVE-PIPELINE-HANDOFF](COREGS3-NATIVE-PIPELINE-HANDOFF.md)
 to one provable step.
@@ -626,3 +626,156 @@ with track and cars. CPU time per thread in the race window of those runs says w
 - `SCALE=3 scripts/coregs3_bench/course-identity.sh <scene> <exe>` compares `both` and `cars` with `off`; `SIDES` picks others.
 - `SIDES="off track both" scripts/coregs3_bench/course-bench.sh <night|licence|showroom> <exe>`.
 - `scripts/coregs3_bench/vu1_disasm.py <image> <from>-<to>` lists the microcode.
+
+## 11. Step 5: result, the time of the graphics card (2026-12-23)
+
+### 11.1 The native path on the Intel card
+
+`GT4_HW_ADAPTER="Intel(R) UHD Graphics"` (11th generation, driver 101.7095, with pixel interlock, the attachments of IN-481 on by default).
+
+- **A fault first (C).** With a prepared shader cache and a native switch on, the game could die at the start: 8 of 8 starts with one build, 1 of 8 with
+  the build of step 4, none with the switches off or without a cache. The course's compute pipeline was created on the renderer's thread while the
+  variant worker created pipelines from the cache. One at a time now (`pipelineCreationMutex`): 0 of 20. No player is affected, since the
+  native switches are off. That it is the driver and not our use of it is **High confidence**: Vulkan allows both calls at once, and the RTX never failed.
+- **Pictures and simulation are identical there too (C):** night race, Arcade and licence replay of v2.00 at 1x and 2x (11.7).
+- **Speed, 1x, track and cars on against off:** night race `gpu_busy` 8.93 to 8.67 ms (-3%), process CPU 21.4 to 19.3 ms (-10%), GS thread -4%. On
+  this card the native path does not cost the graphics card anything.
+
+### 11.2 Method
+
+- **Isolated cost.** `GT4_CORE2_GPU_PROFILE_AT=<vblank>,<vblank>,...` with `GT4_CORE2_GPU_PROFILE_ORDER=1`: in those VBlanks every command waits for the one
+  before and is timed alone. `scripts/coregs3_bench/gpu_profile_table.py` adds them up by cause. Nine or ten frames per scene, spread over the scene.
+  What overlaps in a normal frame is counted twice, so the sum is above `gpu_busy`; the shares say where to look, not what a change will give.
+- **What a change gives** is only `gpu_busy` in a `bench` run. Equal runs on the Intel card mostly agree within 2%.
+- **The clock of the RTX.** Without a frame limit the notebook card runs at 1,500 to 1,880 MHz in a race and 1,100 to 1,230 MHz in the showroom, and falls while
+  the PC warms up, so equal runs differed by up to 11%. `course-bench.sh` now logs the clock of every run. `gpu_busy` times that clock brings the four
+  baseline runs of the night race within +-1.8%. Tables give both.
+
+### 11.3 Where the time goes
+
+Track and cars on. ms per VBlank of isolated time (share, commands per VBlank):
+
+| Cause | RTX 3x night | RTX 3x licence | RTX 3x showroom | Intel 1x night | Intel 1x licence | Intel 1x showroom |
+|---|---|---|---|---|---|---|
+| opaque with a Z test | 1.90 (34%, 242) | 1.77 (42%, 234) | 0.82 (18%, 131) | 3.67 (39%, 225) | 3.64 (43%, 182) | 1.87 (22%, 132) |
+| blend (Cs-Cd)As+Cd | 0.80 (14%, 77) | 0.57 (14%, 77) | 0.84 (19%, 95) | 1.63 (17%, 72) | 1.52 (18%, 64) | 2.01 (24%, 99) |
+| memory into targets (patches) | 0.51 (9%, 124) | 0.41 (10%, 88) | 0.85 (19%, 267) | 0.63 (7%, 120) | 0.50 (6%, 87) | 1.15 (14%, 266) |
+| uploads, decode, palettes | 0.58 (10%, 172) | 0.26 (6%, 92) | 0.44 (10%, 127) | 1.03 (11%, 161) | 0.60 (7%, 87) | 1.10 (13%, 127) |
+| full screen, blended | 0.41 (7%, 3) | 0.38 (9%, 4) | 0.87 (19%, 21) | 0.23 (2%, 3) | 0.57 (7%, 4) | 0.69 (8%, 8) |
+| fills and clears | 0.39 (7%, 24) | 0.40 (10%, 15) | 0.34 (8%, 15) | 0.59 (6%, 16) | 0.35 (4%, 10) | 0.34 (4%, 11) |
+| full screen, not blended | 0.37 (7%, 4) | 0.20 (5%, 3) | 0.21 (5%, 4) | 0.55 (6%, 6) | 0.63 (7%, 5) | 0.33 (4%, 7) |
+| other blends | 0.20 (4%, 33) | 0.03 (1%, 6) | 0.02 (1%, 3) | 0.37 (4%, 32) | 0.17 (2%, 16) | 0.53 (6%, 21) |
+| opaque without a Z test | 0.26 (5%, 34) | 0.07 (2%, 5) | 0.05 (1%, 3) | 0.37 (4%, 40) | 0.15 (2%, 7) | 0.10 (1%, 4) |
+| destination alpha test | 0.07 (1%, 14) | 0.01 (0%, 1) | 0.09 (2%, 12) | 0.14 (1%, 12) | 0.04 (0%, 1) | 0.35 (4%, 12) |
+| tone | 0 | 0.11 (3%, 1) | 0 | 0 | 0.19 (2%, 1) | 0 |
+| self copies | 0.09 (2%, 32) | 0.00 (0%, 1) | 0 | 0.15 (2%, 32) | 0.01 (0%, 1) | 0 |
+| total | 5.59 | 4.22 | 4.54 | 9.37 | 8.37 | 8.48 |
+
+Not in the table: the course dispatch, timed on its own, takes 0.16 ms per VBlank on the RTX and 0.72 ms on the Intel card in the night race; and
+composition and presentation, because these runs have no window.
+
+### 11.4 The remedies
+
+Each has a switch of its own, off by default, and acts with the native path or without it.
+
+| Switch | What it does | Aims at |
+|---|---|---|
+| `GT4_CORE2_SAMPLED=2` | textures and palettes are read through the texture unit, four words of a bilinear sample in one access (IN-564) | the shading of every textured batch |
+| `GT4_CORE2_ROP_DEPTH=1` | opaque batches with a depth test go through colour attachments and a real depth attachment (IN-560) | "opaque with a Z test" |
+| `GT4_CORE2_ROP_ADD=1` | the blends that are exact on whole 8-bit values go through attachments (IN-561) | "other blends", and fewer passes |
+| `GT4_CORE2_HAZARD_RECTS=1` | commands wait only for those that touch the same pixels (IN-562, row R2 of TASK-182) | barriers |
+| `GT4_CORE2_LAZY_CLUT=1` | a palette load nobody reads is never recorded (IN-563) | barriers and dispatches |
+
+**Why an exact depth test is possible (C).** GT4 tests depth with GEQUAL on Z24 only (all 15,559 tested batches of the six maps). Z * 2^-32 is exact in a 32-bit float
+for 24 bits. The pixel stage writes the integer Z that the GS compares. Because that is the rasteriser's depth rounded down, `depth_less` holds and the GPU may still
+reject hidden fragments before shading. The GS words are written at the same time, so nothing else in CoreGS 2.0 changes.
+
+**What fixed-function blending cannot do (C).** `(Cs - Cd) As + Cd` is the largest blend (14 to 24% of the time). The GS rounds the sum of both products down; the GPU
+rounds it to nearest. A bias of half a step would correct that, but it has to be taken from the source colour, which the GPU clamps at zero first: for a dark
+source the result is one too high. So it is left alone.
+
+### 11.5 What they give
+
+`course-bench.sh`, kind `bench`, no window, no frame limit, a prepared shader cache per side, sides forwards and then backwards. Track and cars are on in every side.
+`gpu_busy` against the baseline; `+-` is half the distance between equal runs. "By clock" multiplies each run by its logged clock.
+
+| Scene | Baseline | Barriers (`HAZARD_RECTS` + `LAZY_CLUT`) | and the depth attachment |
+|---|---|---|---|
+| RTX 3x licence | 3.30 +-0.02 | 2.84 +-0.00 (**-14.0%**) | 2.71 +-0.03 (-19.4%, own baseline 3.37) |
+| RTX 3x showroom | 4.60 +-0.12 | 4.05 +-0.09 (-12.0%; by clock **-9%**) | 3.70 +-0.02 (-19.6%; by clock -16%) |
+| RTX 3x night race, 4 runs a side | 5.56 +-0.34 | 5.17 +-0.23 (-7.0%; by clock **-8.0% +-0.7%**) | 4.79 +-0.18 (-13.9%; by clock -9.7% +-1.8%) |
+| Intel 1x licence | 6.26 +-0.11 | 6.22 +-0.15 (none) | 6.26 +-0.06 (none, own baseline 6.23) |
+| Intel 1x night race | 8.78 +-0.06 | 8.81 +-0.01 (none) | 8.77 +-0.00 (none) |
+| Intel 1x showroom | 6.84 +-0.03 | 6.61 +-0.01 (**-3.4%**) | 6.56 +-0.01 (-4.1%) |
+
+- **The barriers are the remedy for the RTX.** They cost no processor time that can be measured. In the licence replay `HAZARD_RECTS` alone gives -8.3%.
+- **The depth attachment is not worth it on the RTX.** The GS thread needs 7 to 17% more (24 render passes per VBlank become 108 in the licence replay). In the
+  night race the whole process went from 13.9 to 23.7 ms in all four runs. That the rest is the polling thread of the NVIDIA driver from section 10.7 is a
+  **Hypothesis**: the same jump was also seen in some baseline runs of the licence replay.
+- **Nothing helps the Intel card in the races.** This was the first aim of the step, and it is not reached.
+
+**Ceiling of the barriers.** `GT4_CORE2_CEILING_BARRIERS=1` leaves out every barrier that orders dependent work (wrong pictures). Licence replay: about -17% on the RTX and -5% on
+the Intel card. The two exact switches already reach most of the first.
+
+### 11.6 What did not pay
+
+- **Textures through the texture unit.** The expectation was that storage image reads are the slow part of a weak card. It is wrong for these two: fetched one by one,
+  the licence replay is 8% slower on the Intel card, gathered 9.5% slower; on the RTX 1 to 2% slower, inside the noise.
+- **The additions.** Exact, but no gain on top of the first version of the depth attachment in the licence replay: RTX 3.52 to 3.54 ms, Intel 6.26 to 6.38 ms.
+- **The depth attachment on the Intel card.** Timed alone, an opaque batch is 26% cheaper through it (3.42 to 2.53 ms per VBlank, licence replay). `gpu_busy` does not
+  fall. **Why is Unknown**; what overlaps in a real frame hides it, and the passes between attachments and storage writes are new cost.
+- **A wrong result on the way.** The gather first read its coordinates three words too early, and 34 of 35 frames differed. The synthetic test had passed, because no stream in
+  it filtered bilinearly. The test has such a stream now and fails with the fault; the speed above was measured again after the correction.
+
+### 11.7 Gates, on the final build
+
+`course-identity.sh` ran `off`, the two barrier switches, and those with the depth attachment at the same time; the native path is on in the last two. Frames, race clock,
+digest and state dump of every scene are equal to `off`.
+
+| Scene | Frames, each side | RTX 1x | RTX 3x | Intel 1x | Intel 2x |
+|---|---|---|---|---|---|
+| v2.00 night race | 47 | identical | identical | identical | identical |
+| v2.00 Arcade | 92 | identical | identical | identical | identical |
+| v2.00 licence replay | 35 | identical | identical (cycles: below) | identical | identical |
+| Spec II night race | 121 | identical | identical | | |
+| Spec II George V race | 171 | identical | identical | | |
+| Spec II George V, recorded lap | 71 | identical | identical | | |
+
+- **Cycles** are equal in every run but the licence replay at 3x on the RTX, where two of seven gates (one on an earlier build) found 396 cycles less in the run with
+  **everything off**, never in the others of the same gate; everything else was equal, and both repeats on the final build passed. It is the number of
+  sections 9.6 and 10.6. Here it also came inside a group of runs started together, so the PC's time of day (9.6) does not explain it by itself. **Cause Unknown.**
+  In other runs of this step the odd count also came up with switches on.
+- **Every new switch off, against the build of 9ceb63e7, 3x on the RTX:** licence replay and night race identical, cycles included.
+- **Every new switch on at once** (textures and additions too): licence replay identical, RTX at 3x and Intel at 1x.
+- **CTest:** 48 of 48 without a graphics card. On it 46 tests per card, 0 failures at the end. On the first round `hw_core2_rop` failed on the RTX and `hw_core2_self_copy_draw` on
+  the Intel card, both with equal images: the first started before its variants were compiled and now compiles them first, the second needs the path without attachments and now
+  asks for it.
+- **Python:** 831 run, 2 errors, 65 skipped. Both are timeouts of 15 to 20 s, alone too: `test_real_windows_audio_and_input_fixture_if_built`, whose program was built before this step and waits for
+  the real audio device, and `test_native_card_lock_refuses_overlapping_game_process`, which times out with the build of 9ceb63e7 as well. Both passed in step 4, so something
+  in the PC's present state is the likely cause (**Hypothesis**). They have to be run again before a merge.
+- **Validation layer**, licence replay to VBlank 1,500, both cards: one error, `VUID-VkSubpassDependency-srcSubpass-02243`, in the baseline too. The storage pass declares its
+  self-dependency without the by-region flag. Adding the flag would be wrong by itself: batches that sample another target inside the pass wait for other pixels than their own.
+  Those batches need a pass of their own first; not done here. The new passes are clean.
+
+### 11.8 A tile-based phone (Hypothesis)
+
+No phone was run. What the numbers here suggest for an Adreno 740:
+
+- **Barriers.** The two switches record fewer full barriers and dispatches, which drain a tile-based card too. They should help, and are the first to try.
+- **The depth attachment alone would probably hurt.** 108 render passes each load and store the tiles. It pays there only if the blended batches stay in the same pass, reading
+  the frame in the tile (`VK_EXT_rasterization_order_attachment_access`; to be checked on the device). Neither card of this PC has that extension, so it cannot be tested here.
+  With it, the opaque and the blended part of the scene would need no storage writes and no interlock. The exact depth test of this step is the groundwork.
+- **Textures.** The result of 11.6 says nothing about Adreno, whose storage image reads take another path. `GT4_CORE2_SAMPLED` is a cheap test there.
+
+### 11.9 Next
+
+1. Decide whether `GT4_CORE2_HAZARD_RECTS` and `GT4_CORE2_LAZY_CLUT` become the default. They are exact and act without the native path as well, but were only measured with it.
+2. The Intel card: find what holds it. The isolated costs do not predict it, so leave whole classes of batches out of a real frame and measure `gpu_busy`.
+3. The phone: the same two switches, then blending in the tile on top of the depth attachment.
+
+### 11.10 Reproduction
+
+- `ctest -R "hw_core2_(rop|hazard_rects|lazy_clut|sampled)"`; `GT4_HW_ADAPTER=<name of the card>` runs the renderer tests on another card.
+- `GT4_HW_ADAPTER="Intel(R) UHD Graphics" SCALE=2 scripts/coregs3_bench/course-identity.sh night <exe>`.
+- `SIDES="both rects" SIDE_RECTS="GT4_COREGS3_COURSE=1 GT4_COREGS3_CARS=1 GT4_CORE2_HAZARD_RECTS=1 GT4_CORE2_LAZY_CLUT=1" CARD=rtx scripts/coregs3_bench/course-bench.sh licence <exe>`.
+- `scripts/coregs3_bench/gpu_profile_table.py <log> ...` for the table of 11.3.

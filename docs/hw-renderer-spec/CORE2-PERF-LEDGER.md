@@ -116,6 +116,8 @@ wall time of the whole emulator.
 | IN-492, IN-498 | Depth and alpha fail before the interlock | HD 620 2x by day 25.65 -> 23.9 ms for the depth test; -7% and more with both | yes | 366 |
 | IN-494, IN-495 | Whole clears, no self copy when no lane changes | HD 620 2x by day 23.7 -> 22.35 ms | yes | 366 |
 | IN-496 | No interlock for large disjoint batches, integrated GPUs | HD 620 2x by day 20.8 -> 20.28 ms; RX 9060 XT +4% at 12x, so off there | yes | 366 |
+| IN-562, IN-563 | Hazards by rectangle; palette loads nobody reads (off by default) | RTX 3060 Laptop at 3x, `gpu_busy`: licence replay 3.30 -> 2.84 ms, showroom -9% and night race -8% by clock; Intel UHD at 1x: races nothing, showroom -3% | yes | - |
+| IN-560, IN-561, IN-564 | Depth attachment, additions by blending, textures through the texture unit (off by default) | Exact. Depth attachment: up to 7 points more on the RTX for 7-17% more GS thread; Intel nothing. Additions: no gain. Texture unit: Intel 8-9.5% slower | yes | - |
 | IN-497 | Small effect targets at 1x, Performance Mode | HD 620 2x night 27.5 -> 25.3 ms; picture changes a little | yes, Performance Mode | 366 |
 | IN-499 | CT16 frames through attachments | HD 620 2x by day 17.99 -> 17.85 ms | yes | 367 |
 | IN-501, IN-502 | No road sheen and no alpha fills, Performance Mode | HD 620 2x by day 18.81 -> 17.93 and 17.88 -> 16.94 ms; the road is darker | yes, Performance Mode | 367 |

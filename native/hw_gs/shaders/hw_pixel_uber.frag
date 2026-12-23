@@ -103,7 +103,11 @@ layout(std140, set = 0, binding = 0) uniform PixelStateBlock {
     // alpha = accumulated coverage; see hw_pixel_core.glsl). 0 for every faithful draw.
     uint split_overlay;
 #if HWR_SAMPLED
-    // TASK-090 step 5: one texel of the images at bindings 3 and 4 as a fraction of their size, for the gathers.
+    // TASK-090 step 5: one texel of the images at bindings 3 and 4 as a fraction of their size, for the gathers. The CPU writes them
+    // after the whole state block of 52 words, of which 49 have a name.
+    uint unnamed_49;
+    uint unnamed_50;
+    uint unnamed_51;
     float texel_step_x;
     float texel_step_y;
     float scaled_step_x;

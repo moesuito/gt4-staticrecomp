@@ -5300,6 +5300,7 @@ cpuref::CaptureWriter Core2SelfCopyDrawCapture() {
 int TestCore2SelfCopyDraw(const gpu::VulkanHandles& handles) {
     int failures = 0;
     const cpuref::CaptureWriter capture = Core2SelfCopyDrawCapture();
+    _putenv_s("GT4_CORE2_ROP", "0");  // the copy is a draw only without the attachments an integrated GPU has by default
     for (uint32_t scale : {1u, 2u, 3u, 12u}) {
         const std::string tag = " at " + std::to_string(scale) + "x";
         failures += CheckCore2Ab(
@@ -5318,6 +5319,7 @@ int TestCore2SelfCopyDraw(const gpu::VulkanHandles& handles) {
             },
             false, scale, "1");
     }
+    _putenv_s("GT4_CORE2_ROP", "");
     std::printf("hw_core2_self_copy_draw: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
@@ -5603,10 +5605,12 @@ int TestCore2Rop(const gpu::VulkanHandles& handles) {
         ropBatches += on.stats.ropBatches;
         return off.stats.ropBatches != 0 ? 1 : 0;
     };
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");  // the path needs its variants: do not race their compilation
     for (uint32_t scale : {1u, 2u}) {
         const std::string tag = "copies at " + std::to_string(scale) + "x";
         failures += CheckCore2Ab(handles, tag.c_str(), Core2CopiesCapture(3), 3, "GT4_CORE2_ROP", scale == 1, ran, false, scale, "1");
     }
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
     std::printf("  batches through colour attachments: %llu\n", static_cast<unsigned long long>(ropBatches));
     if (ropBatches == 0) ++failures;
     std::printf("hw_core2_rop: %d failures\n", failures);
@@ -5735,6 +5739,54 @@ int TestCore2HazardRects(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// Bilinear filtering, the only way to a gather: a random CT32 texture, the same bytes as T8 through a random palette, and a target drawn
+// from the first, each magnified by triangles at fractional coordinates, once with repeating and once with clamped edges.
+cpuref::CaptureWriter Core2BilinearCapture(uint32_t frames) {
+    cpuref::CaptureWriter capture;
+    constexpr uint64_t kA = 0, kTexture = 4, kClut = 8, kTarget = 12;  // pages; A is 128 x 64
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x16, uint32_t y16) { return uint64_t{x16} | (uint64_t{y16} << 16); };
+    auto uv = [](uint32_t u16, uint32_t v16) { return uint64_t{u16} | (uint64_t{v16} << 16); };
+    const uint64_t kFlags = (1u << 4) | (1u << 8), kLinear = (1u << 5) | (1u << 6);  // TME, FST; TEX1: MMAG and MMIN linear
+    capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+    capture.Privileged(0x12000010u, uint64_t{2} << 13);
+    capture.Privileged(0x12000070u, uint64_t{kA * 32} | (uint64_t{2} << 9));
+    capture.Privileged(0x12000080u, (uint64_t{127} << 32) | (uint64_t{63} << 44));
+    auto ad = [&](const std::vector<uint64_t>& words) {
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE}, words));
+    };
+    uint64_t state = 11;
+    auto upload = [&](uint64_t page, uint32_t side) {
+        ad({(page * 32) << 32 | (uint64_t{1} << 48), 0x50, 0, 0x51, uint64_t{side} | (uint64_t{side} << 32), 0x52, 0, 0x53});
+        std::vector<uint64_t> data(side * side / 2);
+        for (uint64_t& word : data) word = state = state * 6364136223846793005ull + 1442695040888963407ull;
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(data.size() / 2), true, false, 0, 2, {}, data));
+    };
+    // TEX0: page, TBW 1, format, 32 x 32, TCC, decal, palette at kClut (CT32, CSM1, loaded).
+    auto tex0 = [](uint64_t page, uint64_t psm) {
+        return page * 32 | (uint64_t{1} << 14) | (psm << 20) | (uint64_t{5} << 26) | (uint64_t{5} << 30) | (uint64_t{1} << 34) |
+               (uint64_t{1} << 35) | (uint64_t{kClut * 32} << 37) | (uint64_t{1} << 61);
+    };
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        upload(kTexture, 32);
+        upload(kClut, 16);
+        ad({(uint64_t{127} << 16) | (uint64_t{63} << 48), 0x40, 0, 0x18, uint64_t{1} << 17, 0x47, uint64_t{1} << 32, 0x4E, 0, 0x14, 0, 0x08,
+            kTarget | (uint64_t{1} << 16), 0x4C, tex0(kTexture, 0), 0x06, 6 | kFlags, 0x00, rgbaq(0x80808080u), 0x01,
+            uv(0, 0), 0x03, xyz(0, 0), 0x05, uv(512, 512), 0x03, xyz(512, 512), 0x05, kA | (uint64_t{2} << 16), 0x4C, kLinear, 0x14});
+        for (uint32_t clamped = 0; clamped < 2; ++clamped) {
+            const uint64_t textures[3] = {tex0(kTexture, 0x00), tex0(kTexture, 0x13), tex0(kTarget, 0x00)};
+            for (uint32_t which = 0; which < 3; ++which) {
+                const uint32_t x = which * 40 * 16, y = clamped * 32 * 16, u = 37 + 11 * frame, v = 53 + 7 * which;
+                ad({clamped * 5u, 0x08, textures[which], 0x06, 3 | kFlags, 0x00, rgbaq(0x80808080u), 0x01,
+                    uv(u, v), 0x03, xyz(x, y), 0x05, uv(u + 541, v + 19), 0x03, xyz(x + 40 * 16, y), 0x05,
+                    uv(u + 23, v + 527), 0x03, xyz(x, y + 32 * 16), 0x05});
+            }
+        }
+        capture.FrameEnd(0);
+    }
+    return capture;
+}
+
 // hw_core2_sampled (TASK-090 step 5): textures and palettes through the texture unit against storage reads: the same images and the same
 // GS memory, word by word, fetched one by one (1) and gathered (2), over streams with memory textures, palettes and drawn targets.
 int TestCore2Sampled(const gpu::VulkanHandles& handles) {
@@ -5747,6 +5799,7 @@ int TestCore2Sampled(const gpu::VulkanHandles& handles) {
             failures += CheckCore2Ab(handles, ("cache stream" + tag).c_str(), CacheFixtureCapture(), kCacheFixtureFrames, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
             failures += CheckCore2Ab(handles, ("palette stream" + tag).c_str(), Core2GpuPaletteCapture(4), 4, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
             failures += CheckCore2Ab(handles, ("copies" + tag).c_str(), Core2CopiesCapture(3), 3, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
+            failures += CheckCore2Ab(handles, ("bilinear" + tag).c_str(), Core2BilinearCapture(3), 3, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
         }
     }
     _putenv_s("GT4_CORE2_SPECIALIZE", "");

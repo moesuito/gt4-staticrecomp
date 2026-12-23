@@ -341,6 +341,7 @@ struct Gpu::Impl {
   bool recycleImages = std::getenv("GT4_CORE2_IMAGE_POOL") == nullptr || std::strcmp(std::getenv("GT4_CORE2_IMAGE_POOL"), "0") != 0;
   std::uint32_t nextSerial = 1;
   bool renderPassOpen = false;
+  bool passByRegion = false;  // TASK-090 step 5: the open pass is depthSyncPass
   bool drewSinceBarrier = false;
 
   Buffer staging, vertices, uniforms, readback;
@@ -2910,6 +2911,7 @@ struct Gpu::Impl {
     begin.framebuffer = framebuffer;
     begin.renderArea = {{0, 0}, {framebufferWidth, framebufferHeight}};
     gt4_hwd_vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    passByRegion = begin.renderPass == depthSyncPass;
     stats.renderPasses++;
     renderPassOpen = true;
     passState = PassState{};
@@ -2968,6 +2970,7 @@ struct Gpu::Impl {
       begin.pClearValues = &clear;
     }
     gt4_hwd_vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    passByRegion = begin.renderPass == depthSyncPass;
     stats.renderPasses++;
     renderPassOpen = true;
     passState = PassState{};
@@ -3201,7 +3204,7 @@ struct Gpu::Impl {
       const bool sameKind = open == nullptr ? draw.ropPass == VK_NULL_HANDLE : draw.rop == open->rop;
       const bool newPass = !passOpen || !sameKind ||
                            (open != nullptr && (draw.ropFramebuffer != open->ropFramebuffer || draw.ropPass != open->ropPass)) ||
-                           (draw.rop && draw.textureFromTarget && drewSinceBarrier);
+                           (draw.ropPass != VK_NULL_HANDLE && draw.textureFromTarget && drewSinceBarrier);
       if (newPass) {
         if (passOpen) {
           end_render_pass(open == nullptr || draw.rop != open->rop
@@ -3251,8 +3254,10 @@ struct Gpu::Impl {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                                1, &barrier, 0, nullptr, 0, nullptr);
+    // The flags must be those of the open pass's self-dependency: depthSyncPass orders the same pixel only (a batch that samples another
+    // target begins that pass again, flush_draws).
+    gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                passByRegion ? VK_DEPENDENCY_BY_REGION_BIT : 0, 1, &barrier, 0, nullptr, 0, nullptr);
     drewSinceBarrier = false;
     mayLowerDepth.clear();
   }
@@ -4749,6 +4754,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   std::memcpy(static_cast<std::uint8_t *>(s.uniforms.mapped) + uniformOffset, state.fields, sizeof state.fields);
 
   static_assert(sizeof state.fields + 4 * sizeof(float) <= kPixelStateBytes);
+  static_assert(gpu::gpufield::Count == 49 && sizeof state.fields == 52 * sizeof(std::uint32_t), "hw_pixel_uber.frag names the words up to texel_step_x");
 
   // Spec 8.8: the texture is the target this batch draws into and the batch samples where it draws. Its sampled
   // rectangle is copied first (after the draws that wrote it) and the batch samples the copy.
