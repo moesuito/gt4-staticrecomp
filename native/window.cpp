@@ -10,6 +10,7 @@
 #include "native_vulkan.hpp"
 #include "ps2/system.hpp"
 #include "perf_probe.hpp"
+#include "fov_adjust.hpp"
 #include "frame_clock.hpp"
 #include "frame_skip.hpp"
 #include "pacing.hpp"
@@ -870,6 +871,12 @@ std::filesystem::path menu_changes_file() {
   return path != nullptr ? std::filesystem::path(path) : std::filesystem::path();
 }
 
+gt4::menu_changes::Changes saved_menu_changes() {
+  std::ifstream file(menu_changes_file(), std::ios::binary);
+  if (!file) return {};
+  return gt4::menu_changes::from_text(std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()));
+}
+
 // A new file put in place whole.
 bool save_menu_changes(const std::string &text) {
   const std::filesystem::path target = menu_changes_file();
@@ -957,6 +964,13 @@ void start_menu(bool with_window = true) {
   controls.remember = [](const std::string &id, const std::string &value) { menu_host->remember(id, value); };
   controls.fullscreen = [] { return fullscreen_state.fullscreen(); };
   controls.set_fullscreen = [](bool on) { set_fullscreen(on); };
+  controls.steering_curve = gt4::controls::steering_curve(active_controls);
+  controls.set_steering_curve = [](gt4::controls::Curve curve) {
+    if (controller) controller->set_steering_curve(curve);
+#ifdef GT4_SECOND_PAD
+    if (second_controller) second_controller->set_steering_curve(curve);
+#endif
+  };
   if (wheel_controller && wheel_controller->enabled()) {
     controls.force_strength = [] { return wheel_controller->force_strength(); };
     controls.set_force_strength = [](double strength) { wheel_controller->set_force_strength(strength); };
@@ -995,8 +1009,7 @@ void start_menu(bool with_window = true) {
   ports.save = save_menu_changes;
   if (!with_window) use_ports_without_window(ports);
   menu_host = std::make_unique<menu::Host>(menu::game_rows(controls), language, std::move(ports));
-  if (std::ifstream earlier(menu_changes_file(), std::ios::binary); earlier)
-    menu_host->keep(gt4::menu_changes::from_text(std::string(std::istreambuf_iterator<char>(earlier), std::istreambuf_iterator<char>())));
+  menu_host->keep(saved_menu_changes());
   gt4::gs_stream::set_after_vsync([] { menu_host->after_frame(); });
   std::fprintf(stderr, "[menu] ready: Select + Start for a second%s\n", menu_key_free ? ", or F1" : " (F1 is bound to the game)");
 }
@@ -1005,9 +1018,22 @@ void stop_menu() {
   gt4::gs_stream::set_after_vsync(nullptr);
   menu_host.reset();
 }
+
+// TASK-221: the zoom set with R3 + D-pad is kept for the next time too, with or without the menu (GSdx).
+void keep_camera_zoom() {
+  const int at_start = gt4::fov_adjust::percent_from_steps(gt4::fov_adjust::parse_zoom(std::getenv(gt4::fov_adjust::kZoomVariable)));
+  if (!gt4::fov_adjust::enabled() || input_player) return;
+  const int now = gt4::fov_adjust::percent_from_steps(gt4::fov_adjust::current_steps());
+  gt4::menu_changes::Changes changes = saved_menu_changes();
+  const auto stored = changes.find(gt4::overlay_menu::kZoomRow);
+  if (std::to_string(now) == (stored != changes.end() ? stored->second : std::to_string(at_start))) return;
+  changes[gt4::overlay_menu::kZoomRow] = std::to_string(now);
+  if (!save_menu_changes(gt4::menu_changes::to_text(changes))) std::fprintf(stderr, "[menu] the camera zoom could not be saved\n");
+}
 #else
 void start_menu(bool = true) {}
 void stop_menu() {}
+void keep_camera_zoom() {}
 #endif
 } // namespace
 
@@ -1086,6 +1112,11 @@ bool open_window(bool fullscreen) {
     std::fprintf(stderr, "[controls] invalid controls file, game not started: %s\n",
                  error.what());
     return false;
+  }
+  // TASK-220: a curve chosen in the menu that the launcher has not stored yet (a direct start, standalone.cpp).
+  if (const char *name = std::getenv("GT4_STEERING_CURVE"); name != nullptr && name[0] != '\0') {
+    if (const auto curve = gt4::controls::curve_from_name(name)) gt4::controls::set_steering_curve(active_controls, *curve);
+    else std::fprintf(stderr, "[controls] GT4_STEERING_CURVE=%s is not a curve, ignored\n", name);
   }
   keyboard_keys = gt4::controls::keyboard_bindings(active_controls);
   // A wheel file the parser refuses never stops the game: the error is logged and the game runs without the wheel.
@@ -1216,6 +1247,7 @@ int run_window(const std::function<int()> &emulate) {
   const auto cleanup = [&]() {
     stop_window_watch();
     stop_menu();
+    keep_camera_zoom();
     input_recorder.finish(input_vblank);
     gt4::achievements::shutdown();
 #ifdef GT4_PERF_PROBE

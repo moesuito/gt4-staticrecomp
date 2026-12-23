@@ -346,26 +346,6 @@ PedalAxisMode parse_pedal_axis_mode(std::string_view text, const std::string &so
            "' (expected inverted, normal, positive, combined_negative, or combined_positive)");
 }
 
-const char *curve_name(Curve curve) {
-  switch (curve) {
-  case Curve::linear:
-    return "linear";
-  case Curve::quadratic:
-    return "quadratic";
-  case Curve::cubic:
-    return "cubic";
-  case Curve::s_curve:
-    return "s_curve";
-  case Curve::smooth_power:
-    return "smooth_power";
-  case Curve::sublinear:
-    return "sublinear";
-  case Curve::logarithmic:
-    return "logarithmic";
-  }
-  return "linear";
-}
-
 SourceRef parse_source_ref(std::string_view text, const std::string &source_name, std::size_t line_no) {
   text = trim(text);
   if (text.empty() || text == "none")

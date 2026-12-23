@@ -619,6 +619,30 @@ void check_environment_selection() {
   std::fprintf(stderr, "PASS: GT4_CONTROLS_FILE selection and refusal\n");
 }
 
+// TASK-220: the curve the menu and GT4_STEERING_CURVE set while the game runs.
+void check_steering_curve() {
+  for (const Curve curve : curves)
+    require(curve_from_name(curve_name(curve)) == curve, "a curve's name is read back");
+  require(curve_from_name("root") == Curve::sublinear && !curve_from_name("steep") && !curve_from_name(""), "short names; others are no curve");
+
+  ControlMap map = parse_text("schema = 1\n[bindings]\nlstick_x = [\"xinput:LX | deadzone=0.2\", \"xinput:RX\"]\n");
+  const ControlMap before = map;
+  require(steering_curve(map) == Curve::linear, "linear unless the file says so");
+  set_steering_curve(map, Curve::cubic);
+  require(steering_curve(map) == Curve::cubic, "the curve that was set");
+  for (const Binding &binding : map.bindings[input_index_of("lstick_x")])
+    require(binding.curve == Curve::cubic, "every axis bound to the left stick");
+  require(map.bindings[input_index_of("lstick_x")][0].deadzone == 0.2, "the dead zone stays");
+  require(map.bindings[input_index_of("rstick_x")][0].curve == Curve::linear, "the right stick stays");
+  Binding half = map.bindings[input_index_of("lstick_x")][1];
+  half.deadzone = 0.0;
+  half.skip_game_deadzone = false;
+  require(read_axis(half, 16384) == 128 + 15 && read_axis(half, 32767) == 255 && read_axis(half, 0) == 128, "half the stick is an eighth of the lock");
+  set_steering_curve(map, Curve::linear);
+  require(same_map(map, before), "and back to what it was");
+  std::fprintf(stderr, "PASS: steering curve\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -641,6 +665,7 @@ int main(int argc, char **argv) {
     check_remaps();
     check_invalid_files();
     check_environment_selection();
+    check_steering_curve();
     return 0;
   } catch (const std::exception &error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

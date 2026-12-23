@@ -4870,6 +4870,7 @@ good and move, in Portuguese and English.
   camera, zoom, full trigger range, wheel force, performance display, fullscreen, language, quit), and saving through the launcher
   or a direct start.
 - 🧪 Waiting for the owner's test: GitHub draft `v1.3.0-rc18` (slice429, both games). With GSdx the menu does not open yet.
+
 ### TASK-219: two-player split screen (PR #303 by Pablo-Ortiz-Lopez, issues #213 and #251; rc18)
 
 🧪 Waiting for the owner's test with two controllers. docs/fork/SPLIT-SCREEN.md. GT4's own two-player mode (Arcade "2P Battle") with a second
@@ -4878,3 +4879,24 @@ the flag the capsule is the slice200 one), and the game window reads a second co
 nor the wheel's (`GT4_SECOND_PAD=0` leaves port 2 empty). Player 1 always comes first; the keyboard stays player 1's.
 Checks: `test_memcard_flush.py` (the overlay adds only `set_connected()` and reverses exactly); in game (2026-12-06), two
 virtual pads each drive their own car in a 2-player race at 60 FPS.
+
+Merged into `release/1.3.0-rc18` (2026-12-22) with two additions: player 2's rumble and buttons stop when the window loses the focus and
+while the game's own menu is open. Capsule `private/slice430-memcard-two-pads-runtime`.
+
+### TASK-220: the steering response, in the launcher and in the game's menu (issue #220, PR #232 by Zensura6427; rc18)
+
+**Why.** Players with a controller find the steering too sharp near the centre. The game already reads a response curve for each stick
+axis from `controls.toml`; nothing let the player choose it for the left stick.
+
+**State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The row "Steering response" (`lstick_curve`) on the Controls
+page, from the curve part of PR #232 (its CSS changes broke every slider and were left out), and in the game's menu, where it acts at
+once on both players' controllers. The menu hands it to the launcher, which writes it to `controls.toml`; a direct start takes it as
+`GT4_STEERING_CURVE`. Linear stays the default. Checks: `controls_fixture`, `native_overlay_menu_host`, `native_standalone`, and the
+launcher's tests.
+
+### TASK-221: the camera zoom is kept (issue #271; rc18)
+
+**State: done on `release/1.3.0-rc18`, waiting for the owner's test.** The zoom of TASK-160 starts at `GT4_CAMERA_ZOOM` (50 to 200
+percent; `camera_zoom` in `game.ini` and the launcher's settings, 100 by default). What the player sets in the menu or with R3 + D-pad
+goes back to the launcher through `game-changes.toml` when the game closes, with either renderer. 100 is 0 steps: the game's own camera,
+bit for bit. Checks: `native_fov_adjust`, `native_overlay_menu_host`, `native_standalone`, the launcher's tests.

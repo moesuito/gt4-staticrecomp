@@ -1,6 +1,7 @@
 // MIT License. Copyright (c) 2026 João Alano and GT4Recomp contributors.
 // TASK-218: the small moving pictures of the menu's card, one per setting, drawn with the scene's own brushes. Each follows the row's
 // value (motion.value eases between the values), so a change is seen as it is made.
+#include "controls.hpp"
 #include "overlay_menu_scene.hpp"
 
 #include <algorithm>
@@ -57,8 +58,8 @@ void Scene::picture(const View::Item &item, const Motion &motion, Language langu
       add(box({x + side * w * 0.33f - 7 * size, y + h * 0.445f, 14 * size, 5 * size}, 2, kRed));
     }
   };
-  // The right stick, its knob pushed by (x, y) in -1..1.
-  const auto stick = [&](float x, float y, float push_x, float push_y, float light) {
+  // A stick, its knob pushed by (x, y) in -1..1.
+  const auto stick = [&](float x, float y, float push_x, float push_y, float light, const char *name = "R") {
     dot(x, y, 52, kDark);
     arc(x, y, 52, 3, 0, 2 * kPi, faded(kWhite, 0.25f));
     const float kx = x + push_x * 22, ky = y + push_y * 22;
@@ -68,7 +69,7 @@ void Scene::picture(const View::Item &item, const Motion &motion, Language langu
     dot(kx, ky, 33, kSteel);
     dot(kx, ky, 26, mix(rgb(0x272D39), kBlue, light));
     arc(kx, ky, 33, 2.5f, 0, 2 * kPi, faded(kWhite, 0.35f));
-    words("R", Face::label, 22, kx, ky, kWhite, Align::centre);
+    words(name, Face::label, 22, kx, ky, kWhite, Align::centre);
   };
   const float all = fade_;
 
@@ -139,6 +140,33 @@ void Scene::picture(const View::Item &item, const Motion &motion, Language langu
         line(x, corner_y, x, corner_y - side_y * 28, 3.5f, faded(kWhite, 0.8f));
       }
     }
+  } else if (item.id == "lstick_curve") {
+    // The stick moves from side to side; the graph shows how much of it the car gets.
+    const auto &curves = gt4::controls::curves;
+    const float at = std::clamp(motion.value, 0.0f, static_cast<float>(curves.size() - 1));
+    const std::size_t from = static_cast<std::size_t>(at), to = std::min(from + 1, curves.size() - 1);
+    const auto answer = [&](float push) {
+      const float first = static_cast<float>(gt4::controls::shape_curve(push, curves[from])), second = static_cast<float>(gt4::controls::shape_curve(push, curves[to]));
+      return first + (second - first) * (at - static_cast<float>(from));
+    };
+    const float push = std::sin(t * 1.3f), amount = std::fabs(push), steer = (push < 0 ? -1.0f : 1.0f) * answer(amount);
+    const float stick_x = area.x + 104, car_x = cx - 16;
+    stick(stick_x, cy, push, 0, amount, "L");
+    chevron(stick_x - 72, cy, 9, 4, false, faded(kLight, 0.35f + 0.65f * std::max(-push, 0.0f)));
+    chevron(stick_x + 72, cy, 9, 4, true, faded(kLight, 0.35f + 0.65f * std::max(push, 0.0f)));
+    for (const float side : {-1.0f, 1.0f}) turned({car_x + side * 24 - 6, cy - 46, 12, 32}, steer * 0.62f, car_x + side * 24, cy - 30, 4, kSilver);
+    car(car_x, cy, 0.84f, kBlue);
+    constexpr float kSide = 168;
+    const float left = area.x + area.w - kSide - 34, bottom = cy + kSide / 2;
+    add(box({left - 12, bottom - kSide - 12, kSide + 24, kSide + 24}, 12, faded(rgb(0x05070C), 0.55f)));
+    line(left, bottom, left + kSide, bottom - kSide, 2, faded(kWhite, 0.16f));  // linear, to compare with
+    constexpr int kPieces = 28;
+    for (int piece = 0; piece < kPieces; ++piece) {
+      const float a = static_cast<float>(piece) / kPieces, b = static_cast<float>(piece + 1) / kPieces;
+      line(left + kSide * a, bottom - kSide * answer(a), left + kSide * b, bottom - kSide * answer(b), 4.5f, a <= amount ? kLight : faded(kLight, 0.35f));
+    }
+    dot(left + kSide * amount, bottom - kSide * answer(amount), 9, kWhite);
+    dot(left + kSide * amount, bottom - kSide * answer(amount), 5.5f, kBlue);
   } else if (item.id == "trigger_full_range") {
     // The same squeeze of the trigger, in the game's 46 levels or in 255.
     const float full = std::clamp(motion.value, 0.0f, 1.0f), squeeze = swing(t, 3.6f);

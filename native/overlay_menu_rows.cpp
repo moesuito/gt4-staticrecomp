@@ -3,7 +3,6 @@
 #include "overlay_menu_rows.hpp"
 
 #include "camera_360.hpp"
-#include "controls.hpp"
 #include "fov_adjust.hpp"
 #include "overlay_surface.hpp"
 #include "trigger_range.hpp"
@@ -55,13 +54,9 @@ Row slider(const char *id, Text label, Text help, int value, int minimum, int ma
 
 }  // namespace
 
-int zoom_percent() {
-  return 100 + static_cast<int>(std::lround(fov_adjust::current_steps() * 100.0 / fov_adjust::kStepsPerUnit));
-}
+int zoom_percent() { return fov_adjust::percent_from_steps(fov_adjust::current_steps()); }
 
-void set_zoom_percent(int percent) {
-  fov_adjust::set_steps(static_cast<std::int32_t>(std::lround((percent - 100) * static_cast<double>(fov_adjust::kStepsPerUnit) / 100.0)));
-}
+void set_zoom_percent(int percent) { fov_adjust::set_steps(fov_adjust::steps_from_percent(percent)); }
 
 std::vector<Row> game_rows(const GameControls &controls) {
   std::vector<Row> rows;
@@ -87,9 +82,12 @@ std::vector<Row> game_rows(const GameControls &controls) {
   }
   if (fov_adjust::enabled()) {
     Row row = slider(kZoomRow, {"Camera zoom", "Zoom da câmera"},
-                     {"More zoom brings the road closer; less shows more of it. Lasts until the game closes.",
-                      "Mais zoom aproxima a pista; menos zoom mostra mais dela. Vale até fechar o jogo."},
-                     zoom_percent(), 50, 200, 5, [](int value) { set_zoom_percent(value); });
+                     {"More zoom brings the road closer; less shows more of it. The same as R3 + D-pad, and kept for the next time.",
+                      "Mais zoom aproxima a pista; menos zoom mostra mais dela. O mesmo que R3 + direcional, e fica salvo para a próxima vez."},
+                     zoom_percent(), 50, 200, 5, [remember](int value) {
+                       set_zoom_percent(value);
+                       remember(kZoomRow, std::to_string(value));
+                     });
     row.value_text = [](int value) {
       char text[16];
       std::snprintf(text, sizeof text, "%d.%02dx", value / 100, value % 100);
@@ -98,6 +96,26 @@ std::vector<Row> game_rows(const GameControls &controls) {
     add(std::move(row));
   }
   heading = {"CONTROLS", "CONTROLES"};
+  {
+    Row row;
+    row.id = kSteeringRow;
+    row.kind = RowKind::choice;
+    row.label = {"Steering response", "Sensibilidade da direção"};
+    row.help = {"How the car answers to the left stick. Linear follows the stick; Quadratic and Cubic are gentler near the centre, for small "
+                "corrections; Sublinear and Logarithmic answer sooner.",
+                "Como o carro responde ao analógico esquerdo. Linear segue o analógico; Quadrática e Cúbica são mais suaves perto do centro, "
+                "para correções pequenas; Sublinear e Logarítmica respondem mais cedo."};
+    row.values = {{"Linear", "Linear"}, {"Quadratic", "Quadrática"}, {"Cubic", "Cúbica"}, {"S-Curve", "Curva S"},
+                  {"Smooth", "Suave"}, {"Sublinear", "Sublinear"}, {"Logarithmic", "Logarítmica"}};  // the order of gt4::controls::curves
+    const auto &curves = gt4::controls::curves;
+    row.value = static_cast<int>(std::find(curves.begin(), curves.end(), controls.steering_curve) - curves.begin());
+    row.apply = [remember, set = controls.set_steering_curve](int value) {
+      const gt4::controls::Curve curve = gt4::controls::curves[static_cast<std::size_t>(value)];
+      set(curve);
+      remember(kSteeringRow, gt4::controls::curve_name(curve));
+    };
+    add(std::move(row));
+  }
   add(toggle("trigger_full_range", {"Full trigger range", "Gatilhos com curso completo"},
                         {"On: throttle and brake follow the trigger in about 255 fine steps. Off: the 46 and 85 steps of the original game.",
                          "Ligado: acelerador e freio seguem o gatilho em cerca de 255 passos finos. Desligado: os 46 e 85 passos do jogo original."},

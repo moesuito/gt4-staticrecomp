@@ -459,7 +459,7 @@ target_compile_options(license_guard_fixture PRIVATE /W4)
 add_test(NAME native_license_guard COMMAND $<TARGET_FILE:license_guard_fixture>)
 # TASK-100 S3: the per-target guest-hook table (v2.00 values and the disabled Spec II default).
 # TASK-097: the standalone start rules (paths from the executable folder, receipt check, defaults, precedence, command line).
-add_executable(standalone_fixture standalone_fixture.cpp standalone.cpp)
+add_executable(standalone_fixture standalone_fixture.cpp standalone.cpp controls.cpp)
 target_compile_options(standalone_fixture PRIVATE /W4)
 target_link_libraries(standalone_fixture PRIVATE gt4_pad_mapping)  # TASK-148: parse_pad_choice for game.ini `pad`
 target_compile_definitions(standalone_fixture PRIVATE GT4_STANDALONE_SAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/standalone_samples")

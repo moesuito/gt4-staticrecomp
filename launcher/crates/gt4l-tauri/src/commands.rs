@@ -342,6 +342,12 @@ pub fn set_setting_of(id: String, value: Value, shared: &Shared) -> Result<(), S
         return change_controls(&mut state, |controls| {
             controls.set_trigger_tuning(trigger, tuning).map_err(|error| error.to_string())
         });
+    } else if id == model::STEERING_CURVE {
+        let name = value.as_str().ok_or_else(|| format!("'{id}' needs a curve name"))?;
+        let curve = model::curve_from_name(name).ok_or_else(|| format!("unknown curve '{name}'"))?;
+        return change_controls(&mut state, |controls| {
+            controls.set_stick_curve(controls_file::Stick::Left, curve).map_err(|error| error.to_string())
+        });
     } else if let Some(stick) = model::stick_setting(&id) {
         let percent = value.as_f64().ok_or_else(|| format!("'{id}' needs a number"))?;
         if !(0.0..=100.0).contains(&percent) {
@@ -1952,6 +1958,46 @@ mod settings_table_probe_tests {
         let state = AppState::load_with(dirs, Pins::embedded().expect("embedded pins"), user, None, root.to_path_buf())
             .expect("state loads");
         Arc::new(Mutex::new(state))
+    }
+
+    /// TASK-220: the steering response goes to controls.toml, from the page and from the game's own menu; a wrong name
+    /// changes nothing. TASK-221: the zoom of the game's menu goes to settings.toml.
+    #[test]
+    fn the_steering_response_and_the_zoom_are_stored() {
+        use controls_file::{Curve, Stick};
+        let root = std::env::temp_dir().join(format!("gt4l-steering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let shared = shared_in(&root);
+        let on_disk = |shared: &Shared| {
+            let path = lock(shared).controls_path();
+            controls_file::load(&path).unwrap().unwrap().stick_curve(Stick::Left)
+        };
+        set_setting_of("lstick_curve".into(), json!("quadratic"), &shared).unwrap();
+        assert_eq!(on_disk(&shared), Curve::Quadratic);
+        assert!(set_setting_of("lstick_curve".into(), json!("steep"), &shared).is_err());
+        assert_eq!(on_disk(&shared), Curve::Quadratic);
+
+        let changes = |text: &str| {
+            let mut state = lock(&shared);
+            let path = gt4l_core::game_changes::path(state.user_dirs.config_dir());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("version = 1\n\n[changes]\n{text}")).unwrap();
+            state.take_game_changes();
+            assert!(!path.exists());
+        };
+        changes("camera_zoom = \"125\"\nlstick_curve = \"cubic\"\n");
+        assert_eq!(on_disk(&shared), Curve::Cubic);
+        assert_eq!(lock(&shared).controls.stick_curve(Stick::Left), Curve::Cubic);
+        assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
+        changes("camera_zoom = \"500\"\nlstick_curve = \"steep\"\n");
+        assert_eq!(on_disk(&shared), Curve::Cubic);
+        assert_eq!(lock(&shared).config.settings.get("camera_zoom"), "125");
+        lock(&shared).controls_locked = true;
+        changes("lstick_curve = \"linear\"\n");
+        assert_eq!(on_disk(&shared), Curve::Cubic, "a file this launcher cannot write stays as it is");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// TASK-114 rc5: with the cards cached, opening the Settings table probes nothing (the old path probed twice).

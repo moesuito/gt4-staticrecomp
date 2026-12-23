@@ -1290,7 +1290,8 @@
       // everyone with a merged or open pull request on GitHub, by GitHub name. Add a key to both locales for a new one.
       var contributorLines = [h("p", { text: GT4.t("about.contributors") })];
       ["about.contributor_kaezzey", "about.contributor_gustavocanepa", "about.contributor_julioheroz",
-        "about.contributor_luanantony"].forEach(function (key) {
+        "about.contributor_luanantony", "about.contributor_pabloortiz", "about.contributor_mrbean56",
+        "about.contributor_zensura6427"].forEach(function (key) {
         contributorLines.push(h("p", { class: "note", text: GT4.t(key) }));
       });
       content.appendChild(h("div", { class: "about-notice about-credits" }, contributorLines));

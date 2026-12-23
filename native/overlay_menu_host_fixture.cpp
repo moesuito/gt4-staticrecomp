@@ -78,6 +78,7 @@ struct Game {
     controls.remember = [this](const std::string &id, const std::string &value) { host->remember(id, value); };
     controls.fullscreen = [] { return false; };
     controls.set_fullscreen = [this](bool on) { event(on ? "fullscreen" : "windowed"); };
+    controls.set_steering_curve = [this](gt4::controls::Curve curve) { event(gt4::controls::curve_name(curve)); };
     controls.force_strength = [] { return 1.0; };
     controls.set_force_strength = [](double) {};
     controls.language = [] { return Language::pt_br; };
@@ -198,6 +199,17 @@ void test_changes() {
   check(gt4::trigger_range::enabled() && gt4::controls::pressure_scale() == gt4::controls::PressureScale::full, "both sides of the full trigger range");
   check(gt4::overlay::performance_display_request().load() == gt4::overlay::kHudFull, "the performance display is asked for");
   check(gt4::menu_changes::from_text(game.saved).at("performance_hud") == "full", "the launcher's word for it");
+
+  Game steered;
+  steered.press((down_to(kSteeringRow) + "rrb").c_str());
+  steered.open();
+  check(steered.has("quadratic") && steered.has("cubic") && gt4::menu_changes::from_text(steered.saved).at("lstick_curve") == "cubic",
+        "the steering response, at once and for the launcher");
+
+  Game zoomed;
+  zoomed.press((down_to(kZoomRow) + "rb").c_str());
+  zoomed.open();
+  check(zoom_percent() == 105 && gt4::menu_changes::from_text(zoomed.saved).at("camera_zoom") == "105", "the zoom is kept for the next time");
 
   for (int percent = 50; percent <= 200; percent += 5) {
     set_zoom_percent(percent);

@@ -2,6 +2,7 @@
 //   - GT4_FOV_ADJUST: unset, empty and 1 are on (the default, owner 2026-11-04), 0 is off, anything else is refused;
 //   - the steps: R3 + up raises, R3 + down lowers, L3 + R3 resets, nothing else moves them; other buttons may be held; the
 //     range stops at 0.5 and 2.0 with no wrap;
+//   - GT4_CAMERA_ZOOM (TASK-221): 50 to 200 percent, unset is 100; the percentages of the menu come back as themselves;
 //   - k: exactly 1.0 at 0 steps, 1 + steps/128 in exact f32;
 //   - the per-target addresses (the v2.00 table; a Spec II build pins the fixture to v2.00).
 #include "fov_adjust.hpp"
@@ -62,6 +63,25 @@ void check_steps() {
   check(steps == kMinSteps, "holding down for long ends at the bottom");
 }
 
+void check_zoom() {
+  check(parse_zoom(nullptr) == 0 && parse_zoom("") == 0 && parse_zoom("100") == 0, "no zoom, and 100%, are the game's own camera");
+  check(parse_zoom("50") == kMinSteps && parse_zoom("200") == kMaxSteps && parse_zoom("150") == 64, "the ends and the middle");
+  for (const char *value : {"49", "201", "1.5", "-100", "+100", " 100", "100%", "zoom", "99999999999999999999"}) {
+    bool refused = false;
+    try {
+      parse_zoom(value);
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    check(refused, "an invalid zoom is refused");
+  }
+  for (int percent = 50; percent <= 200; percent += 5) check(percent_from_steps(steps_from_percent(percent)) == percent, "a step of the menu comes back as itself");
+  for (std::int32_t steps = kMinSteps; steps <= kMaxSteps; ++steps) {
+    const std::int32_t kept = steps_from_percent(percent_from_steps(steps));
+    check(kept - steps <= 1 && steps - kept <= 1, "a zoom set with the pad is kept to one step");
+  }
+}
+
 void check_factor() {
   check(factor_bits(0) == 0x3F800000u, "0 steps is exactly 1.0 (the game's own immediate)");
   check(std::bit_cast<float>(factor_bits(kMaxSteps)) == 2.0f, "the top is 2.0");
@@ -90,6 +110,7 @@ void check_addresses() {
 int main() {
   check_switch();
   check_steps();
+  check_zoom();
   check_factor();
   check_addresses();
   if (failures != 0) {

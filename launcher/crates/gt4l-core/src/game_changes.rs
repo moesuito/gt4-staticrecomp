@@ -19,7 +19,7 @@
 //!
 //! The value forms are the launcher's stored forms (`on`/`off` for toggles, the stored text for choices), not the
 //! environment forms. `wheel_force` is the force feedback strength in percent: it belongs to `wheel.toml`, so it is only
-//! handed back here ([`Merge::wheel_force`]). A TOML boolean is accepted for a toggle only; anything else must be a string.
+//! handed back here ([`Merge::wheel_force`]), as is `lstick_curve` for `controls.toml` ([`Merge::steering_curve`]). A TOML boolean is accepted for a toggle only; anything else must be a string.
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,9 @@ pub const VARIABLE: &str = "GT4_SETTINGS_FEEDBACK";
 /// The id of the force feedback strength, 0 to 200 percent.
 pub const WHEEL_FORCE: &str = "wheel_force";
 
+/// The id of the left stick's response curve, a name of `controls.toml`.
+pub const STEERING_CURVE: &str = "lstick_curve";
+
 /// The only format version this launcher understands.
 pub const VERSION: i64 = 1;
 
@@ -46,6 +49,8 @@ pub struct Merge {
     pub changes: Vec<(String, String)>,
     /// The force feedback strength chosen in the game (1.0 is 100%), for `wheel.toml`.
     pub wheel_force: Option<f64>,
+    /// The steering response chosen in the game, for `controls.toml`; the caller knows the names.
+    pub steering_curve: Option<String>,
     /// Lines for the launcher log: refused ids, refused values, an unreadable or unknown-version file.
     pub warnings: Vec<String>,
 }
@@ -88,6 +93,13 @@ pub fn apply_text(text: &str, settings: &mut Settings) -> Result<Merge, String> 
         if id == WHEEL_FORCE {
             match value.as_str().and_then(|text| text.parse::<u32>().ok()).filter(|percent| *percent <= 200) {
                 Some(percent) => merge.wheel_force = Some(f64::from(percent) / 100.0),
+                None => merge.warnings.push(format!("{FILE_NAME}: '{id}' cannot take the value {value}; ignored")),
+            }
+            continue;
+        }
+        if id == STEERING_CURVE {
+            match value.as_str() {
+                Some(name) => merge.steering_curve = Some(name.to_string()),
                 None => merge.warnings.push(format!("{FILE_NAME}: '{id}' cannot take the value {value}; ignored")),
             }
             continue;
@@ -225,11 +237,13 @@ mod tests {
         // The exact text native/menu_changes.hpp writes.
         let (merge, settings) = apply(
             "# Written by the game's own menu; the launcher merges it into its settings and deletes it.\nversion = 1\n\n[changes]\n\
-             camera_360 = \"off\"\nfullscreen = \"off\"\nperformance_hud = \"fps\"\ntrigger_full_range = \"on\"\nwheel_force = \"120\"\n",
+             camera_360 = \"off\"\ncamera_zoom = \"85\"\nlstick_curve = \"cubic\"\nfullscreen = \"off\"\nperformance_hud = \"fps\"\ntrigger_full_range = \"on\"\nwheel_force = \"120\"\n",
         );
         assert!(merge.warnings.is_empty(), "{:?}", merge.warnings);
-        assert_eq!(merge.changes.len(), 4);
+        assert_eq!(merge.changes.len(), 5);
         assert_eq!(settings.get("camera_360"), "off");
+        assert_eq!(settings.get("camera_zoom"), "85");
+        assert_eq!(merge.steering_curve.as_deref(), Some("cubic"));
         assert_eq!(settings.get("performance_hud"), "fps");
         assert_eq!(settings.get("trigger_full_range"), "on");
         assert_eq!(merge.wheel_force, Some(1.2));

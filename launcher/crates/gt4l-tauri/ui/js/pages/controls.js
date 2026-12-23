@@ -12,7 +12,8 @@
  *   assign_binding({control, source, swap}) -> the get_controls view plus {swapped_with, unchanged}
  *   reset_binding({control})                -> one button back to its default
  *   reset_all_bindings()                    -> the get_controls view, everything back to defaults
- *   set_setting({id, value})                -> analog rows: l2_deadzone, l2_curve, r2_*, lstick_deadzone, rstick_deadzone
+ *   set_setting({id, value})                -> analog rows: l2_deadzone, l2_curve, r2_*, lstick_deadzone, lstick_curve, rstick_deadzone,
+ *                                               camera_360, camera_zoom
  * Events (Rust pad service): pad-status (on change), pad-live (about 60 Hz while a pad is connected).
  * Keyboard view: the fixed modern layout (GT4.controlsModel.KEYBOARD_LAYOUT), read only; rebinding is off for keys.
  *
@@ -314,7 +315,7 @@
         refresh: function (id) { return load(id); }
       };
       [["triggers", ["trigger_full_range"]], ["l2", ["l2_deadzone", "l2_curve"]], ["r2", ["r2_deadzone", "r2_curve"]],
-        ["lstick", ["lstick_deadzone"]], ["rstick", ["rstick_deadzone", "camera_360"]]].forEach(function (pair) {
+        ["lstick", ["lstick_deadzone", "lstick_curve"]], ["rstick", ["rstick_deadzone", "camera_360", "camera_zoom"]]].forEach(function (pair) {
         var box = analogRows[pair[0]];
         GT4.ui.clear(box);
         pair[1].forEach(function (rowId) {
@@ -322,8 +323,8 @@
           if (!row) {
             return;
           }
-          var label = rowId === "trigger_full_range" ? GT4.t("setting.trigger_full_range.label")
-            : rowId === "camera_360" ? GT4.t("setting.camera_360.label")
+          var named = ["trigger_full_range", "camera_360", "camera_zoom", "lstick_curve"].indexOf(rowId) >= 0;
+          var label = named ? GT4.t("setting." + rowId + ".label")
             : rowId.indexOf("curve") > 0 ? GT4.t("controls.curve") : GT4.t("controls.deadzone");
           var node = GT4.settingsRows.rowNode(context, Object.assign({}, row, {
             label: label,

@@ -21,14 +21,25 @@ bool parse_switch(const char *value) {
   throw std::invalid_argument("GT4_FOV_ADJUST must be 0 or 1");
 }
 
+std::int32_t parse_zoom(const char *value) {
+  if (value == nullptr || value[0] == '\0') return 0;
+  char *end = nullptr;
+  const long percent = std::strtol(value, &end, 10);
+  if (value[0] < '0' || value[0] > '9' || *end != '\0' || percent < 50 || percent > 200)
+    throw std::invalid_argument("GT4_CAMERA_ZOOM must be a percentage from 50 to 200");
+  return steps_from_percent(static_cast<int>(percent));
+}
+
 Addresses active_addresses() {
   const target::HookAddresses &hooks = target::active().hooks;
   return {hooks.fov_projection_call_return, hooks.fov_pad_buttons};
 }
 
 void configure_from_environment() {
+  std::int32_t zoom = 0;
   try {
     g_enabled = parse_switch(std::getenv(kSwitch));
+    zoom = parse_zoom(std::getenv(kZoomVariable));
   } catch (const std::invalid_argument &error) {
     std::fprintf(stderr, "[fov] %s, game not started\n", error.what());
     std::exit(1);
@@ -38,14 +49,14 @@ void configure_from_environment() {
     target::note_hook_unavailable("field of view adjustment (GT4_FOV_ADJUST)");
     g_enabled = false;
   }
-  g_steps = 0;
+  g_steps = g_enabled ? zoom : 0;
   if (!g_enabled)
     std::fprintf(stderr, "[fov] off\n");
   else
     std::fprintf(stderr,
                  "[fov] on: R3 + D-pad up/down zoom (0.5..2.0 in steps of 1/128 per VBlank), L3 + R3 resets (buttons 0x%08X, "
-                 "projection call return 0x%08X)\n",
-                 addresses.pad_buttons, addresses.projection_call_return);
+                 "projection call return 0x%08X), starts at %d%%\n",
+                 addresses.pad_buttons, addresses.projection_call_return, percent_from_steps(g_steps));
 }
 
 bool enabled() { return g_enabled; }

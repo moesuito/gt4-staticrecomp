@@ -56,6 +56,8 @@ public:
   // Closes the open controller (player 2 hands it back when player 1 has none).
   void release();
   void stop();
+  // TASK-220: the left stick's response curve, from the game's own menu.
+  void set_steering_curve(gt4::controls::Curve curve) { gt4::controls::set_steering_curve(map_, curve); }
   gt4::pad::Backend backend() const { return backend_; }
   // TASK-218: how the menu names the buttons: false for a pad of the PlayStation family.
   bool is_xbox_pad() const;

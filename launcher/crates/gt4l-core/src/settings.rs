@@ -178,6 +178,16 @@ pub const SETTINGS: &[SettingDef] = &[
         connected: true,
     },
     SettingDef {
+        id: "camera_zoom",
+        page: Page::General,
+        group: "Controls",
+        title: "Camera zoom",
+        info: "How close the race cameras are. 1.00x is the game's own; more brings the road closer, less shows more of it. In the game, R3 + D-pad up or down changes it (L3 + R3 goes back to 1.00x), and what you set there is kept.",
+        kind: Kind::Steps { min: 50, max: 200, step: 1 },
+        default: "100",
+        connected: true,
+    },
+    SettingDef {
         id: "language",
         page: Page::General,
         group: "Language",

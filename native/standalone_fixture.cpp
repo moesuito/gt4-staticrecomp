@@ -323,7 +323,7 @@ void check_renderer() {
 void check_config() {
   const sa::Config sample = sa::parse_config(read_sample("game.ini"));
   check(sample.warnings.empty(), "the launcher's sample has no warning");
-  check(sample.values.size() == 8, "eight keys in the sample");
+  check(sample.values.size() == 9, "nine keys in the sample");
   const sa::Environment environment = sa::config_environment(sample);
   check(has(environment, "GT4_FULLSCREEN", "1") && has(environment, "GT4_PRESENT_MODE", "fifo"), "fullscreen and present mode");
   check(has(environment, "GT4_MONITOR", "\\\\.\\DISPLAY2") && has(environment, "GT4_OUTPUT_SIZE", "3440x1440"), "monitor and output size");
@@ -345,10 +345,16 @@ void check_config() {
   sa::Config menu = sa::parse_config("menu_language=pt-BR\nfullscreen=1\nhw_hud=1\nrenderer=coregs20\n");
   check(menu.warnings.empty() && has(sa::config_environment(menu), "GT4_MENU_LANGUAGE", "pt-BR"), "the menu's language");
   check(sa::parse_config("menu_language=de\n").warnings.size() == 1, "a language the menu does not have is refused");
-  sa::apply_menu_changes(menu, {{"camera_360", "off"}, {"fullscreen", "off"}, {"trigger_full_range", "on"}, {"performance_hud", "fps"}, {"wheel_force", "120"}});
+  sa::apply_menu_changes(menu, {{"camera_360", "off"}, {"fullscreen", "off"}, {"trigger_full_range", "on"}, {"performance_hud", "fps"}, {"wheel_force", "120"},
+                                {"camera_zoom", "125"}, {"lstick_curve", "quadratic"}});
   check(menu.values.at("camera_360") == "0" && menu.values.at("fullscreen") == "0" && menu.values.at("trigger_full_range") == "1" &&
-            menu.values.at("hw_hud") == "fps" && menu.values.size() == 6,
+            menu.values.at("hw_hud") == "fps" && menu.values.size() == 8,
         "the menu's choices win over game.ini");
+  check(has(sa::config_environment(menu), "GT4_CAMERA_ZOOM", "125") && has(sa::config_environment(menu), "GT4_STEERING_CURVE", "quadratic"),
+        "TASK-220, TASK-221: the steering response and the zoom of the last session");
+  sa::apply_menu_changes(menu, {{"camera_zoom", "400"}, {"lstick_curve", "steep"}});
+  check(menu.values.at("camera_zoom") == "125" && menu.values.at("steering_curve") == "quadratic", "a wrong zoom or curve changes nothing");
+  check(sa::parse_config("camera_zoom=49\ncamera_zoom=201\ncamera_zoom=1.5\ncamera_zoom=\n").warnings.size() == 4, "camera_zoom takes 50 to 200");
   sa::apply_menu_changes(menu, {{"performance_hud", "off"}, {"fullscreen", "banana"}});
   check(menu.values.count("hw_hud") == 0 && menu.values.at("fullscreen") == "0", "no performance display; a wrong value changes nothing");
 

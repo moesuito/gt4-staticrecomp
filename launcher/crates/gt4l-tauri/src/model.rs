@@ -206,7 +206,7 @@ pub fn settings_table_with_monitors(
         let mut row = launcher_row(definition, settings);
         // TASK-161: the full trigger range sits with the triggers on the Controls page (its analog rows), not on General.
         // Fork: the right stick's camera switch sits with the right stick on the Controls page too.
-        if definition.id == "trigger_full_range" || definition.id == "camera_360" {
+        if ["trigger_full_range", "camera_360", "camera_zoom"].contains(&definition.id) {
             row["group"] = json!("controls");
         }
         // TASK-118: the release-candidate rows get their own section (RC Settings), drawn only by RC builds.
@@ -216,6 +216,11 @@ pub fn settings_table_with_monitors(
         match definition.id {
             "monitor" => fill_monitor_row(&mut row, settings, monitors),
             "resolution" => fill_resolution_row(&mut row, settings, monitors),
+            // TASK-221: read as the game's menu reads it, "1.25x".
+            "camera_zoom" => {
+                row["values"]["unit"] = json!("x");
+                row["values"]["scale"] = json!(100);
+            }
             "render_scale" => fill_render_scale_row(&mut row, settings, monitors, caps),
             "vsync" if settings.get("renderer") == gt4l_core::settings::CORE_GS_20 => without_fast_vsync(&mut row),
             // TASK-135: CoreGS 2.0's own; GSdx has its overlay rows.
@@ -274,9 +279,9 @@ pub fn settings_table_with_monitors(
         rows.push(trigger_row(trigger, controls, "deadzone"));
         rows.push(trigger_row(trigger, controls, "curve"));
     }
-    for stick in [Stick::Left, Stick::Right] {
-        rows.push(stick_row(stick, controls));
-    }
+    rows.push(stick_row(Stick::Left, controls));
+    rows.push(steering_curve_row(controls));
+    rows.push(stick_row(Stick::Right, controls));
     json!({ "max_upscale": MAX_UPSCALE_DEFAULT, "rows": rows })
 }
 
@@ -510,6 +515,24 @@ fn stick_row(stick: Stick, controls: &Controls) -> Value {
     })
 }
 
+/// TASK-220: the response curve of the left stick, which steers.
+fn steering_curve_row(controls: &Controls) -> Value {
+    json!({
+        "id": STEERING_CURVE,
+        "label": "Steering response",
+        "help": "How the car answers to the left stick. Linear follows the stick; Quadratic and Cubic are gentler near the centre, for small corrections; Sublinear and Logarithmic answer sooner.",
+        "page": "basic",
+        "group": "controls",
+        "control": "dropdown",
+        "values": Curve::ALL.map(|curve| json!({ "value": curve.as_str(), "label": curve.as_str() })),
+        "default": Curve::Linear.as_str(),
+        "current": controls.stick_curve(Stick::Left).as_str(),
+    })
+}
+
+/// The id of [`steering_curve_row`], also in the game's changes file.
+pub const STEERING_CURVE: &str = "lstick_curve";
+
 /// The stick a `set_setting` id tunes (`lstick_deadzone`, `rstick_deadzone`), or `None`.
 pub fn stick_setting(id: &str) -> Option<Stick> {
     match id {
@@ -708,16 +731,7 @@ pub fn trigger_rows(controls: &Controls) -> Vec<TriggerDto> {
 
 /// Parses the curve name the page sends.
 pub fn curve_from_name(name: &str) -> Option<Curve> {
-    match name {
-        "linear" => Some(Curve::Linear),
-        "quadratic" => Some(Curve::Quadratic),
-        "cubic" => Some(Curve::Cubic),
-        "s_curve" | "scurve" | "s-curve" => Some(Curve::SCurve),
-        "smooth_power" | "smooth" => Some(Curve::SmoothPower),
-        "sublinear" | "root" => Some(Curve::Sublinear),
-        "logarithmic" | "log" => Some(Curve::Logarithmic),
-        _ => None,
-    }
+    Curve::from_name(name)
 }
 
 /// Trigger tuning from a percentage and a curve name. Percentages outside 0-100 are refused.
@@ -1333,8 +1347,27 @@ mod table_tests {
         let analog: Vec<&str> = view["triggers"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect();
         assert_eq!(
             analog,
-            ["trigger_full_range", "camera_360", "l2_deadzone", "l2_curve", "r2_deadzone", "r2_curve", "lstick_deadzone", "rstick_deadzone"]
+            [
+                "trigger_full_range",
+                "camera_360",
+                "camera_zoom",
+                "l2_deadzone",
+                "l2_curve",
+                "r2_deadzone",
+                "r2_curve",
+                "lstick_deadzone",
+                "lstick_curve",
+                "rstick_deadzone"
+            ]
         );
+        let curve = &view["triggers"][8];
+        assert_eq!((curve["control"].as_str(), curve["current"].as_str()), (Some("dropdown"), Some("linear")));
+        assert_eq!(curve["values"].as_array().unwrap().len(), 7);
+        controls.set_stick_curve(Stick::Left, Curve::Quadratic).unwrap();
+        assert_eq!(controls_view(&Settings::default(), &controls, false)["triggers"][8]["current"], "quadratic");
+        let zoom = &view["triggers"][2];
+        assert_eq!((zoom["control"].as_str(), zoom["current"].as_i64()), (Some("slider"), Some(100)));
+        assert_eq!(zoom["values"], json!({ "min": 50, "max": 200, "step": 1, "unit": "x", "scale": 100 }));
         let camera = &view["triggers"][1];
         assert_eq!((camera["control"].as_str(), camera["default"].as_bool()), (Some("toggle"), Some(true)));
         // TASK-161: the full trigger range toggle, on by default since the owner's rc14 test.

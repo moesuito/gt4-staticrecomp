@@ -1,5 +1,6 @@
 #include "standalone.hpp"
 
+#include "controls.hpp"
 #include "pad_mapping.hpp"
 
 #include <algorithm>
@@ -375,6 +376,9 @@ Config parse_config(std::string_view text) {
       valid = value == "0" || value == "1";  // TASK-159: the 360-degree chase camera on the right stick (absent = 1)
     } else if (key == "fov_adjust") {
       valid = value == "0" || value == "1";  // TASK-160: the field of view adjustment on R3 + D-pad (absent = 1)
+    } else if (key == "camera_zoom") {
+      valid = (value.size() == 2 || value.size() == 3) && std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+              std::stoi(value) >= 50 && std::stoi(value) <= 200;  // TASK-221: the saved zoom, in percent (absent = 100)
     } else if (key == "trigger_full_range") {
       valid = value == "0" || value == "1";  // TASK-161: the full trigger range (absent = 0, the launcher's toggle)
     } else if (key == "menu_language") {
@@ -412,6 +416,11 @@ void apply_menu_changes(Config &config, const gt4::menu_changes::Changes &change
       if (value == "on" || value == "off") config.values[id] = value == "on" ? "1" : "0";
     } else if (id == "language") {
       if (value == "en-US" || value == "pt-BR") config.values["menu_language"] = value;
+    } else if (id == "camera_zoom") {
+      const Config zoom = parse_config("camera_zoom=" + value);
+      if (zoom.values.contains(id)) config.values[id] = value;
+    } else if (id == "lstick_curve") {
+      if (gt4::controls::curve_from_name(value)) config.values["steering_curve"] = value;  // over controls.toml
     } else if (id == "performance_hud") {
       if (value == "off") config.values.erase("hw_hud");
       if (value == "fps") config.values["hw_hud"] = "fps";
@@ -461,6 +470,8 @@ Environment config_environment(const Config &config) {  Environment out;
   if (const auto *value = get("pad2")) out.emplace_back("GT4_PAD2", *value);
   if (const auto *value = get("camera_360")) out.emplace_back("GT4_CAMERA_360", *value);
   if (const auto *value = get("fov_adjust")) out.emplace_back("GT4_FOV_ADJUST", *value);
+  if (const auto *value = get("camera_zoom")) out.emplace_back("GT4_CAMERA_ZOOM", *value);
+  if (const auto *value = get("steering_curve")) out.emplace_back("GT4_STEERING_CURVE", *value);
   if (const auto *value = get("trigger_full_range")) out.emplace_back("GT4_TRIGGER_FULL_RANGE", *value);
   if (const auto *value = get("menu_language")) out.emplace_back("GT4_MENU_LANGUAGE", *value);
   if (const auto *value = get("wheel_file")) out.emplace_back("GT4_WHEEL_FILE", *value);

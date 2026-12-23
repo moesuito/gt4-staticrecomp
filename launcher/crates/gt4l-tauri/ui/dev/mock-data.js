@@ -466,9 +466,12 @@
     var camera = { id: "camera_360", label: "Right stick: 360 camera",
       help: "On, the right stick turns the camera. Off, it is throttle and brake.", page: "basic", group: "controls",
       control: "toggle", values: null, default: true, current: query.get("camera360") !== "0" };
-    return [fullRange, camera, slider("l2_deadzone", "L2 deadzone", 11.8), dropdown("l2_curve", "L2 curve", curve),
+    var zoom = { id: "camera_zoom", label: "Camera zoom", help: "How close the race cameras are.", page: "basic", group: "controls",
+      control: "slider", values: { min: 50, max: 200, step: 1, unit: "x", scale: 100 }, default: 100, current: Number(query.get("zoom")) || 100 };
+    return [fullRange, camera, zoom, slider("l2_deadzone", "L2 deadzone", 11.8), dropdown("l2_curve", "L2 curve", curve),
       slider("r2_deadzone", "R2 deadzone", 11.8), dropdown("r2_curve", "R2 curve", curve),
-      slider("lstick_deadzone", "Left stick deadzone", 24), slider("rstick_deadzone", "Right stick deadzone", 26.5)];
+      slider("lstick_deadzone", "Left stick deadzone", 24), dropdown("lstick_curve", "Steering response", curve),
+      slider("rstick_deadzone", "Right stick deadzone", 26.5)];
   }
   var analog = analogDefaults();
 

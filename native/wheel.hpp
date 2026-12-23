@@ -148,7 +148,6 @@ std::string format_source_ref(const SourceRef &ref);
 
 const char *pedal_axis_mode_name(PedalAxisMode mode);
 PedalAxisMode parse_pedal_axis_mode(std::string_view text, const std::string &source_name, std::size_t line_no);
-const char *curve_name(Curve curve);
 
 // Strict parser for wheel.toml (the launcher validates with the same rules before it saves). Keys of the removed pad
 // bridge (pedal_map_mode, effective_degrees, steering deadzone/linearity/sensitivity, centering_spring, curb_rumble) are

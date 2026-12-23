@@ -34,7 +34,8 @@ Start for one second on the controller, F1 on the keyboard; the race pauses whil
 |---|---|---|
 | Resume | action | |
 | Right stick: 360 camera | off, on | `camera_360` |
-| Camera zoom | 0.50x to 2.00x | for this session |
+| Camera zoom | 0.50x to 2.00x | `camera_zoom` (TASK-221) |
+| Steering response | the 7 curves of `controls.toml` | `controls.toml`, as `lstick_curve` (TASK-220) |
 | Full trigger range | off, on | `trigger_full_range` |
 | Force feedback strength (with a wheel) | 0 to 200% | `wheel.toml` |
 | Performance display | off, FPS, full | `performance_hud` |
