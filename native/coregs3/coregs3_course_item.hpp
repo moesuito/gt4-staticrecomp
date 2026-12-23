@@ -37,12 +37,13 @@ enum class CourseRefusal : std::uint8_t {
   not_ready,      // the renderer does not take course items (yet)
   tag,            // not the PACKED STQ, RGBAQ, XYZF2 Gouraud strip of the track
   strips,         // the strip table does not cover the vertices
-  numbers,        // an infinity or a NaN in the constants or in float input, or fog constants out of the game's range
+  numbers,        // an infinity or a NaN in the constants or in float input
+  fog,            // fog constants that would disturb the ADC bit
   clipper,        // a triangle may reach VU1's clipper
   behind_eye,     // a loop without the clipper and a box that reaches the eye's plane
   window,         // the box leaves the 4096-pixel window of XYZF2, where coordinates wrap
 };
-inline constexpr std::size_t kCourseRefusalCount = 9;
+inline constexpr std::size_t kCourseRefusalCount = 10;
 const char *course_refusal_name(CourseRefusal refusal) noexcept;
 
 // VU1 data memory: 1024 qwords.
@@ -83,5 +84,6 @@ struct CourseWorkerCounters {
 };
 CourseWorkerCounters &course_worker_counters() noexcept;
 void print_course_worker_report(std::FILE *out);
+void note_refused_fog(const CourseConstants &constants);  // worker thread: prints the first few kinds
 
 }  // namespace gt4::coregs3::course

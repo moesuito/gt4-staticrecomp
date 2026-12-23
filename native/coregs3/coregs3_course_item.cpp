@@ -95,9 +95,86 @@ void read_vertices(const std::uint8_t *memory, std::uint32_t top, std::uint32_t 
   }
 }
 
+// The box test could not rule the clipper out, so the vertices themselves are asked, still with a margin far above the rounding
+// of the single arithmetic here: a triangle is safe when its three vertices are inside the guard band, or all beyond one
+// frustum plane. False: some triangle is neither. `box` gets the picture of the vertices inside the band, in pixels.
+struct ScreenBox {
+  double x0 = 1.0e30, y0 = 1.0e30, x1 = -1.0e30, y1 = -1.0e30;
+};
+bool avoids_clipper(const CourseConstants &constants, const GpuCourseInput *vertices, const CourseRecord &record, double margin,
+                    bool &draws, bool &projects, ScreenBox &box) {
+  const auto lanes = [](const Qword &q) {
+    std::array<float, 4> values;
+    for (std::size_t lane = 0; lane < 4; ++lane) values[lane] = static_cast<float>(value_of(q[lane]));
+    return values;
+  };
+  const std::array<float, 4> c0 = lanes(constants.column[0]), c1 = lanes(constants.column[1]), c2 = lanes(constants.column[2]),
+                             c3 = lanes(constants.column[3]), guard = lanes(constants.guard);
+  const float slack = static_cast<float>(margin);
+  draws = false;
+  projects = true;
+  float low_x = 3.0e38f, low_y = 3.0e38f, high_x = -3.0e38f, high_y = -3.0e38f;  // clip.x / w and clip.y / w
+  unsigned inside = 0, beyond[3] = {};  // of the last three vertices
+#ifdef GT4_COURSE_SSE2
+  const __m128 k0 = _mm_loadu_ps(c0.data()), k1 = _mm_loadu_ps(c1.data()), k2 = _mm_loadu_ps(c2.data()), k3 = _mm_loadu_ps(c3.data());
+  const __m128 band = _mm_loadu_ps(guard.data()), sign = _mm_set1_ps(-0.0f), spare = _mm_set1_ps(slack);
+#endif
+  for (std::uint32_t v = 0; v < record.vertex_count; ++v) {
+    if (((record.strip_start[v / 32] >> (v % 32)) & 1u) != 0) inside = beyond[0] = beyond[1] = beyond[2] = 0;
+    const float x = std::bit_cast<float>(vertices[v].position[0]), y = std::bit_cast<float>(vertices[v].position[1]),
+                z = std::bit_cast<float>(vertices[v].position[2]);
+    alignas(16) float clip[4];
+    bool held;
+    unsigned planes;
+#ifdef GT4_COURSE_SSE2
+    const __m128 p = _mm_add_ps(_mm_add_ps(_mm_mul_ps(k0, _mm_set1_ps(x)), _mm_mul_ps(k1, _mm_set1_ps(y))),
+                                _mm_add_ps(_mm_mul_ps(k2, _mm_set1_ps(z)), k3));
+    _mm_store_ps(clip, p);
+    const __m128 guarded = _mm_mul_ps(p, band);
+    const __m128 limit = _mm_sub_ps(_mm_shuffle_ps(guarded, guarded, 0xFF), spare);
+    held = (_mm_movemask_ps(_mm_cmple_ps(_mm_andnot_ps(sign, guarded), limit)) & 7) == 7;
+    const __m128 plane = _mm_add_ps(_mm_andnot_ps(sign, _mm_shuffle_ps(p, p, 0xFF)), spare);
+    planes = static_cast<unsigned>(_mm_movemask_ps(_mm_cmpgt_ps(p, plane)) & 7) |
+             static_cast<unsigned>(_mm_movemask_ps(_mm_cmplt_ps(p, _mm_xor_ps(plane, sign))) & 7) << 3;
+#else
+    for (std::size_t lane = 0; lane < 4; ++lane) clip[lane] = (c0[lane] * x + c1[lane] * y) + (c2[lane] * z + c3[lane]);
+    held = true;
+    planes = 0;
+    for (std::size_t lane = 0; lane < 3; ++lane) {
+      held = held && std::fabs(clip[lane] * guard[lane]) <= clip[3] * guard[3] - slack;
+      planes |= clip[lane] > std::fabs(clip[3]) + slack ? 1u << lane : 0u;
+      planes |= clip[lane] < -(std::fabs(clip[3]) + slack) ? 8u << lane : 0u;
+    }
+#endif
+    // `inside` counts up to three vertices in a row; a strip start empties the planes, so its first two never decide.
+    inside = held ? std::min(inside + 1u, 3u) : 0u;
+    beyond[0] = beyond[1];
+    beyond[1] = beyond[2];
+    beyond[2] = planes | 0x80u;
+    if (held) {
+      if (clip[3] > 1000.0f * slack) {
+        const float over_w = 1.0f / clip[3];
+        low_x = std::min(low_x, clip[0] * over_w), high_x = std::max(high_x, clip[0] * over_w);
+        low_y = std::min(low_y, clip[1] * over_w), high_y = std::max(high_y, clip[1] * over_w);
+      } else {
+        projects = false;
+      }
+    }
+    if ((beyond[0] & 0x80u) == 0) continue;  // the strip has fewer than three vertices yet
+    if (inside == 3) draws = true;
+    else if ((beyond[0] & beyond[1] & beyond[2] & 0x3Fu) == 0) return false;
+  }
+  const double scale_x = value_of(constants.scale[0]), scale_y = value_of(constants.scale[1]);
+  const double offset_x = value_of(constants.offset[0]), offset_y = value_of(constants.offset[1]);
+  box.x0 = offset_x + std::min(low_x * scale_x, high_x * scale_x), box.x1 = offset_x + std::max(low_x * scale_x, high_x * scale_x);
+  box.y0 = offset_y + std::min(low_y * scale_y, high_y * scale_y), box.y1 = offset_y + std::max(low_y * scale_y, high_y * scale_y);
+  return true;
+}
+
 // The eight corners of the item's box in clip space decide for all its vertices, because clip space is linear in the position.
 // The margin is far above single rounding (1e-5 of the largest term, single rounds at 6e-8).
-CourseRefusal place_box(const CourseConstants &constants, CourseOutput output, const Bounds &bounds, CourseRecord &record) {
+CourseRefusal place_box(const CourseConstants &constants, CourseOutput output, const Bounds &bounds, const GpuCourseInput *vertices,
+                        CourseRecord &record) {
   const bool clips = output >= CourseOutput::clip_two_sided;
   double base[4], size[4], low[3][4], high[3][4];
   for (int lane = 0; lane < 4; ++lane) {
@@ -151,7 +228,18 @@ CourseRefusal place_box(const CourseConstants &constants, CourseOutput output, c
       record.box = {0, 0, -1, -1};
       return CourseRefusal::none;
     }
-    if (!inside) return CourseRefusal::clipper;
+    if (!inside) {
+      bool draws = false;
+      ScreenBox box;
+      const bool limits_bind = !projects && !(limit[0] > 1.0e30 && limit[1] > 1.0e30 && limit[2] > 1.0e30);
+      if (limits_bind || !avoids_clipper(constants, vertices, record, margin, draws, projects, box)) return CourseRefusal::clipper;
+      if (!draws) {
+        record.draws_nothing = 1;
+        record.box = {0, 0, -1, -1};
+        return CourseRefusal::none;
+      }
+      x0 = box.x0, y0 = box.y0, x1 = box.x1, y1 = box.y1;
+    }
     if (!projects) {  // still inside the guard band, which bounds the picture
       if (!(guard[0] > 0.0 && guard[1] > 0.0 && guard_w > 0.0)) return CourseRefusal::clipper;
       const double wide = std::fabs(scale_x) * guard_w / guard[0], tall = std::fabs(scale_y) * guard_w / guard[1];
@@ -172,8 +260,9 @@ CourseRefusal place_box(const CourseConstants &constants, CourseOutput output, c
 // ADC is a bias of 2048 or 3072 on the fog lane that sets bit 15 of XYZF2's last word. It only means "no triangle ends here"
 // while the lane itself, offset.w + scale.w * min(w, limit.w) / w, stays in 0..1024; GT4's fog is in 0..255.1 (0x4A40B0).
 bool usual_fog(const CourseConstants &constants) {
-  const double offset = value_of(constants.offset[3]), scale = value_of(constants.scale[3]), limit = value_of(constants.limit[3]);
-  return offset >= 0.0 && scale >= 0.0 && offset + scale <= 1000.0 && (constants.limit[3] & 0x80000000u) == 0 && limit >= 0.0;
+  const double offset = value_of(constants.offset[3]), scale = value_of(constants.scale[3]);
+  // A distance of all ones, the largest value to the VU, is how a draw without fog comes (offset 255, scale 0).
+  return offset >= 0.0 && scale >= 0.0 && offset + scale <= 1000.0 && (constants.limit[3] & 0x80000000u) == 0;
 }
 
 bool finite(const CourseConstants &constants) {
@@ -197,7 +286,8 @@ const char *course_refusal_name(CourseRefusal refusal) noexcept {
   case CourseRefusal::not_ready: return "renderer not ready";
   case CourseRefusal::tag: return "GIF tag";
   case CourseRefusal::strips: return "strip table";
-  case CourseRefusal::numbers: return "unusual numbers";
+  case CourseRefusal::numbers: return "infinities";
+  case CourseRefusal::fog: return "fog constants";
   case CourseRefusal::clipper: return "may reach the clipper";
   case CourseRefusal::behind_eye: return "reaches the eye plane";
   case CourseRefusal::window: return "leaves the window";
@@ -245,7 +335,8 @@ CourseRefusal read_course_item(const std::uint8_t *memory, std::uint32_t top, co
   } else {
     record.constants = held;
   }
-  if (!finite(record.constants) || !usual_fog(record.constants)) return CourseRefusal::numbers;
+  if (!finite(record.constants)) return CourseRefusal::numbers;
+  if (!usual_fog(record.constants)) return CourseRefusal::fog;
   record.prim = prim;
   record.vertex_count = count;
   record.output = static_cast<std::uint32_t>(stub.output);
@@ -253,7 +344,7 @@ CourseRefusal read_course_item(const std::uint8_t *memory, std::uint32_t top, co
   bool infinities = false;
   read_vertices(memory, top, count, stub.dispatches_itop, out.vertices.data(), bounds, infinities);
   if (infinities) return CourseRefusal::numbers;
-  return place_box(record.constants, stub.output, bounds, record);
+  return place_box(record.constants, stub.output, bounds, out.vertices.data(), record);
 }
 
 void convert_item_in_place(std::uint8_t *memory, std::uint32_t top, const CourseItemRead &item) noexcept {
@@ -321,6 +412,16 @@ CourseWorkerCounters g_worker_counters;
 void set_course_consumer(bool ready) noexcept { g_consumer.store(ready, std::memory_order_release); }
 bool course_consumer() noexcept { return g_consumer.load(std::memory_order_acquire); }
 CourseWorkerCounters &course_worker_counters() noexcept { return g_worker_counters; }
+
+void note_refused_fog(const CourseConstants &constants) {
+  static std::array<std::array<std::uint32_t, 3>, 6> seen{};
+  static std::size_t count = 0;
+  const std::array<std::uint32_t, 3> fog{constants.offset[3], constants.scale[3], constants.limit[3]};
+  if (count == seen.size() || std::find(seen.begin(), seen.begin() + static_cast<std::ptrdiff_t>(count), fog) != seen.begin() + static_cast<std::ptrdiff_t>(count)) return;
+  seen[count++] = fog;
+  std::fprintf(stderr, "[course] fog constants that keep the microcode: offset %g scale %g distance %g\n", static_cast<double>(std::bit_cast<float>(fog[0])),
+               static_cast<double>(std::bit_cast<float>(fog[1])), static_cast<double>(std::bit_cast<float>(fog[2])));
+}
 
 void print_course_worker_report(std::FILE *out) {
   if (!course_requested()) return;

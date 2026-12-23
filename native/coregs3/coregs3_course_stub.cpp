@@ -7,6 +7,8 @@
 //   * vf9.zw as each output loop leaves it, because the programs at ITOP 0x1278..0x12C8 read it: (1, 0), and (1, 3072) after the
 //     one-sided clip loops (0x2830, 0x2B60);
 //   * the item's positions and UVs converted in place (0x1810);
+//   * qword 0x366 of the clip loops: the address of the output packet in lane x (one-sided loops), and in lane y the clipper's
+//     count, which every item starts at zero;
 //   * TPC, though only a VIF MSCNT reads it and GT4 sends none (docs/MTVU-PLAN.md section 2).
 // Nothing else a course loop writes is read by a program that starts after it: scripts/coregs3_bench/vu1_liveness.py on the
 // microcode, and runs with garbage in everything else (GT4_COREGS3_COURSE_POISON=1).
@@ -35,7 +37,10 @@ using ps2::Reg128;
 using ps2::Vu0Regs;
 
 constexpr std::uint32_t kOutputArea = 0xF2;   // TOP+0xF2, the GIF packet the skipped program would build
-constexpr std::uint32_t kClipScratch = 0x367; // qword 871: VI registers the clip loops save there (0x24B0)
+constexpr std::uint32_t kPacketAddress = 0x366;
+// Qwords 871..876: registers the clip loops save around their clipper (0x24B0, 0x2F40, 0x2FA8) and load again after it (0x3CF8,
+// 0x2F78). Always written before they are read, so the skipped program's values are not reproduced.
+constexpr std::uint32_t kClipSpill = 0x367, kClipSpillEnd = 0x36D;
 
 // Where each output loop ends, as TPC. The loop at 0x2300 has an end in each of its unrolled copies; this is the first.
 constexpr std::uint32_t kEndOf[6] = {0x2058, 0x22D0, 0x22D0, 0x25C0, 0x2A28, 0x2D58};
@@ -53,7 +58,14 @@ CourseConstants held_constants(const Vu0Regs &r) {
   return c;
 }
 
-void leave_registers(Vu0Regs &r, const CourseStub &stub, const CourseRecord &record) {
+void leave_state(Vu0Regs &r, std::uint8_t *memory, std::uint32_t top, const CourseStub &stub, const CourseItemRead &item) {
+  const CourseRecord &record = item.record;
+  if (stub.dispatches_itop) convert_item_in_place(memory, top, item);
+  if (record.output >= 3) {
+    const std::uint32_t packet = (top + kOutputArea) & 0xFFFFu, count = 0;
+    if (record.output >= 4) std::memcpy(memory + kPacketAddress * 16u, &packet, 4);
+    std::memcpy(memory + kPacketAddress * 16u + 4, &count, 4);
+  }
   if (stub.loads_constants) {
     for (std::size_t i = 0; i < 4; ++i) store(r.vf[28 + i], record.constants.column[i]);
     store(r.vf[25], record.constants.scale);
@@ -137,7 +149,7 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
   const std::uint32_t output_end = top + kOutputArea + 1 + 3 * item.record.vertex_count;
   for (std::uint32_t q = 0; q < kVu1Qwords; ++q) {
     const std::uint32_t from_output = (q - (top + kOutputArea)) & (kVu1Qwords - 1);
-    if (from_output < output_end - (top + kOutputArea) || q == kClipScratch) continue;
+    if (from_output < output_end - (top + kOutputArea) || (q >= kClipSpill && q < kClipSpillEnd)) continue;
     for (std::uint32_t lane = 0; lane < 4; ++lane) {
       std::uint32_t mine, theirs;
       std::memcpy(&mine, native_memory.data() + q * 16 + lane * 4, 4);
@@ -189,6 +201,11 @@ void verify(std::uint32_t entry, ProgramFunction original, const Snapshot &befor
   r.i = std::bit_cast<decltype(r.i)>(next());
   r.mac = next() & 0xFFFFu;
   if (item.record.output >= 3) r.clip = next() & 0xFFFFFFu;
+  if (item.record.output >= 3)
+    for (std::uint32_t at = kClipSpill * 16; at < kClipSpillEnd * 16; at += 4) {
+      const std::uint32_t value = next();
+      std::memcpy(memory + at, &value, 4);
+    }
   for (std::uint32_t q = top + kOutputArea; q < output_end; ++q)
     for (std::uint32_t lane = 0; lane < 4; ++lane) {
       const std::uint32_t value = next();
@@ -213,6 +230,7 @@ RunStatus run_stub(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, st
   std::memcpy(&tag, memory + ((top + 0xC0u) & (kVu1Qwords - 1)) * 16u, 2);
   counters.items[static_cast<std::size_t>(refusal)] += 1;
   counters.vertices[static_cast<std::size_t>(refusal)] += tag & 0x7FFFu;
+  if (refusal == CourseRefusal::fog) note_refused_fog(item.record.constants);
   if (refusal != CourseRefusal::none) return original(r, memory, context);
 
   const bool checked = poison || (verify_every != 0 && counters.items[0] % verify_every == 0);
@@ -221,8 +239,7 @@ RunStatus run_stub(std::uint32_t entry, ProgramFunction original, Vu0Regs &r, st
     before.registers = r;
     before.memory.assign(memory, memory + kVu1Qwords * 16u);
   }
-  if (stub.dispatches_itop) convert_item_in_place(memory, top, item);
-  leave_registers(r, stub, item.record);
+  leave_state(r, memory, top, stub, item);
   if (checked) verify(entry, original, before, item, stub, r, memory, poison);
   if (stub.kicks_state) {
     ps2::vu::kick(1, top + 0xD9u);
