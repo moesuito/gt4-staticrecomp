@@ -27,7 +27,7 @@ With the VU1 programs also gone, the process would need about 13 ms of the 34 (H
 - The flare read-back still waits 4.2 ms per frame without any 3D. It is the largest item left on the GS thread, so the native path has to
   answer it another way (occlusion queries, `docs/COREGS3-PLAN.md`) before the wall time can fall as much as the CPU time.
 - 5.8 ms of graphics time stay at 3x: the 2D, the HUD and the full-screen passes.
-- The share of the track, the cars and the rest is not split yet.
+- The share of each part of the scene is in [COREGS3-COURSE-CUTOVER](COREGS3-COURSE-CUTOVER.md).
 
 **Decision.** Go on: the 3D is about half of the processor work and more than half of the graphics work of the frame. The first proof is
 the track, with its VU1 and GS work really off, measured against this table.

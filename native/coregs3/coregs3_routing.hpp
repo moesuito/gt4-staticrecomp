@@ -7,6 +7,7 @@
 //
 // Two uses, both off by default and neither visible to the game:
 //   GT4_COREGS3_PASS_COST=1        time of the VU1 path, packets and PATH1 output of each pass, printed at the end;
+//                                  GT4_COREGS3_PASS_COST_FROM=<VBlank> leaves out what runs before (the menus);
 //   GT4_COREGS3_DROP_PASSES=5,2    throws away what VU1 draws for these passes (PassId numbers). A measurement of what a pass
 //                                  costs the GS side: the pass is missing from the picture on purpose.
 #pragma once
@@ -28,7 +29,7 @@ class ItemQueue {
   // The pass of a packet at `address`: the first queued item with it, which leaves the queue with everything before it.
   // A packet that is no queued item returns the class of the last match (kPassUnknown at the start).
   std::uint32_t classify(std::uint32_t address);
-  // A frame boundary: items queued two boundaries ago and never matched are dropped, and the class starts again.
+  // A frame boundary: items queued two boundaries ago and never matched are dropped.
   void next_frame();
   std::uint64_t matched() const { return matched_; }
   std::uint64_t skipped() const { return skipped_; }  // items passed over or expired without a packet
@@ -54,7 +55,7 @@ bool active() noexcept;  // one load; everything below is called only when it is
 
 void note_item(std::uint32_t address, std::uint32_t pass);
 std::uint32_t classify_packet(std::uint32_t address);
-void next_frame();
+void next_frame(std::uint64_t vblank);
 
 // Worker thread, around each packet of a batch.
 void worker_begin(std::uint32_t pass) noexcept;

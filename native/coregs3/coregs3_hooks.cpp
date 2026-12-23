@@ -542,7 +542,7 @@ void at_vblank(std::uint64_t vblank) noexcept {
   g.frame_open = true;
   g.vblank = vblank;
   tap_at_vblank(vblank);
-  if (routing::active()) routing::next_frame();
+  if (routing::active()) routing::next_frame(vblank);
   gsstream_frame(vblank);
   if (vblank != 0 && vblank % 600 == 0) print_report(stderr);
 }

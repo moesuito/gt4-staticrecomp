@@ -1,5 +1,6 @@
 #include "coregs3_routing.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -17,6 +18,8 @@ struct PassCost {
 struct State {
   bool on = false, cost = false;
   std::uint32_t drop = 0;
+  std::uint64_t from = 0;              // EE thread
+  std::atomic<bool> counting{true};   // the EE opens it at `from`; the worker is at most a frame behind
   ItemQueue queue;                              // EE thread
   std::array<PassCost, kPassCount> costs = {};  // worker thread; read after it stopped
   std::uint32_t worker_pass = kPassUnknown;
@@ -84,13 +87,19 @@ void configure_from_environment() {
     if (!parse_passes(drop, s.drop)) throw std::runtime_error("GT4_COREGS3_DROP_PASSES takes PassId numbers, for example 5 or 5,2");
     std::fprintf(stderr, "[coregs3] GT4_COREGS3_DROP_PASSES=%s: these parts of the picture are missing on purpose (measurement only)\n", drop);
   }
+  if (const char *from = std::getenv("GT4_COREGS3_PASS_COST_FROM")) s.from = std::strtoull(from, nullptr, 10);
+  s.counting = s.from == 0;
   s.on = s.cost || s.drop != 0;
 }
 
 bool active() noexcept { return g_state.on; }
 void note_item(std::uint32_t address, std::uint32_t pass) { g_state.queue.push(address, pass < kPassCount ? pass : kPassUnknown); }
 std::uint32_t classify_packet(std::uint32_t address) { return g_state.queue.classify(address); }
-void next_frame() { g_state.queue.next_frame(); }
+void next_frame(std::uint64_t vblank) {
+  State &s = g_state;
+  s.queue.next_frame();
+  if (vblank >= s.from) s.counting.store(true, std::memory_order_relaxed);
+}
 
 void worker_begin(std::uint32_t pass) noexcept {
   State &s = g_state;
@@ -100,6 +109,7 @@ void worker_begin(std::uint32_t pass) noexcept {
 
 void worker_end() noexcept {
   State &s = g_state;
+  if (!s.counting.load(std::memory_order_relaxed)) return;
   PassCost &cost = s.costs[s.worker_pass];
   ++cost.packets;
   if (s.cost) cost.us += gt4::perf::scope_wall_us() - s.worker_start;
@@ -107,9 +117,11 @@ void worker_end() noexcept {
 
 bool worker_path1(std::uint32_t qwc) noexcept {
   State &s = g_state;
-  PassCost &cost = s.costs[s.worker_pass];
-  ++cost.path1_calls;
-  cost.path1_qwc += qwc;
+  if (s.counting.load(std::memory_order_relaxed)) {
+    PassCost &cost = s.costs[s.worker_pass];
+    ++cost.path1_calls;
+    cost.path1_qwc += qwc;
+  }
   return ((s.drop >> s.worker_pass) & 1u) != 0;
 }
 
