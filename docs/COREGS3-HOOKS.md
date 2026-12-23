@@ -230,6 +230,10 @@ place: guest timestamps, stable object identity (hash of the model's own address
 unmatched counts, matrix lerp and the interpolation factor. Design and the CoreGS 2.0 / HUD interaction:
 `docs/COREGS3-PLAN.md` section 5.5.
 
+**Superseded (2026-12-23).** The rule is now read from the microcode and exact: the item's MSCAL stub picks one of six output
+loops, two of which have no facing test at all, and the others test the projected floats before the 12.4 cut. See
+[COREGS3-COURSE-CUTOVER](COREGS3-COURSE-CUTOVER.md), "Step 1: result".
+
 ## 7. A measured gotcha: the capture must not write during the guest's frame
 
 At 3x, the night-race gate first came out with 13/13 frames identical and the race clock and digest identical, but
@@ -2433,6 +2437,10 @@ found the emitted fog is **linear in the clip-space w per item/draw** (697 of 80
 median 0.09) but with per-item constants that are not in the captured packet, the light block or the pass journal: a
 global fit on the captured scene parameters (the 0.2/0.05/0.1 fog densities, the 10/86.05 floats) is 10-14 levels off.
 The emitted record is therefore the tap-free source; a guessed formula is not.
+
+**Superseded (2026-12-23).** The formula is known and exact, and it is not linear in w:
+`fog = floor(offset.w + scale.w * min(w, limit.w) / w)`, with the three constants in the draw's matrix packet. See
+[COREGS3-COURSE-CUTOVER](COREGS3-COURSE-CUTOVER.md), "Step 1: result".
 
 ### 33.3 GS bilinear (C)
 

@@ -536,7 +536,8 @@ add_library(gt4_coregs3 STATIC
     coregs3/coregs3_host_clock.cpp coregs3/coregs3_present.cpp
     coregs3/coregs3_sampler.cpp coregs3/coregs3_tap_file.cpp coregs3/coregs3_reflection.cpp
     coregs3/coregs3_vram.cpp coregs3/coregs3_world.cpp coregs3/coregs3_gsstream_file.cpp
-    coregs3/coregs3_gsdecode.cpp coregs3/coregs3_wet_composite.cpp coregs3/coregs3_live_world.cpp)
+    coregs3/coregs3_gsdecode.cpp coregs3/coregs3_wet_composite.cpp coregs3/coregs3_live_world.cpp
+    coregs3/coregs3_course_program.cpp)
 target_include_directories(gt4_coregs3 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/coregs3")
 target_compile_options(gt4_coregs3 PRIVATE /W4)
 # TASK-027 (CoreGS 2.0, development branch only): GT4_HW_GS=ON builds the HWR libraries, tools and tests (native/hw_gs)
@@ -1173,6 +1174,11 @@ add_executable(coregs3_routing_fixture coregs3/coregs3_routing_fixture.cpp coreg
 target_link_libraries(coregs3_routing_fixture PRIVATE gt4_coregs3 gt4_perf_probe)
 target_compile_options(coregs3_routing_fixture PRIVATE /W4)
 add_test(NAME native_coregs3_routing COMMAND $<TARGET_FILE:coregs3_routing_fixture>)
+# TASK-090: the CPU reference of the track program (docs/COREGS3-COURSE-CUTOVER.md, step 1) on hand-made vertices.
+add_executable(coregs3_course_program_fixture coregs3/coregs3_course_program_fixture.cpp)
+target_link_libraries(coregs3_course_program_fixture PRIVATE gt4_coregs3)
+target_compile_options(coregs3_course_program_fixture PRIVATE /W4)
+add_test(NAME native_coregs3_course_program COMMAND $<TARGET_FILE:coregs3_course_program_fixture>)
 # TASK-090: the measured VU1 vertex transform (docs/COREGS3-HOOKS.md §10.2), on hand-checked pairs and synthetic cases.
 add_executable(coregs3_vertex_fixture coregs3/coregs3_vertex_fixture.cpp)
 target_link_libraries(coregs3_vertex_fixture PRIVATE gt4_coregs3)
@@ -1306,6 +1312,10 @@ target_compile_options(gt4_coregs3_render PRIVATE /W4)
 add_executable(gt4_coregs3_tap tools/coregs3_tap_main.cpp)
 target_link_libraries(gt4_coregs3_tap PRIVATE gt4_coregs3)
 target_compile_options(gt4_coregs3_tap PRIVATE /W4)
+# TASK-090: the same reference against the VU1 tap of a captured frame, field by field.
+add_executable(gt4_coregs3_course tools/coregs3_course_main.cpp)
+target_link_libraries(gt4_coregs3_course PRIVATE gt4_coregs3)
+target_compile_options(gt4_coregs3_course PRIVATE /W4)
 # TASK-090 S1: the `.gt4gs` PATH2/PATH3 stream tool (stats/list/dump-frame) and the G-PASS pass-record control.
 add_executable(gt4_coregs3_gs tools/coregs3_gs_main.cpp)
 target_link_libraries(gt4_coregs3_gs PRIVATE gt4_coregs3)
