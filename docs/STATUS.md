@@ -1,5 +1,18 @@
 # Current Status
 
+## TASK-216: 1.3.0-rc17, the corrections (owner, 2026-12-22)
+
+On `release/1.3.0-rc17` (from `v1.3.0-rc16`): the slowdown with a wheel, the crash when the sound device goes away, wheel fixes
+(G920, pedals at rest), the 360 camera switch (PR #300), cut disc images refused, mrbean56's launcher fixes and TASK-211. Notes:
+`docs/release-notes/1.3.0-rc17.md`; evidence: journal 2026-12-22. Test build slice427 (plain, both
+games, `docs/inputs/slice427-*.json`), distribution `private/slice427-dist-130-rc17`. CTest: Spec II 320 passed,
+1 known skip (q07), 0 failed of 321. v2.00 317 passed, 1 known skip and 3 failed at the first run; the three pass now
+(`hw_core2_prepare_scale` failed under load, 3 of 3 alone; two MTVU fixtures timed out on the 15.6 ms Windows timer, fixed).
+Python 811 OK with each game's build. `cargo test --workspace`: 810 passed, 1 failed, 9 ignored; the failure is the flaky
+`flow_audit` copy-stays test already noted for rc16, 8 of 8 when repeated, its cause Unknown.
+v2.00 without a wheel: 11 of 11 night-race frames identical to the build before the fixes.
+Owner test pending; the published rc17 will be the PGO build. Next: rc18 with our own menu over the game (TASK-218).
+
 ## TASK-211: launch straight into a game from Steam (`--skip-launcher`) (owner, 2026-11-09; rc17)
 
 On `task/211-rc17-launcher-flags` (from the published rc16 package at 7e069b4b). `GT4Recomp.exe` now takes
