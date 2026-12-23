@@ -58,7 +58,7 @@ enum class CourseRefusal : std::uint8_t {
   clipper,        // a triangle may reach VU1's clipper
   behind_eye,     // a loop without the clipper and a box that reaches the eye's plane
   window,         // the box leaves the 4096-pixel window of XYZF2, where coordinates wrap
-  one_depth,      // a textured item without a depth range, the sky: the renderer would have to run it on the CPU after all
+  one_depth,      // a textured item whose vertices all get one Z, the sky: the renderer would have to run it on the CPU after all
 };
 inline constexpr std::size_t kCourseRefusalCount = 11;
 const char *course_refusal_name(CourseRefusal refusal) noexcept;

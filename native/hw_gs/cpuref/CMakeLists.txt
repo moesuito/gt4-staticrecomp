@@ -28,7 +28,12 @@ add_library(hw_gs_cpuref STATIC
     "${HW_GS_DIR}/frontend/hw_batch.cpp"
     "${HW_GS_DIR}/frontend/hw_front_end.cpp"
     "${HW_GS_DIR}/pixel/hw_gs_pixel.cpp"
-    "${HW_GS_DIR}/display/hw_gs_display.cpp")
+    "${HW_GS_DIR}/display/hw_gs_display.cpp"
+    # TASK-090: the course records the front end takes, pure C++ too.
+    "${HW_GS_DIR}/../coregs3/coregs3_course_batch.cpp"
+    "${HW_GS_DIR}/../coregs3/coregs3_course_item.cpp"
+    "${HW_GS_DIR}/../coregs3/coregs3_course_program.cpp"
+    "${HW_GS_DIR}/../coregs3/coregs3_vu1_lighting.cpp")
 target_include_directories(hw_gs_cpuref PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${HW_GS_DIR}/memory"

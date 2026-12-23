@@ -367,6 +367,20 @@ CourseRefusal place_box(const CourseConstants &constants, CourseOutput output, c
   return CourseRefusal::none;
 }
 
+// S, T and Q of a batch whose Z are all equal are rounded by the front end (chapter 02.4), which needs the vertices for it. A
+// textured item is known to be one when neither z nor w of clip space depends on an axis in which its vertices differ: the
+// sky, a flat picture through a matrix that only places it, and what has no depth scale at all.
+bool has_one_depth(const CourseRecord &record, const Bounds &bounds) {
+  if ((record.prim & 0x10u) == 0) return false;
+  const auto zero = [](std::uint32_t bits) { return (bits & 0x7F800000u) == 0; };
+  if (zero(record.constants.scale[2])) return true;
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    const Qword &column = record.constants.column[axis];
+    if (bounds.low[axis] != bounds.high[axis] && !(zero(column[2]) && zero(column[3]))) return false;
+  }
+  return true;
+}
+
 // ADC is a bias of 2048 or 3072 on the fog lane that sets bit 15 of XYZF2's last word. It only means "no triangle ends here"
 // while the lane itself, offset.w + scale.w * min(w, limit.w) / w, stays in 0..1024; GT4's fog is in 0..255.1 (0x4A40B0).
 bool usual_fog(const CourseConstants &constants) {
@@ -449,8 +463,6 @@ CourseRefusal read_frame(const std::uint8_t *memory, std::uint32_t top, const Co
   }
   if (!finite(record.constants)) return CourseRefusal::numbers;
   if (!usual_fog(record.constants)) return CourseRefusal::fog;
-  // S, T and Q of a batch whose Z are all equal are rounded by the front end (chapter 02.4), which needs the vertices for it.
-  if ((prim & 0x10u) != 0 && (record.constants.scale[2] & 0x7FFFFFFFu) == 0) return CourseRefusal::one_depth;
   record.prim = prim;
   record.vertex_count = count;
   record.output = static_cast<std::uint32_t>(stub.output);
@@ -467,6 +479,7 @@ CourseRefusal read_course_item(const std::uint8_t *memory, std::uint32_t top, co
   bool infinities = false;
   read_vertices(memory, top, record.vertex_count, stub.dispatches_itop, out.vertices.data(), bounds, infinities);
   if (infinities) return CourseRefusal::numbers;
+  if (has_one_depth(record, bounds)) return CourseRefusal::one_depth;
   return place_box(record.constants, stub.output, bounds, out.vertices.data(), record);
 }
 
@@ -486,6 +499,7 @@ CourseRefusal read_lit_item(const std::uint8_t *memory, std::uint32_t top, const
   Qword *light = reinterpret_cast<Qword *>(out.vertices.data() + record.input_count());
   for (std::uint32_t i = 0; i < record.light_qwords(); ++i) light[i] = read_qword(memory, top + kLightBlock + i);
   if (body && !ordinary_distances(light[3])) return CourseRefusal::numbers;
+  if (has_one_depth(record, bounds)) return CourseRefusal::one_depth;
   return place_box(record.constants, stub.output, bounds, out.vertices.data(), record);
 }
 

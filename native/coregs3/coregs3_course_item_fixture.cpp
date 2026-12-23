@@ -225,7 +225,22 @@ void test_refusals() {
   check(with(kTop + 0xC1, column) == CourseRefusal::numbers, "an infinite matrix");
   Qword scale = get(memory, kTop + 0xC5);
   scale[2] = 0x80000000u;
-  check(with(kTop + 0xC5, scale) == CourseRefusal::one_depth, "a textured item without a depth range");
+  check(with(kTop + 0xC5, scale) == CourseRefusal::one_depth, "a textured item without a depth scale");
+  Memory flat = memory;  // the sky: every z the same, and z and w of clip space from the translation alone
+  for (std::uint32_t axis = 0; axis < 3; ++axis) {
+    Qword q = get(flat, kTop + 0xC1 + axis);
+    q[2] = axis == 2 ? 0xBF800000u : 0u, q[3] = axis == 0 ? 0x80000000u : 0u;
+    put(flat, kTop + 0xC1 + axis, q);
+  }
+  put(flat, kTop + 0xC4, {0, 0, 0, 0x3F800000u});
+  const auto taken_as = [&] { return read_course_item(flat.data(), kTop, item.stub, item.constants, read); };
+  check(taken_as() != CourseRefusal::one_depth, "a flat matrix with vertices at different z");
+  for (std::uint32_t v = 0; v < item.vertices.size(); ++v) {
+    Qword q = get(flat, kTop + v);
+    q[2] = get(flat, kTop)[2];
+    put(flat, kTop + v, q);
+  }
+  check(taken_as() == CourseRefusal::one_depth, "the same with one z");
   Memory plain = memory;
   put(plain, kTop + 0xC5, scale);
   put(plain, kTop + 0xC0, {tag[0], tag[1] & ~(0x10u << 15), tag[2], 0});

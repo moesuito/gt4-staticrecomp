@@ -40,6 +40,7 @@ target_include_directories(gt4_hw_core PUBLIC
 target_compile_options(gt4_hw_core PRIVATE /W4 /permissive-)
 
 # GPU write-back drawer (Vulkan entry points resolved at run time) and its device entry-point table.
+target_link_libraries(gt4_hw_core PUBLIC gt4_coregs3_course_core)  # TASK-090: the front end takes course records
 add_library(gt4_hw_gpu STATIC
     writeback/hw_gs_writeback_gpu.cpp
     writeback/hw_gs_vulkan_device_table.cpp)
