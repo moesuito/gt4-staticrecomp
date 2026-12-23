@@ -46,6 +46,11 @@ layout(push_constant) uniform VertexPush {
     uint tex_scale;      // read by the pixel stage only (IN-374)
 } pc;
 
+// TASK-090 step 5 (core 2, draws with a depth attachment at 1x): Z units added to the rasteriser's depth. The pixel stage writes
+// the exact depth, from the varying at 1x, and promises that it is not above the rasteriser's; the two are interpolated apart, so
+// the rasteriser's gets a margin. It only makes the early rejection a little later.
+layout(constant_id = 104) const uint SPEC_DEPTH_MARGIN = 0u;
+
 #if HWR_FLAT_COLOUR
 layout(location = 2) flat out vec4 out_rgba;
 #else
@@ -77,6 +82,7 @@ void main() {
     // per pixel, as the CPU reference does (IN-206).
     float clipped_z = float(in_z);
     float depth = float(min(in_z, pc.z_max)) * (1.0 / 4294967296.0);
+    if (SPEC_DEPTH_MARGIN != 0u) depth += float(SPEC_DEPTH_MARGIN) * (1.0 / 4294967296.0);
 #if HWR_POINT_QUAD
     // TASK-179: a point as two triangles, for devices without largePoints (a point wider than one pixel needs it) or with
     // a smaller largest point size than the scale. Drawn with six vertices per instance, the instance being the point's

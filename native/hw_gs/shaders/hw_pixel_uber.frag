@@ -188,6 +188,12 @@ layout(location = 0, index = 1) out vec4 hw_out_factor;
 layout(location = 0) out vec4 hw_out_frame;
 layout(location = 1) out vec4 hw_out_depth;
 #endif
+#if HWR_ROP == 3
+// TASK-090 step 5: HWR_ROP=3, a draw whose depth test a depth attachment decides. The attachment (D32F) holds Z * 2^-32, exact for the
+// 24 bits of Z24, and this stage writes the integer Z the GS would compare, so the fixed-function GEQUAL or GREATER is the GS's.
+// The value is the rasteriser's depth rounded down, so the GPU may still reject a hidden fragment before this stage runs.
+layout(depth_less) out float gl_FragDepth;
+#endif
 #endif
 #if HWR_INTERLOCK
 // Inside the interlock the next fragment of the same pixel must see this one's stores: coherent images.
@@ -705,6 +711,10 @@ void main() {
         f.colour = textured_colour(uvs, uvt, frag);
         if (ST_FOG_ON != 0u) f.colour = fogged(f.colour);
     }
+#if HWR_ROP == 3
+    s.ztst = HW_DEPTH_ALWAYS;  // the depth attachment tests; a fragment that fails there writes nothing
+    gl_FragDepth = float(hw_clamp_z(f.z, s.zformat)) * (1.0 / 4294967296.0);
+#endif
 #if HWR_ROP == 2
     s.blend_on = 0u;
     hw_out_factor = vec4(float(min(s.blend_c == HW_BLEND_FACTOR_AS ? f.colour.a : int(s.fix), 128)) / 128.0);
@@ -713,7 +723,7 @@ void main() {
 #if HWR_ROP
     if (!o.frame_written && !o.depth_written) discard;
     hw_out_frame = unpackUnorm4x8(o.frame_stored);
-#if HWR_ROP == 1
+#if HWR_ROP != 2
     hw_out_depth = unpackUnorm4x8(o.depth_stored);
 #endif
 #else

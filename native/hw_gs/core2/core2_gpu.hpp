@@ -154,6 +154,8 @@ struct Core2GpuStats {
     std::uint64_t fragmentBarriers = 0;  // B4: fragment-to-fragment barriers inside the render pass
     std::uint64_t depthPeekWaits = 0;    // IN-492: those a batch needed because it reads the depth before the interlock
     std::uint64_t ropBatches = 0;        // IN-481: batches drawn through colour attachments
+    std::uint64_t ropDepthBatches = 0;   // TASK-090 step 5: of those, tested by a depth attachment
+    std::uint64_t depthSyncs = 0, depthSyncPixels = 0;  // stale rectangles copied from the GS words into one
     std::uint64_t renderPasses = 0;      // B4: render pass begins (one after every compute or transfer break)
     std::uint64_t drawFlushes = 0;       // IN-420: groups of deferred draw batches recorded in one render pass
     std::uint64_t midFrameSubmissions = 0;  // IN-410: submissions after a number of draw batches

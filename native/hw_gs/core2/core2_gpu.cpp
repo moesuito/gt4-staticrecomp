@@ -404,7 +404,159 @@ struct Gpu::Impl {
   // over 1, so it is not exact. Off unless GT4_CORE2_ROP_BLEND=1: on the HD 620 it gave only 3-4% of GPU time.
   const bool ropBlend = std::getenv("GT4_CORE2_ROP_BLEND") != nullptr && std::strcmp(std::getenv("GT4_CORE2_ROP_BLEND"), "0") != 0;
   VkRenderPass ropPassFrame = VK_NULL_HANDLE, ropPassBoth = VK_NULL_HANDLE;
-  std::map<std::pair<VkImageView, VkImageView>, VkFramebuffer> ropFramebuffers;
+  std::map<std::array<VkImageView, 3>, VkFramebuffer> ropFramebuffers;  // the frame, the depth words, the depth attachment
+
+  // TASK-090 step 5: draws whose Z test is the depth attachment's (GT4_CORE2_ROP_DEPTH=1, off by default). An opaque batch with
+  // GEQUAL reads the stored depth, so IN-481 leaves it to the storage writes, though it is most of a race. With a D32F
+  // attachment that holds Z * 2^-32 (exact for the 24 bits of Z24, the only depth format these draws take) the fixed-function
+  // test is the GS's, in primitive order, and the GPU rejects hidden fragments before they are shaded.
+  //
+  // The GS words stay the truth: such a batch writes them too, through the second colour attachment, so every other command
+  // reads them as before. A command that writes the words any other way leaves a stale rectangle, and the next batch with the
+  // attachment first copies it over (core2_depth_sync.frag, a pass of its own).
+  bool ropDepthOn = false;
+  bool ropPlainOn = false;  // IN-481's own draws; GT4_CORE2_ROP=0 with the depth attachment on leaves only its draws
+  VkRenderPass ropPassDepth = VK_NULL_HANDLE, depthSyncPass = VK_NULL_HANDLE;
+  VkShaderModule ropDepthModule = VK_NULL_HANDLE, depthSyncModule = VK_NULL_HANDLE, depthSyncVertexModule = VK_NULL_HANDLE;
+  VkPipeline depthSyncPipeline = VK_NULL_HANDLE;
+  struct DepthAttachment {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    std::uint32_t width = 0, height = 0;
+    VkDeviceSize bytes = 0;
+    std::int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // stale: output pixels, half-open; empty when current
+  };
+  std::unordered_map<std::uint32_t, DepthAttachment> depthAttachments;  // by the serial of the image with the words
+  std::vector<DepthAttachment> freeDepthAttachments;                    // of images that are gone, for the next of their size
+  bool staleByHand = false;  // the caller of touch() names what it writes itself (stale_depth)
+
+  // Something other than a draw with the attachment writes these output pixels of the image's words.
+  void stale_depth(std::uint32_t serial, std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1) {
+    if (depthAttachments.empty()) return;
+    const auto found = depthAttachments.find(serial);
+    if (found == depthAttachments.end()) return;
+    DepthAttachment &d = found->second;
+    x0 = std::max(x0, 0);
+    y0 = std::max(y0, 0);
+    x1 = std::min(x1, static_cast<std::int32_t>(d.width));
+    y1 = std::min(y1, static_cast<std::int32_t>(d.height));
+    if (x1 <= x0 || y1 <= y0) return;
+    if (d.x1 <= d.x0) {
+      d.x0 = x0, d.y0 = y0, d.x1 = x1, d.y1 = y1;
+    } else {
+      d.x0 = std::min(d.x0, x0), d.y0 = std::min(d.y0, y0), d.x1 = std::max(d.x1, x1), d.y1 = std::max(d.y1, y1);
+    }
+  }
+
+  void destroy_depth_attachment(DepthAttachment &d) {
+    for (auto it = ropFramebuffers.begin(); it != ropFramebuffers.end();) {
+      if (it->first[2] == d.view) {
+        gt4_hwd_vkDestroyFramebuffer(device, it->second, nullptr);
+        it = ropFramebuffers.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    gt4_hwd_vkDestroyImageView(device, d.view, nullptr);
+    gt4_hwd_vkDestroyImage(device, d.image, nullptr);
+    gt4_hwd_vkFreeMemory(device, d.memory, nullptr);
+    stats.imageBytes -= std::min(stats.imageBytes, d.bytes);
+    d = DepthAttachment{};
+  }
+
+  // The image with the words is gone and the GPU is done with it.
+  void drop_depth_attachment(std::uint32_t serial, bool keep) {
+    const auto found = depthAttachments.find(serial);
+    if (found == depthAttachments.end()) return;
+    if (keep && freeDepthAttachments.size() < 4) {
+      freeDepthAttachments.push_back(found->second);
+    } else {
+      destroy_depth_attachment(found->second);
+    }
+    depthAttachments.erase(found);
+  }
+
+  // The depth attachment of `words`, made at its first use (all of it stale then). Null with an error when it cannot be.
+  DepthAttachment *depth_attachment(const Image &words, std::string &error) {
+    if (const auto found = depthAttachments.find(words.serial); found != depthAttachments.end()) return &found->second;
+    DepthAttachment d;
+    for (std::size_t i = freeDepthAttachments.size(); i-- > 0 && !d.image;) {
+      if (freeDepthAttachments[i].width != words.width || freeDepthAttachments[i].height != words.height) continue;
+      d = freeDepthAttachments[i];
+      freeDepthAttachments.erase(freeDepthAttachments.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    if (!d.image) {
+      d.width = words.width;
+      d.height = words.height;
+      VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      info.imageType = VK_IMAGE_TYPE_2D;
+      info.format = VK_FORMAT_D32_SFLOAT;
+      info.extent = {d.width, d.height, 1};
+      info.mipLevels = 1;
+      info.arrayLayers = 1;
+      info.samples = VK_SAMPLE_COUNT_1_BIT;
+      info.tiling = VK_IMAGE_TILING_OPTIMAL;
+      info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      if (!check(gt4_hwd_vkCreateImage(device, &info, nullptr, &d.image), "vkCreateImage (depth attachment)", error)) return nullptr;
+      VkMemoryRequirements requirements{};
+      gt4_hwd_vkGetImageMemoryRequirements(device, d.image, &requirements);
+      VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      allocate.allocationSize = requirements.size;
+      VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      view.image = d.image;
+      view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view.format = VK_FORMAT_D32_SFLOAT;
+      view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+      if (!memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, allocate.memoryTypeIndex) ||
+          gt4_hwd_vkAllocateMemory(device, &allocate, nullptr, &d.memory) != VK_SUCCESS ||
+          gt4_hwd_vkBindImageMemory(device, d.image, d.memory, 0) != VK_SUCCESS ||
+          gt4_hwd_vkCreateImageView(device, &view, nullptr, &d.view) != VK_SUCCESS) {
+        gt4_hwd_vkDestroyImage(device, d.image, nullptr);
+        if (d.memory) gt4_hwd_vkFreeMemory(device, d.memory, nullptr);
+        error = "no memory for a depth attachment";
+        return nullptr;
+      }
+      d.bytes = requirements.size;
+      stats.imageBytes += d.bytes;
+    }
+    // Ahead of the draws that wait in this recording: none of them uses this attachment yet.
+    if (!begin_recording(error)) return nullptr;
+    end_render_pass();
+    depth_layout(d, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    d.x0 = d.y0 = 0;
+    d.x1 = static_cast<std::int32_t>(d.width);
+    d.y1 = static_cast<std::int32_t>(d.height);
+    return &depthAttachments.emplace(words.serial, d).first->second;
+  }
+
+  // A layout change ordered against everything around it, outside a render pass.
+  void depth_layout(const DepthAttachment &d, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.oldLayout = from;
+    barrier.newLayout = to;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = d.image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                &barrier);
+  }
+
+  // The words were just cleared to `word` as a whole: so is the attachment, which also gives the GPU its fast clear.
+  void clear_depth_attachment(std::uint32_t serial, std::uint32_t word) {
+    const auto found = depthAttachments.find(serial);
+    if (found == depthAttachments.end()) return;
+    DepthAttachment &d = found->second;
+    depth_layout(d, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkClearDepthStencilValue value{static_cast<float>(word & 0x00FFFFFFu) * (1.0f / 4294967296.0f), 0};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    gt4_hwd_vkCmdClearDepthStencilImage(cmd, d.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+    depth_layout(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    d.x0 = d.y0 = d.x1 = d.y1 = 0;
+  }
   VkPipeline pipelines[3] = {};  // points, lines, triangles
   VkPipeline interlockTriangles = VK_NULL_HANDLE;
   // TASK-179: points are gl_PointSize = scale wide, which above one pixel needs largePoints. Without it (or with a largest
@@ -869,6 +1021,7 @@ struct Gpu::Impl {
   // B4: a doomed image whose submission finished: kept for reuse (newest last; the oldest go past the budget).
   void retire(Image &image) {
     if (!image.alive) return;
+    drop_depth_attachment(image.serial, true);
     if (!recycleImages) {
       release(image);
       return;
@@ -885,9 +1038,10 @@ struct Gpu::Impl {
 
   void release(Image &image) {
     if (!image.alive) return;
+    drop_depth_attachment(image.serial, false);
     if (image.ropView) {
       for (auto it = ropFramebuffers.begin(); it != ropFramebuffers.end();) {
-        if (it->first.first == image.ropView || it->first.second == image.ropView) {
+        if (it->first[0] == image.ropView || it->first[1] == image.ropView) {
           gt4_hwd_vkDestroyFramebuffer(device, it->second, nullptr);
           it = ropFramebuffers.erase(it);
         } else {
@@ -976,7 +1130,7 @@ struct Gpu::Impl {
   // the vertex record read per instance.
   VkPipeline make_graphics(VkPrimitiveTopology topology, VkShaderModule fragment, std::string &error,
                            const VkSpecializationInfo *specialization = nullptr, std::uint32_t rop = 0, bool sheenEarlyOut = false,
-                           bool pointQuad = false) {
+                           bool pointQuad = false, bool depthFromPosition = false) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1004,6 +1158,11 @@ struct Gpu::Impl {
     bytes += 4;
     const VkSpecializationInfo withEarlyZ{count, entries, bytes, data};
     stages[1].pSpecializationInfo = &withEarlyZ;
+    // TASK-090 step 5: at 1x the pixel stage takes Z from the varying (IN-392), so the rasteriser's depth gets a margin above it.
+    const std::uint32_t depthMargin = rop_depth_compare(rop) != 0 && !depthFromPosition ? 1024u : 0u;
+    const VkSpecializationMapEntry marginEntry{104u, 0, 4};
+    const VkSpecializationInfo marginInfo{1, &marginEntry, 4, &depthMargin};
+    if (depthMargin != 0) stages[0].pSpecializationInfo = &marginInfo;
     VkVertexInputBindingDescription binding{0, sizeof(gpu::GpuVertex),
                                             pointQuad ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription attributes[8]{};
@@ -1038,7 +1197,7 @@ struct Gpu::Impl {
     if (rop != 0) {
       ropAttachments[0].colorWriteMask = rop_frame_mask(rop);
       ropAttachments[1].colorWriteMask = rop_depth_mask(rop);
-      blend.attachmentCount = rop_depth_mask(rop) != 0 ? 2 : 1;
+      blend.attachmentCount = rop_depth_mask(rop) != 0 || rop_depth_compare(rop) != 0 ? 2 : 1;
       blend.pAttachments = ropAttachments;
       if (const RopBlend *mode = rop_blend_mode(rop)) {
         ropAttachments[0].blendEnable = VK_TRUE;
@@ -1048,6 +1207,13 @@ struct Gpu::Impl {
         ropAttachments[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;  // the GS does not blend alpha
         ropAttachments[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         ropAttachments[0].alphaBlendOp = VK_BLEND_OP_ADD;
+      }
+      if (rop_adds(rop)) {
+        ropAttachments[0].blendEnable = VK_TRUE;
+        ropAttachments[0].srcColorBlendFactor = ropAttachments[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ropAttachments[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ropAttachments[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        ropAttachments[0].colorBlendOp = ropAttachments[0].alphaBlendOp = VK_BLEND_OP_ADD;
       }
     }
     VkDynamicState dynamicStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -1065,7 +1231,14 @@ struct Gpu::Impl {
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic;
     info.layout = drawLayout;
-    info.renderPass = rop == 0 ? renderPass : rop_depth_mask(rop) != 0 ? ropPassBoth : ropPassFrame;
+    info.renderPass = rop == 0 ? renderPass : rop_depth_compare(rop) != 0 ? ropPassDepth : rop_depth_mask(rop) != 0 ? ropPassBoth : ropPassFrame;
+    VkPipelineDepthStencilStateCreateInfo depthTest{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (const std::uint32_t compare = rop_depth_compare(rop)) {
+      depthTest.depthTestEnable = VK_TRUE;
+      depthTest.depthWriteEnable = rop_depth_mask(rop) != 0 ? VK_TRUE : VK_FALSE;
+      depthTest.depthCompareOp = compare == 2u ? VK_COMPARE_OP_GREATER_OR_EQUAL : compare == 3u ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_ALWAYS;
+      info.pDepthStencilState = &depthTest;
+    }
     VkPipeline pipeline = VK_NULL_HANDLE;
     check(gt4_hwd_vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline),
           "vkCreateGraphicsPipelines", error);
@@ -1123,6 +1296,51 @@ struct Gpu::Impl {
     return pipeline;
   }
 
+  // TASK-090 step 5: the pipeline of core2_depth_sync.frag (a full-screen triangle, only the depth attachment written).
+  VkPipeline make_depth_sync_pipeline(std::string &error) {
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = depthSyncVertexModule;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = depthSyncModule;
+    stages[0].pName = stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depthTest{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depthTest.depthTestEnable = depthTest.depthWriteEnable = VK_TRUE;
+    depthTest.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkDynamicState dynamicStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamicStates;
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertexInput;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depthTest;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = drawLayout;
+    info.renderPass = depthSyncPass;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    check(gt4_hwd_vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines (depth sync)", error);
+    return pipeline;
+  }
+
   // IN-496: the key's ROP slot for a batch of an interlock GPU drawn with the plain module: its primitives share no pixel,
   // so they need no order among them, and a read-modify-write of one image costs half on the HD 620 without the interlock
   // (GT4's full-screen colour passes). A wait before and after keeps it in order with the other batches.
@@ -1141,6 +1359,16 @@ struct Gpu::Impl {
   // IN-481: the ROP word: bit 0 set, bits 1-4 the frame's RGBA lanes, bits 5-8 the depth word's lanes.
   static std::uint32_t rop_frame_mask(std::uint32_t word) { return (word >> 1) & 15u; }
   static std::uint32_t rop_depth_mask(std::uint32_t word) { return (word >> 5) & 15u; }
+  // TASK-090 step 5: bits 13-14, the test of the depth attachment as the GS's ZTST (1 ALWAYS, 2 GEQUAL, 3 GREATER); 0 without one.
+  static std::uint32_t rop_depth_compare(std::uint32_t word) { return word >= kPlainWord ? 0u : (word >> 13) & 3u; }
+  // Whether this renderer draws a variant with this ROP slot at all (a list may come from another card or other switches).
+  bool draws_rop_word(std::uint32_t word) const {
+    if (word == 0) return true;
+    if (word == kPlainWord || word == kPlainSheenWord) return plainDisjoint;
+    if (rop_adds(word) && !ropAdd) return false;
+    if (rop_depth_compare(word) != 0) return ropDepthOn;
+    return ropPlainOn && !(rop_blend_mode(word) && ropBlendModule == VK_NULL_HANDLE);
+  }
   // IN-482: bits 9-12 of the word: 0 no blend, else 1 + an entry of kRopBlends. ((A - B) * F) + D of the GS with A, B, D
   // in {Cs 0, Cd 1, zero 2} and F the shader's second output (As or FIX over 128). The forms the GPU's equation can hold.
   struct RopBlend {
@@ -1162,12 +1390,42 @@ struct Gpu::Impl {
   };
   static const RopBlend *rop_blend_mode(std::uint32_t word) {
     const std::uint32_t index = (word >> 9) & 15u;
-    return index == 0 ? nullptr : &kRopBlends[index - 1];
+    return index == 0 || index == kRopAdd ? nullptr : &kRopBlends[index - 1];
   }
+  // TASK-090 step 5 (GT4_CORE2_ROP_ADD=1, off by default): blends that are exact through attachments. One that takes nothing from the
+  // frame is only arithmetic of the pixel stage. In Cs F + Cd the pixel stage gives floor(Cs F / 128), clamped to 255, since it reads 0
+  // for the frame, and the GPU adds two whole numbers of an 8-bit channel and stops at 255, which is COLCLAMP: nothing is rounded
+  // (every pair of values is checked by hw_core2_rop_add).
+  static constexpr std::uint32_t kRopAdd = 15u;
+  static bool rop_adds(std::uint32_t word) { return word < kPlainWord && ((word >> 9) & 15u) == kRopAdd; }
+  const bool ropAdd = std::getenv("GT4_CORE2_ROP_ADD") != nullptr && std::strcmp(std::getenv("GT4_CORE2_ROP_ADD"), "0") != 0;
+  // The blend of a draw state as bits 9-12 of its ROP word (0: the pixel stage does it alone). False: it needs the frame's pixel.
+  static bool rop_blend_index(const std::uint32_t *f, bool allowBlend, bool allowAdd, std::uint32_t &index) {
+    namespace g = gpu::gpufield;
+    const std::uint32_t a = f[g::BlendA], b = f[g::BlendB], c = f[g::BlendC], d = f[g::BlendD];  // 0 source, 1 frame, 2 zero or FIX
+    if (allowAdd && a != 1u && b != 1u && c != 1u) {  // (A - B) C is the source's own
+      index = 0;
+      if (d != 1u) return true;
+      if (a == 0u && b == 2u && f[g::Pabe] == 0 && f[g::Colclamp] != 0) {
+        index = kRopAdd;
+        return true;
+      }
+    }
+    // IN-482. No PABE, no wrapping past 255, a factor the shader can give (not Ad, which the GPU would read over 255), no gain over 1.
+    if (!allowBlend || f[g::Pabe] != 0 || f[g::Colclamp] == 0 || c == 1u || (c == 2u && f[g::Fix] > 128u)) return false;
+    for (std::uint32_t i = 0; i < sizeof kRopBlends / sizeof kRopBlends[0]; ++i) {
+      if (kRopBlends[i].a != a || kRopBlends[i].b != b || kRopBlends[i].d != d) continue;
+      index = i + 1;
+      return true;
+    }
+    return false;
+  }
+
   // The ROP word of a draw state that reads neither word back, or 0: no blend, no DATE, no depth test but ALWAYS, FBMSK in
   // whole bytes, and what the alpha test decides per fragment is all or nothing. The lanes the shader would keep from the
   // old word are masked, so the result is the word it would store.
-  static std::uint32_t rop_word(const std::uint32_t *f, bool allowBlend) {
+  // `depthAttachment` (TASK-090 step 5): a Z24 test may be the attachment's.
+  static std::uint32_t rop_word(const std::uint32_t *f, bool allowBlend, bool depthAttachment, bool allowAdd) {
     namespace g = gpu::gpufield;
     const std::uint32_t format = f[g::Format];
     if (format > 2u || f[g::DateOn] != 0) return 0;  // CT32, CT24, CT16
@@ -1178,16 +1436,12 @@ struct Gpu::Impl {
     std::uint32_t blendIndex = 0;
     // IN-494: with every lane kept the blend has no effect (GT4 writes depth through such a textured pass).
     if (f[g::BlendOn] != 0 && (f[g::Fbmsk] & (format == 0u ? 0xFFFFFFFFu : 0x00FFFFFFu)) != (format == 0u ? 0xFFFFFFFFu : 0x00FFFFFFu)) {
-      // No PABE, no wrapping past 255, a factor the shader can give (not Ad, which the GPU would read over 255).
-      if (!allowBlend || f[g::Pabe] != 0 || f[g::Colclamp] == 0 || f[g::BlendC] == 1u) return 0;
-      if (f[g::BlendC] == 2u && f[g::Fix] > 128u) return 0;  // a gain over 1: the GPU clamps its factor
-      for (std::uint32_t i = 0; i < sizeof kRopBlends / sizeof kRopBlends[0]; ++i) {
-        if (kRopBlends[i].a == f[g::BlendA] && kRopBlends[i].b == f[g::BlendB] && kRopBlends[i].d == f[g::BlendD]) blendIndex = i + 1;
-      }
-      if (blendIndex == 0) return 0;
+      if (!rop_blend_index(f, allowBlend, allowAdd, blendIndex)) return 0;
     }
-    if (f[g::Ztest] != 0 && f[g::Ztst] != 1u) return 0;                    // HW_DEPTH_ALWAYS
     bool writeDepth = f[g::Ztest] != 0 && f[g::Zmsk] == 0;
+    const bool tests = f[g::Ztest] != 0 && f[g::Ztst] != 1u;  // HW_DEPTH_ALWAYS
+    const bool attached = depthAttachment && (tests || writeDepth) && f[g::Zformat] == 1u && f[g::Ztst] != 0u;
+    if (tests && !attached) return 0;
     std::uint32_t frameMask = 15u;
     const std::uint32_t fbmsk = f[g::Fbmsk];
     for (std::uint32_t lane = 0; !whole16 && lane < (format == 0u ? 4u : 3u); ++lane) {
@@ -1218,8 +1472,10 @@ struct Gpu::Impl {
     std::uint32_t depthMask = 0;
     if (writeDepth) depthMask = f[g::Zformat] == 0u ? 15u : f[g::Zformat] == 1u ? 7u : 3u;
     if (frameMask == 0 && depthMask == 0) return 0;
-    if (blendIndex != 0 && (depthMask != 0 || frameMask == 0)) return 0;  // two outputs for one attachment: the frame alone
-    return 1u | frameMask << 1 | depthMask << 5 | blendIndex << 9;
+    if (blendIndex == kRopAdd && frameMask == 0) blendIndex = 0;
+    if (blendIndex != 0 && blendIndex != kRopAdd && (depthMask != 0 || attached || frameMask == 0)) return 0;  // two outputs for one attachment: the frame alone
+    if (attached && !writeDepth && !tests) return 1u | frameMask << 1 | blendIndex << 9;  // the alpha test took the depth write away
+    return 1u | frameMask << 1 | depthMask << 5 | blendIndex << 9 | (attached ? f[g::Ztst] << 13 : 0u);
   }
 
   // IN-437: the state block fields that hw_pixel_uber.frag reads as specialization constants (constant id = 1 + the
@@ -1281,8 +1537,8 @@ struct Gpu::Impl {
     const std::uint32_t word = key[kSpecFieldCount + 2];
     const bool sheen = word == kPlainSheenWord;
     const std::uint32_t rop = word == kPlainWord || sheen ? 0u : word;
-    return make_graphics(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, word == kPlainWord || sheen ? fragmentModule : rop != 0 ? (rop_blend_mode(rop) ? ropBlendModule : ropModule) : interlock ? interlockModule : fragmentModule,
-                         error, &info, rop, sheen);  // the driver caches
+    return make_graphics(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, word == kPlainWord || sheen ? fragmentModule : rop != 0 ? (rop_depth_compare(rop) != 0 ? ropDepthModule : rop_blend_mode(rop) ? ropBlendModule : ropModule) : interlock ? interlockModule : fragmentModule,
+                         error, &info, rop, sheen, false, (key[kSpecFieldCount] & 0x10000000u) != 0);  // the driver caches
   }
 
   // IN-489: every shader of a variant, so that a list written by another build is not used by this one.
@@ -1337,6 +1593,7 @@ struct Gpu::Impl {
     h = hash_shader_words(h, sh::hw_pixel_uber_core2_interlock_words, sh::hw_pixel_uber_core2_interlock_word_count);
     h = hash_shader_words(h, sh::hw_pixel_uber_core2_rop_words, sh::hw_pixel_uber_core2_rop_word_count);
     h = hash_shader_words(h, sh::hw_pixel_uber_core2_rop_blend_words, sh::hw_pixel_uber_core2_rop_blend_word_count);
+    h = hash_shader_words(h, sh::hw_pixel_uber_core2_rop_depth_words, sh::hw_pixel_uber_core2_rop_depth_word_count);
     shaderSetHash = h;
     // A cache from another driver or card is refused by the driver through its own header: it then starts empty.
     const std::vector<std::uint8_t> compiled = read_whole_file(shaderCacheFolder / "pipelines.bin");
@@ -1388,7 +1645,7 @@ struct Gpu::Impl {
       SpecKey key;
       std::memcpy(key.data(), bytes.data() + sizeof header + i * sizeof(SpecKey), sizeof(SpecKey));
       const std::uint32_t rop = key[kSpecFieldCount + 2];
-      if (rop != 0 && rop != kPlainWord && rop != kPlainSheenWord && (!ropOn || (rop_blend_mode(rop) && ropBlendModule == VK_NULL_HANDLE))) continue;
+      if (rop != kPlainWord && rop != kPlainSheenWord && !draws_rop_word(rop)) continue;
       if (!specSeen.insert(key).second) continue;
       specQueue.push_back(key);
       specKnown.push_back(key);
@@ -1448,7 +1705,7 @@ struct Gpu::Impl {
     stamp.vendorId = deviceProperties.vendorID;
     stamp.deviceId = deviceProperties.deviceID;
     stamp.driverVersion = deviceProperties.driverVersion;
-    stamp.paths = (ropOn ? 1u : 0u) | (plainDisjoint ? 2u : 0u) | (interlock ? 4u : 0u) | (earlyOut ? 8u : 0u) | (earlyZ ? 16u : 0u) |
+    stamp.paths = (ropPlainOn ? 1u : 0u) | (ropDepthOn ? 128u : 0u) | (ropAdd ? 256u : 0u) | (plainDisjoint ? 2u : 0u) | (interlock ? 4u : 0u) | (earlyOut ? 8u : 0u) | (earlyZ ? 16u : 0u) |
                   (ropBlendModule ? 32u : 0u) | (sheenEarly ? 64u : 0u);
     std::memcpy(stamp.cacheUuid, deviceProperties.pipelineCacheUUID, VK_UUID_SIZE);
     // TASK-204: the list the sessions recorded. The prepare writes the stamp of the list it compiled, so a session that
@@ -1487,8 +1744,7 @@ struct Gpu::Impl {
       SpecKey key;
       std::memcpy(key.data(), words, sizeof(SpecKey));
       const std::uint32_t word = key[kSpecFieldCount + 2];
-      const bool plain = word == kPlainWord || word == kPlainSheenWord;
-      if (plain ? !plainDisjoint : word != 0 && (!ropOn || (rop_blend_mode(word) && ropBlendModule == VK_NULL_HANDLE))) return false;
+      if (!draws_rop_word(word)) return false;
       if (quarantined.count(key) != 0) return false;  // TASK-170
       if (keys.size() >= specCap || !seen.insert(key).second) return false;
       keys.push_back(key);
@@ -1506,6 +1762,22 @@ struct Gpu::Impl {
     sources.insert(sources.end(), listed.begin(), listed.end());
     // Pass 0 is the 1x shape of every key, pass 1 the target at this scale. Order is stable and the 1x shapes come first,
     // so a list written by an earlier prepare reads the same way.
+    const std::size_t recordedEnd = sources.size();
+    // TASK-090 step 5: a draw state that this renderer sends through attachments with its switches on, from the same state drawn with
+    // storage writes, as the shipped list has it. The key does not hold FBMSK, so this is the variant that keeps no lane; the
+    // others come from the sessions' own list.
+    if (ropDepthOn || ropAdd) {
+      for (std::size_t i = 0, count = sources.size(); i < count; ++i) {
+        if (sources[i][kSpecFieldCount + 2] != 0) continue;
+        std::uint32_t fields[gpu::gpufield::Count] = {};
+        for (std::uint32_t slot = 0; slot < kSpecFieldCount; ++slot) fields[kSpecFields[slot]] = sources[i][slot];
+        const std::uint32_t word = rop_word(fields, false, ropDepthOn, ropAdd);
+        if (word == 0) continue;
+        SpecKey attached = sources[i];
+        attached[kSpecFieldCount + 2] = word;
+        sources.push_back(attached);
+      }
+    }
     std::size_t fromFile = 0, fromScale = 0;
     for (std::size_t pass = 0; pass < 2; ++pass) {
       for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -1513,7 +1785,7 @@ struct Gpu::Impl {
         const std::size_t shapes = variant_scaled_keys(sources[i].data(), atScale, twins);
         if (pass >= shapes || !add(twins[pass])) continue;
         if (pass == 1) ++fromScale;
-        else if (i >= shippedCount) ++fromFile;
+        else if (i >= shippedCount && i < recordedEnd) ++fromFile;
       }
     }
     if (recorded) *recorded = fromFile;
@@ -1549,7 +1821,7 @@ struct Gpu::Impl {
     specQueue.clear();
     for (const SpecKey &key : listed) {
       const std::uint32_t rop = key[kSpecFieldCount + 2];
-      if (rop != 0 && rop != kPlainWord && rop != kPlainSheenWord && (!ropOn || (rop_blend_mode(rop) && ropBlendModule == VK_NULL_HANDLE))) continue;
+      if (rop != kPlainWord && rop != kPlainSheenWord && !draws_rop_word(rop)) continue;
       if (specLocal.count(key) != 0 || quarantined.count(key) != 0) continue;
       if (specSeen.insert(key).second || specDeferred.erase(key) != 0) specQueue.push_back(key);
     }
@@ -1872,7 +2144,7 @@ struct Gpu::Impl {
   // IN-481: the variant of a draw through colour attachments, or null: not eligible or not compiled yet (it then draws
   // with storage writes, the same pixels).
   VkPipeline rop_pipeline(const std::uint32_t *fields, std::uint32_t pushWord, std::uint32_t word) {
-    if (!ropOn || word == 0 || specMode == SpecMode::off) return VK_NULL_HANDLE;
+    if (!ropOn || word == 0 || !draws_rop_word(word) || specMode == SpecMode::off) return VK_NULL_HANDLE;
     SpecKey key = spec_key(fields, pushWord);
     key[kSpecFieldCount + 2] = word;
     return specialised_pipeline(key);
@@ -2035,12 +2307,19 @@ struct Gpu::Impl {
     }
   } trace;
 
+  // Diagnostics (TASK-090 step 5): GT4_CORE2_CEILING_BARRIERS=1 leaves out the barriers order() and flush_draws() find necessary, so
+  // the GPU overlaps work that depends on each other. The pictures are WRONG. It measures the most that narrower barriers can give.
+  const bool ceilingBarriers = std::getenv("GT4_CORE2_CEILING_BARRIERS") != nullptr;
+
   void full_barrier(const char *why = __builtin_FUNCTION()) {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
-                                &barrier, 0, nullptr, 0, nullptr);
+    const bool hazardOnly = *barrierKind != 0 || std::strcmp(barrierLabel, "draws") == 0;
+    if (!(ceilingBarriers && hazardOnly)) {
+      gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                                  &barrier, 0, nullptr, 0, nullptr);
+    }
     stats.fullBarriers++;
     if (trace.on) {
       // A barrier no command labelled is named after the function that recorded it.
@@ -2256,6 +2535,10 @@ struct Gpu::Impl {
   void touch(const char *label, std::initializer_list<Use> reads, std::initializer_list<Use> writes,
              unsigned bufferReads, unsigned bufferWrites, const GlmPages *glmReads = nullptr,
              const GlmPages *glmWrites = nullptr) {
+    if (!depthAttachments.empty() && !staleByHand) {
+      for (const Use &use : writes) stale_depth(use.serial, 0, 0, INT32_MAX, INT32_MAX);
+    }
+    staleByHand = false;
     if (!lazyBarriers) {  // outside_pass and after_op already order every command
       prof_begin(label);
       return;
@@ -2412,20 +2695,38 @@ struct Gpu::Impl {
 
   // One batch's commands, inside the open render pass; `first` is the pass's first batch (no barrier before it).
   // IN-481: the framebuffer of a frame and optional depth attachment. Colour attachments need the same size.
-  bool rop_framebuffer(const Image &frame, const Image *depth, VkFramebuffer &out, std::string &error) {
-    const std::pair<VkImageView, VkImageView> key{frame.ropView, depth ? depth->ropView : VK_NULL_HANDLE};
+  // `attached` (TASK-090 step 5): and the depth attachment of `depth`.
+  bool rop_framebuffer(const Image &frame, const Image *depth, VkFramebuffer &out, std::string &error, const DepthAttachment *attached = nullptr) {
+    const std::array<VkImageView, 3> key{frame.ropView, depth ? depth->ropView : VK_NULL_HANDLE, attached ? attached->view : VK_NULL_HANDLE};
     auto found = ropFramebuffers.find(key);
     if (found != ropFramebuffers.end()) {
       out = found->second;
       return true;
     }
-    const VkImageView views[2] = {key.first, key.second};
     VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    info.renderPass = depth ? ropPassBoth : ropPassFrame;
-    info.attachmentCount = depth ? 2 : 1;
-    info.pAttachments = views;
+    info.renderPass = attached ? ropPassDepth : depth ? ropPassBoth : ropPassFrame;
+    info.attachmentCount = attached ? 3 : depth ? 2 : 1;
+    info.pAttachments = key.data();
     info.width = frame.width;
     info.height = frame.height;
+    info.layers = 1;
+    if (!check(gt4_hwd_vkCreateFramebuffer(device, &info, nullptr, &out), "vkCreateFramebuffer", error)) return false;
+    ropFramebuffers[key] = out;
+    return true;
+  }
+
+  bool depth_sync_framebuffer(const DepthAttachment &attached, VkFramebuffer &out, std::string &error) {
+    const std::array<VkImageView, 3> key{VK_NULL_HANDLE, VK_NULL_HANDLE, attached.view};
+    if (const auto found = ropFramebuffers.find(key); found != ropFramebuffers.end()) {
+      out = found->second;
+      return true;
+    }
+    VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    info.renderPass = depthSyncPass;
+    info.attachmentCount = 1;
+    info.pAttachments = &attached.view;
+    info.width = attached.width;
+    info.height = attached.height;
     info.layers = 1;
     if (!check(gt4_hwd_vkCreateFramebuffer(device, &info, nullptr, &out), "vkCreateFramebuffer", error)) return false;
     ropFramebuffers[key] = out;
@@ -2450,7 +2751,12 @@ struct Gpu::Impl {
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkPipelineStageFlags stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (ropDepthOn) {
+      stages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+      barrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      barrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
     gt4_hw_vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     stats.fragmentBarriers++;
     if (trace.on) ++SyncTrace::row(trace.fragmentBarriers, "rop pass switch (between passes)").count;
@@ -3123,6 +3429,7 @@ Gpu::~Gpu() {
   for (Image &image : s.doomed) s.release(image);
   for (Image &image : s.recycled) s.release(image);
   for (Impl::SelfCopy &copy : s.selfCopies) s.release(copy.image);
+  for (Impl::DepthAttachment &free : s.freeDepthAttachments) s.destroy_depth_attachment(free);
   s.release(s.atlas);
   s.release(s.display);
   for (Image &image : s.deinterlaceHistory) s.release(image);
@@ -3629,7 +3936,13 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
   // IN-481
   {
     const char *ropSwitch = std::getenv("GT4_CORE2_ROP");
-    const bool wanted = ropSwitch ? std::strcmp(ropSwitch, "0") != 0 : s.integrated;
+    const char *depthSwitch = std::getenv("GT4_CORE2_ROP_DEPTH");  // TASK-090 step 5
+    VkFormatProperties d32{};
+    gt4_hw_vkGetPhysicalDeviceFormatProperties(s.physical, VK_FORMAT_D32_SFLOAT, &d32);
+    const bool depthWanted = depthSwitch != nullptr && std::strcmp(depthSwitch, "0") != 0 &&
+                             (d32.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool plainWanted = ropSwitch ? std::strcmp(ropSwitch, "0") != 0 : s.integrated || depthWanted;
+    const bool wanted = plainWanted || depthWanted;
     s.dualSourceBlend = handles.dualSourceBlend;
     // TASK-179: the path's own format need (the device check no longer refuses a device without it): the targets'
     // R8G8B8A8_UNORM views as blendable colour attachments.
@@ -3668,9 +3981,43 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
       s.ropModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_rop_words, hwgs::shaders::hw_pixel_uber_core2_rop_word_count, error);
       s.ropBlendModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_rop_blend_words, hwgs::shaders::hw_pixel_uber_core2_rop_blend_word_count, error);
       if (!s.ropModule || !s.ropBlendModule) return false;
+      if (depthWanted) {
+        VkAttachmentDescription depthDescription = attachment;
+        depthDescription.format = VK_FORMAT_D32_SFLOAT;
+        depthDescription.initialLayout = depthDescription.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        const VkAttachmentDescription three[3] = {attachment, attachment, depthDescription};
+        const VkAttachmentReference depthThird{2, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        const VkAttachmentReference depthAlone{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 2;
+        subpass.pColorAttachments = references;
+        subpass.pDepthStencilAttachment = &depthThird;
+        VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        info.attachmentCount = 3;
+        info.pAttachments = three;
+        info.subpassCount = 1;
+        info.pSubpasses = &subpass;
+        if (!check(gt4_hwd_vkCreateRenderPass(s.device, &info, nullptr, &s.ropPassDepth), "vkCreateRenderPass", error)) return false;
+        subpass.colorAttachmentCount = 0;
+        subpass.pColorAttachments = nullptr;
+        subpass.pDepthStencilAttachment = &depthAlone;
+        info.attachmentCount = 1;
+        info.pAttachments = &depthDescription;
+        if (!check(gt4_hwd_vkCreateRenderPass(s.device, &info, nullptr, &s.depthSyncPass), "vkCreateRenderPass", error)) return false;
+        s.ropDepthModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_rop_depth_words, hwgs::shaders::hw_pixel_uber_core2_rop_depth_word_count, error);
+        s.depthSyncModule = s.make_module(hwgs::shaders::core2_depth_sync_words, hwgs::shaders::core2_depth_sync_word_count, error);
+        s.depthSyncVertexModule = s.make_module(hwgs::shaders::core2_self_copy_vertex_words, hwgs::shaders::core2_self_copy_vertex_word_count, error);
+        if (!s.ropDepthModule || !s.depthSyncModule || !s.depthSyncVertexModule) return false;
+        s.depthSyncPipeline = s.make_depth_sync_pipeline(error);
+        if (!s.depthSyncPipeline) return false;
+        s.ropDepthOn = true;
+      }
+      s.ropPlainOn = plainWanted;
       s.ropOn = true;
     }
-    std::fprintf(stderr, "[core2] colour attachment path (IN-481) %s" "\n", s.ropOn ? "on" : "off");
+    std::fprintf(stderr, "[core2] colour attachment path (IN-481) %s" "\n", s.ropPlainOn ? "on" : "off");
+    if (s.ropDepthOn) std::fprintf(stderr, "[core2] depth attachments (GT4_CORE2_ROP_DEPTH=1) on\n");
   }
   if (handles.pixelInterlock) {
     s.interlockModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_interlock_words, hwgs::shaders::hw_pixel_uber_core2_interlock_word_count, error);
@@ -3949,6 +4296,8 @@ bool Gpu::ChangeScale(std::uint32_t scale, float shift, std::string &error) {
   for (Image &image : s.recycled) s.release(image);  // sizes of the old scale
   s.recycled.clear();
   s.recycledBytes = 0;
+  for (Impl::DepthAttachment &free : s.freeDepthAttachments) s.destroy_depth_attachment(free);
+  s.freeDepthAttachments.clear();
   for (Impl::SelfCopy &copy : s.selfCopies) s.release(copy.image);
   s.selfCopies.clear();
   if (!s.set_scale(scale, shift, error)) return false;
@@ -4236,11 +4585,11 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   if (s.ropOn && !batch.splitOverlay && (batch.scanmsk & 2u) == 0 && frame->width <= s.framebufferWidth && frame->height <= s.framebufferHeight) {
     bool triangles = true;
     for (const gpu::GpuDraw &draw : *batch.draws) triangles = triangles && draw.topology == gpu::GpuTopology::Triangles;
-    ropWord = triangles ? Impl::rop_word(state.fields, s.ropBlend && s.dualSourceBlend) : 0u;
+    ropWord = triangles ? Impl::rop_word(state.fields, s.ropBlend && s.dualSourceBlend, s.ropDepthOn && depth != frame, s.ropAdd) : 0u;
     // IN-495: sampling the frame is safe through its attachment only when no lane of it is written.
     if (texture == frame && (ropWord >> 1 & 15u) != 0) ropWord = 0;
     // A depth write needs its own attachment; a batch with no depth image names the frame there, and writes no depth.
-    if (ropWord != 0 && Impl::rop_depth_mask(ropWord) != 0 &&
+    if (ropWord != 0 && (Impl::rop_depth_mask(ropWord) != 0 || Impl::rop_depth_compare(ropWord) != 0) &&
         (depth == frame || texture == depth || depth->width != frame->width || depth->height != frame->height)) {
       ropWord = 0;
     }
@@ -4335,7 +4684,9 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
       if (whole && plain && (wholeWords || depthClearable)) {
         if (!s.recording && !s.begin_recording(error)) return false;
         s.outside_pass();
+        s.staleByHand = true;
         s.touch("clear", {frame, depth}, {frame, depth}, 0, 0);
+        if (wholeWords) s.stale_depth(frame->serial, 0, 0, INT32_MAX, INT32_MAX);
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (wholeWords) {
           VkClearColorValue value{};
@@ -4347,6 +4698,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
           VkClearColorValue value{};
           value.uint32[0] = std::min(v0.z, batch.zMax);
           gt4_hwd_vkCmdClearColorImage(s.cmd, depth->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+          s.clear_depth_attachment(depth->serial, value.uint32[0]);
         }
         s.after_op();
         s.stats.wholeClears++;
@@ -4357,7 +4709,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
         // Only some lanes of the frame are left, with no depth: the path below, as a batch that never had any.
         state.fields[g::Ztest] = 0;
         std::memcpy(static_cast<std::uint8_t *>(s.uniforms.mapped) + uniformOffset, state.fields, sizeof state.fields);
-        ropWord = ropPipeline ? Impl::rop_word(state.fields, s.ropBlend && s.dualSourceBlend) : 0u;
+        ropWord = ropPipeline ? Impl::rop_word(state.fields, s.ropBlend && s.dualSourceBlend, false, s.ropAdd) : 0u;
         ropPipeline = ropWord != 0 ? s.rop_pipeline(state.fields, pushTexScale, ropWord) : VK_NULL_HANDLE;
         if (!s.recording && !s.begin_recording(error)) return false;
       }
@@ -4369,7 +4721,12 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
       if (!s.recording && !s.begin_recording(error)) return false;
       std::memcpy(static_cast<std::uint8_t *>(s.staging.mapped) + stateOffset, state.fields, sizeof state.fields);
       s.outside_pass();
+      s.staleByHand = true;
       s.touch("fill", {frame, depth}, {frame, depth}, 0, 0);
+      for (const Rect &r : rects) {
+        s.stale_depth(frame->serial, r.x0, r.y0, r.x1, r.y1);
+        if (state.fields[gpu::gpufield::Ztest] != 0 && state.fields[gpu::gpufield::Zmsk] == 0) s.stale_depth(depth->serial, r.x0, r.y0, r.x1, r.y1);
+      }
       VkDescriptorSet fillSet = VK_NULL_HANDLE;
       if (!s.compute_set(s.staging.buffer, stateOffset, sizeof state.fields, frame->view, depth->view, frame->view,
                          fillSet, error)) {
@@ -4533,11 +4890,18 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   };
   record.firstCommand = static_cast<std::uint32_t>(s.deferredCommands.size());
   const std::uint32_t vertexCount = static_cast<std::uint32_t>(batch.vertices->size());
+  Impl::DepthAttachment *depthAttached = nullptr;  // TASK-090 step 5
   if (ropPipeline) {
-    const bool withDepth = Impl::rop_depth_mask(ropWord) != 0;
-    if (!s.rop_framebuffer(*frame, withDepth ? depth : nullptr, record.ropFramebuffer, error)) return false;
+    const bool attached = Impl::rop_depth_compare(ropWord) != 0;
+    const bool withDepth = attached || Impl::rop_depth_mask(ropWord) != 0;
+    if (attached) {
+      depthAttached = s.depth_attachment(*depth, error);
+      if (!depthAttached) return false;
+    }
+    if (!s.rop_framebuffer(*frame, withDepth ? depth : nullptr, record.ropFramebuffer, error, depthAttached)) return false;
     record.rop = true;
-    record.ropPass = withDepth ? s.ropPassBoth : s.ropPassFrame;
+    record.ropPass = attached ? s.ropPassDepth : withDepth ? s.ropPassBoth : s.ropPassFrame;
+    if (attached) s.stats.ropDepthBatches++;
     record.ropWidth = frame->width;
     record.ropHeight = frame->height;
     s.stats.ropBatches++;
@@ -4749,6 +5113,43 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     }
   }
   record.commandCount = static_cast<std::uint32_t>(s.deferredCommands.size()) - record.firstCommand;
+  if (!s.depthAttachments.empty()) {  // TASK-090 step 5: what this batch leaves behind in a depth attachment, and what it needs
+    namespace g = gpu::gpufield;
+    const bool writesWords = !depthAttached && state.fields[g::Ztest] != 0 && state.fields[g::Zmsk] == 0;
+    for (std::uint32_t i = 0; i < record.commandCount; ++i) {
+      const VkRect2D &area = s.deferredCommands[record.firstCommand + i].scissor;
+      const std::int32_t right = area.offset.x + static_cast<std::int32_t>(area.extent.width);
+      const std::int32_t bottom = area.offset.y + static_cast<std::int32_t>(area.extent.height);
+      s.stale_depth(frame->serial, area.offset.x, area.offset.y, right, bottom);
+      if (writesWords) s.stale_depth(depth->serial, area.offset.x, area.offset.y, right, bottom);
+    }
+    if (depthAttached && depthAttached->x1 > depthAttached->x0 && record.commandCount != 0) {
+      Impl::DeferredDraw sync;
+      sync.set = record.set;  // binding 2: the words
+      sync.uniformOffset = record.uniformOffset;
+      sync.viewport = record.viewport;
+      std::memcpy(sync.push, record.push, sizeof sync.push);
+      sync.rop = true;
+      sync.ropPass = s.depthSyncPass;
+      if (!s.depth_sync_framebuffer(*depthAttached, sync.ropFramebuffer, error)) return false;
+      sync.ropWidth = depthAttached->width;
+      sync.ropHeight = depthAttached->height;
+      sync.firstCommand = static_cast<std::uint32_t>(s.deferredCommands.size());
+      sync.commandCount = 1;
+      if (s.profiling) sync.profileLabel = "depth sync";
+      Impl::DeferredCommand copy;
+      copy.pipeline = s.depthSyncPipeline;
+      copy.count = 3;
+      copy.scissor.offset = {depthAttached->x0, depthAttached->y0};
+      copy.scissor.extent = {static_cast<std::uint32_t>(depthAttached->x1 - depthAttached->x0),
+                             static_cast<std::uint32_t>(depthAttached->y1 - depthAttached->y0)};
+      s.deferredCommands.push_back(copy);
+      s.deferred.push_back(sync);
+      s.stats.depthSyncs++;
+      s.stats.depthSyncPixels += static_cast<std::uint64_t>(copy.scissor.extent.width) * copy.scissor.extent.height;
+      depthAttached->x0 = depthAttached->y0 = depthAttached->x1 = depthAttached->y1 = 0;
+    }
+  }
 
   // IN-419: the batch reads its textures (one palette row) and reads and writes its frame and depth.
   const Impl::Use textureUse = paletted ? Impl::Use(texture, static_cast<std::uint32_t>(batch.paletteRow)) : Impl::Use(texture);
@@ -5254,6 +5655,9 @@ bool Gpu::PatchFromGlm(ImageId id, std::uint32_t bp, std::uint32_t bw, std::uint
   if (!s.begin_recording(error)) return false;
   s.outside_pass();
   const GlmPages patchPages = s.glm_pages_of_rect(bp, bw, psm, x0, y0, x1, y1);  // IN-464
+  const std::int32_t patchScale = static_cast<std::int32_t>(image->scale);
+  s.staleByHand = true;
+  s.stale_depth(image->serial, x0 * patchScale, y0 * patchScale, (x1 + 1) * patchScale, (y1 + 1) * patchScale);
   s.touch("dirty patch", {image}, {image}, s.kGlmBuffer, 0, &patchPages);
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.allocate_set(s.decodeSetLayout, set, error)) return false;
@@ -5312,6 +5716,9 @@ bool Gpu::Patch(ImageId id, std::int32_t x0, std::int32_t y0, std::int32_t x1, s
   s.outside_pass();
   // One row is tracked as a row (the palette rows of IN-409; IN-420), anything else as the whole image.
   const std::uint32_t region = y0 == y1 ? static_cast<std::uint32_t>(y0) : Impl::kWholeImage;
+  const std::int32_t patchScale = static_cast<std::int32_t>(image->scale);
+  s.staleByHand = true;
+  s.stale_depth(image->serial, x0 * patchScale, y0 * patchScale, (x1 + 1) * patchScale, (y1 + 1) * patchScale);
   s.touch("patch (cpu words)", {Impl::Use(image, region)}, {Impl::Use(image, region)}, 0, 0);
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.compute_set(s.staging.buffer, offset, bytes, image->view, image->view, image->view, set, error)) return false;

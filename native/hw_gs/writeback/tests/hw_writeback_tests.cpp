@@ -85,6 +85,8 @@ struct Headless {
             VkPhysicalDeviceProperties props{};
             gt4_hw_vkGetPhysicalDeviceProperties(candidate, &props);
             if (props.apiVersion < VK_API_VERSION_1_2) continue;
+            // TASK-090 step 5: another card than the first one, by name, as the game picks it.
+            if (const char* wantedCard = std::getenv("GT4_HW_ADAPTER"); wantedCard && *wantedCard && std::strcmp(wantedCard, props.deviceName) != 0) continue;
             uint32_t families = 0;
             gt4_hw_vkGetPhysicalDeviceQueueFamilyProperties(candidate, &families, nullptr);
             std::vector<VkQueueFamilyProperties> props_q(families);
@@ -5596,6 +5598,141 @@ int TestCore2Rop(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// TASK-090 step 5: a frame (page 0) and a Z24 depth buffer (page 8) the way a race uses them. Per frame a clear, sloping triangles
+// over each other with GEQUAL and GREATER, the alpha test on half of them, the same triangles again (every depth ties), and between
+// them everything that writes the depth in another way: blended triangles, a small constant sprite with ALWAYS, and an upload from
+// the host into the depth buffer's own memory. The next triangles have to test against all of it.
+cpuref::CaptureWriter Core2DepthAttachmentCapture(uint32_t frames) {
+    cpuref::CaptureWriter capture;
+    uint64_t state = 7;
+    auto random = [&state](uint32_t below) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<uint32_t>(state >> 33) % below;
+    };
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x16, uint32_t y16, uint32_t z) { return uint64_t{x16} | (uint64_t{y16} << 16) | (uint64_t{z} << 32); };
+    const uint64_t kZ24 = uint64_t{1} << 24, kDepthPage = 8, kZte = 1u << 16;
+    const uint64_t kGequal = kZte | (2u << 17), kGreater = kZte | (3u << 17), kAlways = kZte | (1u << 17);
+    const uint64_t kAlphaTest = 1u | (6u << 1) | (0x60u << 4);  // ATE, GREATER, AREF 0x60, AFAIL KEEP
+    const uint64_t kTriangle = 3u | (1u << 3), kSprite = 6, kBlended = kTriangle | (1u << 6);
+    capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+    capture.Privileged(0x12000010u, uint64_t{2} << 13);
+    capture.Privileged(0x12000070u, uint64_t{1} << 9);
+    capture.Privileged(0x12000080u, (uint64_t{63} << 32) | (uint64_t{63} << 44));
+    auto ad = [&](const std::vector<uint64_t>& words) {
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE}, words));
+    };
+    std::vector<uint64_t> last;
+    auto triangles = [&](uint64_t test, uint64_t prim, uint32_t count) {
+        last = {test, 0x47, prim, 0x00};
+        for (uint32_t v = 0; v < 3 * count; ++v) {
+            last.insert(last.end(), {rgbaq((random(256) << 24) | random(0x1000000)), 0x01,
+                                     xyz(random(64 * 16), random(64 * 16), random(3) == 0 ? random(0x1000000) : 0x400000 + random(64)), 0x05});
+        }
+        ad(last);
+    };
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        ad({(uint64_t{63} << 16) | (uint64_t{63} << 48), 0x40, 0, 0x18, uint64_t{1} << 16, 0x4C, kDepthPage | kZ24, 0x4E,
+            uint64_t{0} | (1u << 2) | (0u << 4) | (1u << 6), 0x42,  // ALPHA: (Cs - Cd) As + Cd
+            uint64_t{1}, 0x46, kAlways, 0x47, kSprite, 0x00, rgbaq(0x80203040u), 0x01, xyz(0, 0, frame), 0x05, xyz(64 * 16, 64 * 16, frame), 0x05});
+        for (uint32_t round = 0; round < 6; ++round) {
+            triangles(kGequal, kTriangle, 12);
+            triangles(kGequal | kAlphaTest, kTriangle, 12);
+            for (size_t at = 4; at < last.size(); at += 4) last[at] ^= 0x00FFFFFFu;  // the same depths, other colours
+            ad(last);
+            triangles(kGreater, kTriangle, 6);
+            ad({kDepthPage | kZ24 | (uint64_t{1} << 32), 0x4E});
+            triangles(kGequal, kTriangle, 4);  // tested, not written
+            ad({kDepthPage | kZ24, 0x4E});
+            triangles(kGequal, kBlended, 3);  // blended with a depth write: storage writes
+            const uint32_t x = random(40) * 16 + 5, y = random(40) * 16 + 9, z = random(0x800000);
+            ad({kAlways, 0x47, kSprite, 0x00, rgbaq(0x80000000u | random(0x1000000)), 0x01, xyz(x, y, z), 0x05, xyz(x + 300, y + 200, z), 0x05});
+            if (round % 2 == 1) {  // 64 x 32 CT32 words into the depth buffer's page
+                ad({(kDepthPage * 32) << 32 | (uint64_t{1} << 48), 0x50, 0, 0x51, uint64_t{64} | (uint64_t{32} << 32), 0x52, 0, 0x53});
+                std::vector<uint64_t> data(64 * 32 / 2);
+                for (uint64_t& two : data) two = uint64_t{random(0x1000000)} | (uint64_t{0x7F000000u | random(0x1000000)} << 32);
+                capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(data.size() / 2), true, false, 0, 2, {}, data));
+            }
+        }
+        capture.FrameEnd(0);
+    }
+    return capture;
+}
+
+// hw_core2_rop_depth (TASK-090 step 5): the depth test by a depth attachment against the storage writes: the same images and the
+// same GS memory, depth buffer included, at every scale; and the attachment was really used and brought up to date.
+int TestCore2RopDepth(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+    for (uint32_t scale : {1u, 2u, 3u}) {
+        const std::string tag = "depth attachment at " + std::to_string(scale) + "x";
+        failures += CheckCore2Ab(handles, tag.c_str(), Core2DepthAttachmentCapture(4), 4, "GT4_CORE2_ROP_DEPTH", false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  batches with the attachment %llu, stale rectangles copied %llu\n",
+                                                 static_cast<unsigned long long>(on.stats.ropDepthBatches),
+                                                 static_cast<unsigned long long>(on.stats.depthSyncs));
+                                     const bool used = on.stats.ropDepthBatches >= 96 && on.stats.depthSyncs >= 24 && off.stats.ropDepthBatches == 0;
+                                     return used && off.memory == on.memory ? 0 : 1;
+                                 },
+                                 false, scale, "1");
+    }
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    std::printf("hw_core2_rop_depth: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// TASK-090 step 5: every sum of two 8-bit values, the frame's and the source's, in one 256 x 256 frame: a ramp of the frame along x, then
+// a row of sprites one pixel high whose colour is the row, added with (Cs - 0) FIX + Cd. FIX 128 takes the source as it is, the other
+// factors add its rounded down part; the second half of the frames adds with As instead. And one frame of a blend that takes nothing
+// from the frame, (Cs - 0) As + 0.
+cpuref::CaptureWriter Core2AddCapture(const std::vector<uint32_t>& factors) {
+    cpuref::CaptureWriter capture;
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x, uint32_t y) { return uint64_t{x * 16} | (uint64_t{y * 16} << 16); };
+    const uint64_t kSprite = 6, kBlend = 1u << 6;
+    capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+    capture.Privileged(0x12000010u, uint64_t{2} << 13);
+    capture.Privileged(0x12000070u, uint64_t{4} << 9);
+    capture.Privileged(0x12000080u, (uint64_t{255} << 32) | (uint64_t{255} << 44));
+    for (size_t frame = 0; frame < factors.size(); ++frame) {
+        const uint32_t factor = factors[frame];
+        const bool alpha = frame % 2 == 1, nothing = frame + 1 == factors.size();
+        std::vector<uint64_t> words = {(uint64_t{255} << 16) | (uint64_t{255} << 48), 0x40, 0, 0x18, uint64_t{1} << 17, 0x47,
+                                       uint64_t{4} << 16, 0x4C, uint64_t{1} << 32, 0x4E, 1, 0x46, kSprite, 0x00};
+        for (uint32_t x = 0; x < 256; ++x) words.insert(words.end(), {rgbaq(0x40000000u | x * 0x010101u), 0x01, xyz(x, 0), 0x05, xyz(x + 1, 256), 0x05});
+        words.insert(words.end(), {uint64_t{0} | (2u << 2) | ((alpha ? 0u : 2u) << 4) | ((nothing ? 2u : 1u) << 6) | (uint64_t{factor} << 32), 0x42,
+                                   kSprite | kBlend, 0x00});
+        for (uint32_t y = 0; y < 256; ++y) {
+            words.insert(words.end(), {rgbaq((alpha ? factor << 24 : 0x80000000u) | y | ((255u - y) << 8) | ((y * 7u & 255u) << 16)), 0x01, xyz(0, y), 0x05,
+                                       xyz(256, y + 1), 0x05});
+        }
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE}, words));
+        capture.FrameEnd(0);
+    }
+    return capture;
+}
+
+// hw_core2_rop_add (TASK-090 step 5): additions by the GPU's blending against the CPU reference, all 65,536 pairs per channel and factor.
+int TestCore2RopAdd(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+    _putenv_s("GT4_CORE2_ROP", "1");
+    const std::vector<uint32_t> factors = {128, 128, 1, 37, 64, 90, 127, 129, 200, 255, 0, 77};
+    uint64_t added = 0;
+    failures += CheckCore2Ab(handles, "additions", Core2AddCapture(factors), static_cast<uint32_t>(factors.size()), "GT4_CORE2_ROP_ADD", true,
+                             [&](const Core2AbRun& off, const Core2AbRun& on) {
+                                 added = on.stats.ropBatches - off.stats.ropBatches;
+                                 return 0;
+                             },
+                             false, 1, "1");
+    _putenv_s("GT4_CORE2_ROP", "");
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    std::printf("  blended batches through colour attachments: %llu\n", static_cast<unsigned long long>(added));
+    if (added < factors.size()) ++failures;
+    std::printf("hw_core2_rop_add: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 // A 640 x 448 frame filled with half alpha, then GT4's sheen: a small target added over the screen as Cs Ad + Cd.
 cpuref::CaptureWriter Core2RoadSheenCapture() {
     cpuref::CaptureWriter capture;
@@ -8239,6 +8376,8 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_display_memory") return TestCore2DisplayMemory(handles);
     if (name == "hw_core2_whole_clears") return TestCore2WholeClears(handles);
     if (name == "hw_core2_rop") return TestCore2Rop(handles);
+    if (name == "hw_core2_rop_add") return TestCore2RopAdd(handles);
+    if (name == "hw_core2_rop_depth") return TestCore2RopDepth(handles);
     if (name == "hw_core2_road_sheen") return TestCore2RoadSheen(handles);
     if (name == "hw_core2_shader_cache") return TestCore2ShaderCache(handles);
     if (name == "hw_core2_no_ingame_compile") return TestCore2NoIngameCompile(handles);

@@ -91,6 +91,10 @@ hw_add_shader(hw_pixel_uber_core2_rop "${HW_SHADER_DIR}/hw_pixel_uber.frag" frag
               HWR_PALETTE_ROW=1)
 hw_add_shader(hw_pixel_uber_core2_rop_blend "${HW_SHADER_DIR}/hw_pixel_uber.frag" frag DEFINES HWR_FLAT_COLOUR=0 HWR_ROP=2
               HWR_PALETTE_ROW=1)
+# TASK-090 step 5: draws whose depth test a depth attachment decides, and the pass that fills one from the GS words.
+hw_add_shader(hw_pixel_uber_core2_rop_depth "${HW_SHADER_DIR}/hw_pixel_uber.frag" frag DEFINES HWR_FLAT_COLOUR=0 HWR_ROP=3
+              HWR_PALETTE_ROW=1)
+hw_add_shader(core2_depth_sync "${HW_SHADER_DIR}/core2_depth_sync.frag" frag)
 # M10 GLM kernels (IN-347): texture decode from the GLM and target swizzle into the GLM.
 hw_add_shader(hw_glm_decode "${HW_SHADER_DIR}/hw_glm_decode.comp" comp)
 hw_add_shader(hw_glm_swizzle "${HW_SHADER_DIR}/hw_glm_swizzle.comp" comp)

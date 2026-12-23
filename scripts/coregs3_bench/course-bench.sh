@@ -10,6 +10,8 @@
 # of a prepared shader cache: a session records the variants it met, and the next one with the same folder would then draw with
 # the general pipeline. Prints the mean of each side, the spread of its equal runs and the change (course_bench_table.py).
 # Any other name in SIDES takes its switches from SIDE_<name>, as SIDE_depth="GT4_COREGS3_COURSE=1 GT4_CORE2_ROP=1" (step 5).
+# CACHE_<name>=<tag> gives a side a prepared cache of its own, course-cache-clean-x<scale>-<CARD>-<tag>: other ways of drawing ask for
+# other variants.
 # GT4_HW_ADAPTER=<name of the card> picks the card; each card has a prepared shader cache of its own. CARD=<word> names the runs.
 # env: FRAMES LO HI (the measured VBlanks) SCALE=3
 #      CEILING=1 measures the ceiling of the track instead: the sides are off and the race without the track's GS work (the VU1
@@ -38,7 +40,9 @@ runs=(); labels=(); n=0
 for name in "${turns[@]}"; do
   n=$((n + 1)); turn=${CARD:+$CARD-x$scale-}$name-$n; labels+=("$name-$n")
   cache=$GT4_BENCH_OUT/course-cache-run
-  rm -rf "$cache"; cp -r "$clean" "$cache"
+  own=CACHE_$name; prepared=$clean; [ -n "${!own}" ] && prepared=$GT4_BENCH_OUT/course-cache-clean-x$scale${CARD:+-$CARD}-${!own}
+  [ -e "$prepared/prepared.bin" ] || { echo "no prepared cache at $prepared"; exit 1; }
+  rm -rf "$cache"; cp -r "$prepared" "$cache"
   case $name in
     off) side=(GT4_COREGS3_COURSE=0 GT4_COREGS3_CARS=0) ;;
     track) side=(GT4_COREGS3_COURSE=1 GT4_COREGS3_CARS=0) ;;
