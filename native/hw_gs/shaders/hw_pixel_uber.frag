@@ -44,6 +44,9 @@ layout(location = 5) noperspective in float in_z;
 layout(location = 6) flat in uint in_palette_row;
 #endif
 
+#ifndef HWR_SAMPLED
+#define HWR_SAMPLED 0
+#endif
 layout(std140, set = 0, binding = 0) uniform PixelStateBlock {
     uint format;
     uint fbmsk;
@@ -99,6 +102,13 @@ layout(std140, set = 0, binding = 0) uniform PixelStateBlock {
     // TASK-090 2D overlay split: 1 when this batch draws the 2D layer into the split overlay target (RGBA8 words,
     // alpha = accumulated coverage; see hw_pixel_core.glsl). 0 for every faithful draw.
     uint split_overlay;
+#if HWR_SAMPLED
+    // TASK-090 step 5: one texel of the images at bindings 3 and 4 as a fraction of their size, for the gathers.
+    float texel_step_x;
+    float texel_step_y;
+    float scaled_step_x;
+    float scaled_step_y;
+#endif
 } state;
 
 // IN-437: specialised pipelines. A pipeline may give any of the draw-state fields that choose the code paths
@@ -175,6 +185,9 @@ layout(constant_id = 101) const uint SPEC_MIP_ANISO = kDynamic;  // tex_origin_x
 #ifndef HWR_ROP
 #define HWR_ROP 0
 #endif
+#ifndef HWR_KEEP_DEPTH
+#define HWR_KEEP_DEPTH 0
+#endif
 #if HWR_ROP
 // IN-481: a draw that reads nothing back writes through colour attachments (byte views of the same words), with the
 // lanes it keeps masked by the pipeline: the GPU's own output path instead of storage writes. The word is exact: a byte
@@ -203,7 +216,16 @@ layout(set = 0, binding = 2, r32ui) coherent uniform uimage2D hw_depth;
 layout(set = 0, binding = 1, r32ui) uniform uimage2D hw_frame;
 layout(set = 0, binding = 2, r32ui) uniform uimage2D hw_depth;
 #endif
+#if HWR_SAMPLED
+// TASK-090 step 5 (GT4_CORE2_SAMPLED, core 2): the textures and palettes through the texture unit. The same whole words: a fetch by
+// integer coordinate filters nothing, and a gather returns the four words around a corner in one access.
+layout(set = 0, binding = 3) uniform usampler2D hw_texels;
+layout(constant_id = 105) const uint SPEC_GATHER = 0u;
+#define TEXEL_WORD(image, at) texelFetch(image, at, 0).x
+#else
 layout(set = 0, binding = 3, r32ui) uniform readonly uimage2D hw_texels;
+#define TEXEL_WORD(image, at) imageLoad(image, at).x
+#endif
 
 // IN-384 follow-up: set from the top bit of the tex_scale push word (the GPU drawer's GT4_HW_SCALED_FILTER=linear).
 bool g_force_linear = false;
@@ -242,7 +264,11 @@ layout(push_constant) uniform VertexPush {
 } pc;
 
 // IN-374 (06.8): a texture copied from a resident target's scaled image, s x s texels per native texel.
+#if HWR_SAMPLED
+layout(set = 0, binding = 4) uniform usampler2D hw_texels_scaled;
+#else
 layout(set = 0, binding = 4, r32ui) uniform readonly uimage2D hw_texels_scaled;
+#endif
 
 #ifndef HWR_EARLY_Z
 #define HWR_EARLY_Z 0
@@ -295,13 +321,38 @@ int palette_row() {
 #endif
 }
 
-ivec4 fetch_texel(int x, int y) {
+// The colour of a texel of the image at binding 3 from its stored word.
+ivec4 texel_of_word(uint raw) {
     if (ST_TEXEL_KIND == HW_TEXEL_INDEXED) {
-        uint index = imageLoad(hw_texels, ivec2(x, y)).x & 255u;
-        uint entry = imageLoad(hw_texels_scaled, ivec2(int(index), palette_row())).x;
+        uint entry = TEXEL_WORD(hw_texels_scaled, ivec2(int(raw & 255u), palette_row()));
         return hw_texel_colour(HW_TEXEL_RGBA8, entry, state.ta0, state.ta1, ST_AEM != 0u);
     }
-    uint raw = imageLoad(hw_texels, ivec2(x + int(state.tex_origin_x), y + int(state.tex_origin_y))).x;
+    return hw_texel_colour(ST_TEXEL_KIND, raw, state.ta0, state.ta1, ST_AEM != 0u);
+}
+
+// The bilinear blend of four texels with the 4-bit weights fx, fy.
+ivec4 blend_four(ivec4 c00, ivec4 c10, ivec4 c01, ivec4 c11, int fx, int fy) {
+    return (c00 * ((16 - fx) * (16 - fy)) + c10 * (fx * (16 - fy)) + c01 * ((16 - fx) * fy) + c11 * (fx * fy)) >> 8;
+}
+
+#if HWR_SAMPLED
+// The words of the texels (x, y), (x + 1, y), (x, y + 1) and (x + 1, y + 1): a gather at the corner they share, which is half a texel
+// from every other footprint.
+uvec4 gather_words(int x, int y) {
+    return textureGather(hw_texels, vec2(float(x + 1) * state.texel_step_x, float(y + 1) * state.texel_step_y)).wzxy;
+}
+uvec4 gather_scaled_words(int x, int y) {
+    return textureGather(hw_texels_scaled, vec2(float(x + 1) * state.scaled_step_x, float(y + 1) * state.scaled_step_y)).wzxy;
+}
+#endif
+
+ivec4 fetch_texel(int x, int y) {
+    if (ST_TEXEL_KIND == HW_TEXEL_INDEXED) {
+        uint index = TEXEL_WORD(hw_texels, ivec2(x, y)) & 255u;
+        uint entry = TEXEL_WORD(hw_texels_scaled, ivec2(int(index), palette_row()));
+        return hw_texel_colour(HW_TEXEL_RGBA8, entry, state.ta0, state.ta1, ST_AEM != 0u);
+    }
+    uint raw = TEXEL_WORD(hw_texels, ivec2(x + int(state.tex_origin_x), y + int(state.tex_origin_y)));
     return hw_texel_colour(ST_TEXEL_KIND, raw, state.ta0, state.ta1, ST_AEM != 0u);
 }
 
@@ -321,7 +372,7 @@ ivec4 fetch_texel_scaled(int x, int y, int s) {
     // IN-384 follow-up: the scaled texel image holds exactly this texture at (0, 0) (the copy in Execute places it
     // there, sized to the sampled footprint), so the 1x atlas origin must NOT be added here: adding it made every
     // texture after the first in a run sample the wrong region (the leaking cuts on the car at 6x).
-    uint raw = imageLoad(hw_texels_scaled, ivec2(x, y)).x;
+    uint raw = TEXEL_WORD(hw_texels_scaled, ivec2(x, y));
     return hw_texel_colour(ST_TEXEL_KIND, raw, state.ta0, state.ta1, ST_AEM != 0u);
 }
 
@@ -335,11 +386,11 @@ ivec4 fetch_level(int level, int x, int y) {
         oy = h - (h >> (level - 1));
     }
     if (ST_TEXEL_KIND == HW_TEXEL_INDEXED) {
-        uint index = imageLoad(hw_texels, ivec2(x + ox, y + oy)).x & 255u;
-        uint entry = imageLoad(hw_texels_scaled, ivec2(int(index), palette_row())).x;
+        uint index = TEXEL_WORD(hw_texels, ivec2(x + ox, y + oy)) & 255u;
+        uint entry = TEXEL_WORD(hw_texels_scaled, ivec2(int(index), palette_row()));
         return hw_texel_colour(HW_TEXEL_RGBA8, entry, state.ta0, state.ta1, ST_AEM != 0u);
     }
-    uint raw = imageLoad(hw_texels, ivec2(x + ox, y + oy)).x;
+    uint raw = TEXEL_WORD(hw_texels, ivec2(x + ox, y + oy));
     return hw_texel_colour(ST_TEXEL_KIND, raw, state.ta0, state.ta1, ST_AEM != 0u);
 }
 
@@ -364,6 +415,13 @@ ivec4 sample_level(int level, int uvs, int uvt, bool linear) {
     int y1 = wrap_texel((bt >> 4) + 1, lh, ST_WRAP_T, min_t, max_t);
     int fx = bs & 15;
     int fy = bt & 15;
+#if HWR_SAMPLED
+    if (SPEC_GATHER != 0u && x1 == x0 + 1 && y1 == y0 + 1) {
+        const int h = 1 << int(state.tex_log2_h);
+        const uvec4 words = level > 0 ? gather_words(x0 + (1 << int(state.tex_log2_w)), y0 + h - (h >> (level - 1))) : gather_words(x0, y0);
+        return blend_four(texel_of_word(words.x), texel_of_word(words.y), texel_of_word(words.z), texel_of_word(words.w), fx, fy);
+    }
+#endif
     ivec4 c00 = fetch_level(level, x0, y0);
     ivec4 c10 = fetch_level(level, x1, y0);
     ivec4 c01 = fetch_level(level, x0, y1);
@@ -446,6 +504,15 @@ ivec4 sample_texture_scaled(int uvs, int uvt, int s) {
     int y1 = wrap_scaled((bt >> 4) + 1, s, state.tex_log2_h, ST_WRAP_T, state.wrap_min_t, state.wrap_max_t);
     int fx = bs & 15;
     int fy = bt & 15;
+#if HWR_SAMPLED
+    if (SPEC_GATHER != 0u && x1 == x0 + 1 && y1 == y0 + 1) {
+        const uvec4 words = gather_scaled_words(x0, y0);
+        return blend_four(hw_texel_colour(ST_TEXEL_KIND, words.x, state.ta0, state.ta1, ST_AEM != 0u),
+                          hw_texel_colour(ST_TEXEL_KIND, words.y, state.ta0, state.ta1, ST_AEM != 0u),
+                          hw_texel_colour(ST_TEXEL_KIND, words.z, state.ta0, state.ta1, ST_AEM != 0u),
+                          hw_texel_colour(ST_TEXEL_KIND, words.w, state.ta0, state.ta1, ST_AEM != 0u), fx, fy);
+    }
+#endif
     ivec4 c00 = fetch_texel_scaled(x0, y0, s);
     ivec4 c10 = fetch_texel_scaled(x1, y0, s);
     ivec4 c01 = fetch_texel_scaled(x0, y1, s);
@@ -476,6 +543,12 @@ ivec4 sample_texture(int uvs, int uvt) {
     int y1 = wrap_texel((bt >> 4) + 1, state.tex_log2_h, ST_WRAP_T, state.wrap_min_t, state.wrap_max_t);
     int fx = bs & 15;
     int fy = bt & 15;
+#if HWR_SAMPLED
+    if (SPEC_GATHER != 0u && x1 == x0 + 1 && y1 == y0 + 1) {
+        const uvec4 words = gather_words(x0 + (ST_TEXEL_KIND == HW_TEXEL_INDEXED ? 0 : int(state.tex_origin_x)), y0 + (ST_TEXEL_KIND == HW_TEXEL_INDEXED ? 0 : int(state.tex_origin_y)));
+        return blend_four(texel_of_word(words.x), texel_of_word(words.y), texel_of_word(words.z), texel_of_word(words.w), fx, fy);
+    }
+#endif
     ivec4 c00 = fetch_texel(x0, y0);
     ivec4 c10 = fetch_texel(x1, y0);
     ivec4 c01 = fetch_texel(x0, y1);
@@ -501,7 +574,7 @@ float wrap_replaced(float u, uint log2_size, uint mode, uint minimum, uint maxim
 }
 
 ivec4 fetch_replaced(int x, int y) {
-    return hw_texel_colour(HW_TEXEL_RGBA8, imageLoad(hw_texels, ivec2(x, y)).x, 0u, 0u, false);
+    return hw_texel_colour(HW_TEXEL_RGBA8, TEXEL_WORD(hw_texels, ivec2(x, y)), 0u, 0u, false);
 }
 
 ivec4 sample_replaced() {
@@ -739,5 +812,10 @@ void main() {
 #endif
 #if HWR_INTERLOCK
     endInvocationInterlockARB();
+#endif
+#if HWR_KEEP_DEPTH
+    // TASK-090 step 5: the depth attachment of the target follows the word just stored, in primitive order as the interlock.
+    if (!o.depth_written) discard;
+    gl_FragDepth = float(hw_clamp_z(f.z, s.zformat)) * (1.0 / 4294967296.0);
 #endif
 }

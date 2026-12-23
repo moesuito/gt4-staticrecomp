@@ -29,6 +29,9 @@ struct Core2Counters {
     std::uint64_t ropBatches = 0;         // IN-481, from the GPU's counters
     std::uint64_t ropDepthBatches = 0;   // TASK-090 step 5: batches tested by a depth attachment
     std::uint64_t depthSyncs = 0;        // and the stale rectangles copied into one
+    std::uint64_t keepDepthBatches = 0;  // and the batches of storage writes that kept one current
+    std::uint64_t fullBarriers = 0;      // B4, from the GPU's counters
+    std::uint64_t clutLoadsDropped = 0;  // TASK-090 step 5, from the GPU's counters
     std::uint64_t roadSheensSkipped = 0;  // IN-501, from the GPU's counters
     std::uint64_t sheensEarly = 0;        // IN-503, from the GPU's counters
     std::uint64_t depthPeekWaits = 0;     // IN-492, from the GPU's counters

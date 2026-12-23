@@ -142,6 +142,13 @@ inline bool ShapesMayShareAPixel(const PrimitiveShape &a, const PrimitiveShape &
   return !EdgeSeparates(a, b) && !EdgeSeparates(b, a);
 }
 
+// TASK-090 step 5: a rectangle of an image in native pixels, both ends included (Impl::Use).
+struct AccessRect {
+  std::int32_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+  bool meets(const AccessRect &o) const { return x0 <= o.x1 && o.x0 <= x1 && y0 <= o.y1 && o.y0 <= y1; }
+  bool holds(const AccessRect &o) const { return x0 <= o.x0 && y0 <= o.y0 && x1 >= o.x1 && y1 >= o.y1; }
+};
+
 // IN-464: a set of the GLM's 512 pages of 8 KiB (32 blocks each), for page-granular GLM hazards (Impl::order).
 struct GlmPages {
   std::array<std::uint64_t, 8> bits{};
@@ -385,6 +392,14 @@ struct Gpu::Impl {
   VkShaderModule deinterlaceModule = VK_NULL_HANDLE, fxaaModule = VK_NULL_HANDLE;
   VkPipeline deinterlacePipeline = VK_NULL_HANDLE, fxaaPipeline = VK_NULL_HANDLE;
 
+  // TASK-090 step 5: the pixel stage reads textures and palettes through the texture unit instead of as storage images: the same words,
+  // but from the texture cache. GT4_CORE2_SAMPLED=1 fetches them one by one, =2 also gathers the four words of a bilinear sample in one
+  // access. Off by default. Read once, at Init: it decides the descriptor types, the image usage and the pixel stages.
+  const std::uint32_t sampledTextures = [] {
+    const char *text = std::getenv("GT4_CORE2_SAMPLED");
+    return text ? static_cast<std::uint32_t>(std::clamp<long>(std::strtol(text, nullptr, 10), 0, 2)) : 0u;
+  }();
+  VkSampler wordSampler = VK_NULL_HANDLE;
   VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
   VkPipelineLayout drawLayout = VK_NULL_HANDLE;
   VkPipeline overlayComposePipeline = VK_NULL_HANDLE, overlayMergePipeline = VK_NULL_HANDLE;
@@ -416,9 +431,14 @@ struct Gpu::Impl {
   // attachment first copies it over (core2_depth_sync.frag, a pass of its own).
   bool ropDepthOn = false;
   bool ropPlainOn = false;  // IN-481's own draws; GT4_CORE2_ROP=0 with the depth attachment on leaves only its draws
-  VkRenderPass ropPassDepth = VK_NULL_HANDLE, depthSyncPass = VK_NULL_HANDLE;
+  VkRenderPass ropPassDepth = VK_NULL_HANDLE, depthSyncPass = VK_NULL_HANDLE, depthClearPass = VK_NULL_HANDLE;
   VkShaderModule ropDepthModule = VK_NULL_HANDLE, depthSyncModule = VK_NULL_HANDLE, depthSyncVertexModule = VK_NULL_HANDLE;
   VkPipeline depthSyncPipeline = VK_NULL_HANDLE;
+  // A batch of storage writes that also writes the depth (GT4's blended car and track parts) keeps the attachment current itself:
+  // it is the pass's only attachment, and its pixel stage writes the same Z there. GT4_CORE2_KEEP_DEPTH=0: a stale rectangle (A/B).
+  const bool keepDepth = std::getenv("GT4_CORE2_KEEP_DEPTH") == nullptr || std::strcmp(std::getenv("GT4_CORE2_KEEP_DEPTH"), "0") != 0;
+  VkShaderModule interlockDepthModule = VK_NULL_HANDLE;
+  static constexpr std::uint32_t kKeepDepthWord = 0x20000000u;  // its ROP slot in the variant key
   struct DepthAttachment {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -426,6 +446,8 @@ struct Gpu::Impl {
     std::uint32_t width = 0, height = 0;
     VkDeviceSize bytes = 0;
     std::int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // stale: output pixels, half-open; empty when current
+    bool cleared = false;  // everything outside the stale rectangle is `clearValue`, but not yet in the attachment
+    float clearValue = 0.0f;
   };
   std::unordered_map<std::uint32_t, DepthAttachment> depthAttachments;  // by the serial of the image with the words
   std::vector<DepthAttachment> freeDepthAttachments;                    // of images that are gone, for the next of their size
@@ -545,16 +567,14 @@ struct Gpu::Impl {
                                 &barrier);
   }
 
-  // The words were just cleared to `word` as a whole: so is the attachment, which also gives the GPU its fast clear.
+  // The words were just cleared to `word` as a whole. The attachment is cleared by a render pass of its own before its next use
+  // (depthClearPass), so a clear nobody draws over costs nothing.
   void clear_depth_attachment(std::uint32_t serial, std::uint32_t word) {
     const auto found = depthAttachments.find(serial);
     if (found == depthAttachments.end()) return;
     DepthAttachment &d = found->second;
-    depth_layout(d, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    const VkClearDepthStencilValue value{static_cast<float>(word & 0x00FFFFFFu) * (1.0f / 4294967296.0f), 0};
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    gt4_hwd_vkCmdClearDepthStencilImage(cmd, d.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
-    depth_layout(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    d.cleared = true;
+    d.clearValue = static_cast<float>(word & 0x00FFFFFFu) * (1.0f / 4294967296.0f);
     d.x0 = d.y0 = d.x1 = d.y1 = 0;
   }
   VkPipeline pipelines[3] = {};  // points, lines, triangles
@@ -951,6 +971,7 @@ struct Gpu::Impl {
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (sampledTextures != 0) info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     const VkFormat ropFormats[2] = {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM};
@@ -1126,6 +1147,11 @@ struct Gpu::Impl {
     return module;
   }
 
+  // A pixel stage in the build GT4_CORE2_SAMPLED asks for.
+  VkShaderModule pixel_module(const std::uint32_t *words, std::size_t count, const std::uint32_t *sampledWords, std::size_t sampledCount, std::string &error) {
+    return sampledTextures != 0 ? make_module(sampledWords, sampledCount, error) : make_module(words, count, error);
+  }
+
   // `pointQuad` (TASK-179): the point pipeline without largePoints: the HWR_POINT_QUAD vertex stage, a triangle list, and
   // the vertex record read per instance.
   VkPipeline make_graphics(VkPrimitiveTopology topology, VkShaderModule fragment, std::string &error,
@@ -1155,6 +1181,10 @@ struct Gpu::Impl {
     const std::uint32_t earlyZValue = sheenEarlyOut ? 3u : earlyOut ? 2u : earlyZ ? 1u : 0u;
     entries[count++] = {103u, static_cast<std::uint32_t>(bytes), 4};
     std::memcpy(data + bytes, &earlyZValue, 4);
+    bytes += 4;
+    const std::uint32_t gather = sampledTextures == 2u ? 1u : 0u;  // TASK-090 step 5
+    entries[count++] = {105u, static_cast<std::uint32_t>(bytes), 4};
+    std::memcpy(data + bytes, &gather, 4);
     bytes += 4;
     const VkSpecializationInfo withEarlyZ{count, entries, bytes, data};
     stages[1].pSpecializationInfo = &withEarlyZ;
@@ -1233,7 +1263,13 @@ struct Gpu::Impl {
     info.layout = drawLayout;
     info.renderPass = rop == 0 ? renderPass : rop_depth_compare(rop) != 0 ? ropPassDepth : rop_depth_mask(rop) != 0 ? ropPassBoth : ropPassFrame;
     VkPipelineDepthStencilStateCreateInfo depthTest{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    if (const std::uint32_t compare = rop_depth_compare(rop)) {
+    if (rop == kKeepDepthWord) {
+      blend.attachmentCount = 0;
+      info.renderPass = depthSyncPass;
+      depthTest.depthTestEnable = depthTest.depthWriteEnable = VK_TRUE;
+      depthTest.depthCompareOp = VK_COMPARE_OP_ALWAYS;  // the pixel stage has tested, inside the interlock
+      info.pDepthStencilState = &depthTest;
+    } else if (const std::uint32_t compare = rop_depth_compare(rop)) {
       depthTest.depthTestEnable = VK_TRUE;
       depthTest.depthWriteEnable = rop_depth_mask(rop) != 0 ? VK_TRUE : VK_FALSE;
       depthTest.depthCompareOp = compare == 2u ? VK_COMPARE_OP_GREATER_OR_EQUAL : compare == 3u ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_ALWAYS;
@@ -1361,10 +1397,16 @@ struct Gpu::Impl {
   static std::uint32_t rop_depth_mask(std::uint32_t word) { return (word >> 5) & 15u; }
   // TASK-090 step 5: bits 13-14, the test of the depth attachment as the GS's ZTST (1 ALWAYS, 2 GEQUAL, 3 GREATER); 0 without one.
   static std::uint32_t rop_depth_compare(std::uint32_t word) { return word >= kPlainWord ? 0u : (word >> 13) & 3u; }
+  // A batch of storage writes with this state can keep a depth attachment current: it writes Z24.
+  bool keeps_depth(const std::uint32_t *f) const {
+    namespace g = gpu::gpufield;
+    return ropDepthOn && keepDepth && interlock && f[g::Ztest] != 0 && f[g::Zmsk] == 0 && f[g::Ztst] != 0u && f[g::Zformat] == 1u;
+  }
   // Whether this renderer draws a variant with this ROP slot at all (a list may come from another card or other switches).
   bool draws_rop_word(std::uint32_t word) const {
     if (word == 0) return true;
     if (word == kPlainWord || word == kPlainSheenWord) return plainDisjoint;
+    if (word == kKeepDepthWord) return ropDepthOn && keepDepth && interlock;
     if (rop_adds(word) && !ropAdd) return false;
     if (rop_depth_compare(word) != 0) return ropDepthOn;
     return ropPlainOn && !(rop_blend_mode(word) && ropBlendModule == VK_NULL_HANDLE);
@@ -1537,7 +1579,7 @@ struct Gpu::Impl {
     const std::uint32_t word = key[kSpecFieldCount + 2];
     const bool sheen = word == kPlainSheenWord;
     const std::uint32_t rop = word == kPlainWord || sheen ? 0u : word;
-    return make_graphics(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, word == kPlainWord || sheen ? fragmentModule : rop != 0 ? (rop_depth_compare(rop) != 0 ? ropDepthModule : rop_blend_mode(rop) ? ropBlendModule : ropModule) : interlock ? interlockModule : fragmentModule,
+    return make_graphics(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, word == kPlainWord || sheen ? fragmentModule : rop != 0 ? (rop == kKeepDepthWord ? interlockDepthModule : rop_depth_compare(rop) != 0 ? ropDepthModule : rop_blend_mode(rop) ? ropBlendModule : ropModule) : interlock ? interlockModule : fragmentModule,
                          error, &info, rop, sheen, false, (key[kSpecFieldCount] & 0x10000000u) != 0);  // the driver caches
   }
 
@@ -1594,6 +1636,8 @@ struct Gpu::Impl {
     h = hash_shader_words(h, sh::hw_pixel_uber_core2_rop_words, sh::hw_pixel_uber_core2_rop_word_count);
     h = hash_shader_words(h, sh::hw_pixel_uber_core2_rop_blend_words, sh::hw_pixel_uber_core2_rop_blend_word_count);
     h = hash_shader_words(h, sh::hw_pixel_uber_core2_rop_depth_words, sh::hw_pixel_uber_core2_rop_depth_word_count);
+    h = hash_shader_words(h, sh::hw_pixel_uber_core2_interlock_depth_words, sh::hw_pixel_uber_core2_interlock_depth_word_count);
+    h = hash_shader_words(h, sh::hw_pixel_uber_core2_interlock_sampled_words, sh::hw_pixel_uber_core2_interlock_sampled_word_count);
     shaderSetHash = h;
     // A cache from another driver or card is refused by the driver through its own header: it then starts empty.
     const std::vector<std::uint8_t> compiled = read_whole_file(shaderCacheFolder / "pipelines.bin");
@@ -1705,7 +1749,7 @@ struct Gpu::Impl {
     stamp.vendorId = deviceProperties.vendorID;
     stamp.deviceId = deviceProperties.deviceID;
     stamp.driverVersion = deviceProperties.driverVersion;
-    stamp.paths = (ropPlainOn ? 1u : 0u) | (ropDepthOn ? 128u : 0u) | (ropAdd ? 256u : 0u) | (plainDisjoint ? 2u : 0u) | (interlock ? 4u : 0u) | (earlyOut ? 8u : 0u) | (earlyZ ? 16u : 0u) |
+    stamp.paths = (ropPlainOn ? 1u : 0u) | (ropDepthOn ? 128u : 0u) | (ropAdd ? 256u : 0u) | (keepDepth ? 512u : 0u) | (sampledTextures << 10) | (plainDisjoint ? 2u : 0u) | (interlock ? 4u : 0u) | (earlyOut ? 8u : 0u) | (earlyZ ? 16u : 0u) |
                   (ropBlendModule ? 32u : 0u) | (sheenEarly ? 64u : 0u);
     std::memcpy(stamp.cacheUuid, deviceProperties.pipelineCacheUUID, VK_UUID_SIZE);
     // TASK-204: the list the sessions recorded. The prepare writes the stamp of the list it compiled, so a session that
@@ -1771,7 +1815,8 @@ struct Gpu::Impl {
         if (sources[i][kSpecFieldCount + 2] != 0) continue;
         std::uint32_t fields[gpu::gpufield::Count] = {};
         for (std::uint32_t slot = 0; slot < kSpecFieldCount; ++slot) fields[kSpecFields[slot]] = sources[i][slot];
-        const std::uint32_t word = rop_word(fields, false, ropDepthOn, ropAdd);
+        std::uint32_t word = rop_word(fields, false, ropDepthOn, ropAdd);
+        if (word == 0 && keeps_depth(fields)) word = kKeepDepthWord;
         if (word == 0) continue;
         SpecKey attached = sources[i];
         attached[kSpecFieldCount + 2] = word;
@@ -2309,14 +2354,27 @@ struct Gpu::Impl {
 
   // Diagnostics (TASK-090 step 5): GT4_CORE2_CEILING_BARRIERS=1 leaves out the barriers order() and flush_draws() find necessary, so
   // the GPU overlaps work that depends on each other. The pictures are WRONG. It measures the most that narrower barriers can give.
-  const bool ceilingBarriers = std::getenv("GT4_CORE2_CEILING_BARRIERS") != nullptr;
+  // =<words> leaves out only those whose command or hazard is one of the comma-separated names of the barrier trace ("patch (cpu words)",
+  // "clut buffer", "draws").
+  const char *const ceilingBarriers = std::getenv("GT4_CORE2_CEILING_BARRIERS");
+  bool left_out_for_ceiling() const {
+    const bool hazardOnly = *barrierKind != 0 || std::strcmp(barrierLabel, "draws") == 0;
+    if (ceilingBarriers == nullptr || !hazardOnly) return false;
+    if (std::strcmp(ceilingBarriers, "1") == 0) return true;
+    for (const char *at = ceilingBarriers; *at != 0;) {
+      const char *end = std::strchr(at, ',');
+      const std::string_view name(at, end ? static_cast<std::size_t>(end - at) : std::strlen(at));
+      if (name == barrierLabel || name == barrierKind) return true;
+      at = end ? end + 1 : at + name.size();
+    }
+    return false;
+  }
 
   void full_barrier(const char *why = __builtin_FUNCTION()) {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    const bool hazardOnly = *barrierKind != 0 || std::strcmp(barrierLabel, "draws") == 0;
-    if (!(ceilingBarriers && hazardOnly)) {
+    if (!left_out_for_ceiling()) {
       gt4_hw_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
                                   &barrier, 0, nullptr, 0, nullptr);
     }
@@ -2353,12 +2411,21 @@ struct Gpu::Impl {
   // every command again (A/B).
   enum : unsigned { kGlmBuffer = 1u, kClutBuffer = 2u };
   static constexpr std::uint32_t kWholeImage = 0xFFFFFFFFu;
+  // TASK-090 step 5, row R2 of STUDY-BARRIER-SCOPE.md (GT4_CORE2_HAZARD_RECTS=1, off by default): an access may name the rectangle of
+  // the image it touches, in native pixels, both ends included. Two accesses that share no pixel need no order, so patches into
+  // different places of one target, and draws elsewhere on it, neither wait for each other nor end the render pass.
+  static constexpr std::uint32_t kRectOfImage = 0xFFFFFFFEu;
+  const bool hazardRects = std::getenv("GT4_CORE2_HAZARD_RECTS") != nullptr && std::strcmp(std::getenv("GT4_CORE2_HAZARD_RECTS"), "0") != 0;
   struct Use {
     std::uint32_t serial = 0;  // 0: no image
     std::uint32_t region = kWholeImage;
+    AccessRect rect{};
     Use(const Image *image) : serial(image ? image->serial : 0u) {}
     Use(const Image *image, std::uint32_t row) : serial(image ? image->serial : 0u), region(row) {}
+    Use(const Image *image, const AccessRect &area) : serial(image ? image->serial : 0u), region(kRectOfImage), rect(area) {}
   };
+  // A rectangle of an image as an access: the whole image without the switch.
+  Use use_of(const Image *image, const AccessRect &area) const { return hazardRects ? Use(image, area) : Use(image); }
   // IN-447 (TASK-027 CPU survey, front R2): the images a set touches live in a flat table with generation stamps (an
   // open-addressing index by serial into an entry array), so clear() frees nothing and adding an image after a barrier
   // allocates nothing once the arrays are warm. The answers are those of the former unordered_map of row vectors.
@@ -2367,6 +2434,7 @@ struct Gpu::Impl {
       std::uint32_t serial = 0;
       bool whole = false;
       std::vector<std::uint32_t> rows;  // kept allocated across clears
+      std::vector<AccessRect> rects;    // at most kMaxRects; then the last one grows
     };
     struct Slot {
       std::uint32_t serial = 0;
@@ -2400,6 +2468,7 @@ struct Gpu::Impl {
         entry.serial = serial;
         entry.whole = false;
         entry.rows.clear();
+        entry.rects.clear();
         slot = Slot{serial, generation, static_cast<std::uint32_t>(live)};
         ++live;
         return entry;
@@ -2415,27 +2484,63 @@ struct Gpu::Impl {
         slots[i] = Slot{entries[e].serial, generation, static_cast<std::uint32_t>(e)};
       }
     }
-    void add(std::uint32_t serial, std::uint32_t region) {
+    static constexpr std::size_t kMaxRects = 32;
+    void add(const Use &use) { add(use.serial, use.region, use.rect); }
+    void add(std::uint32_t serial, std::uint32_t region, const AccessRect &rect = {}) {
       if (serial == 0) return;
       Entry &entry = insert(serial);
       if (region == kWholeImage) {
         entry.whole = true;
+      } else if (region == kRectOfImage) {
+        if (entry.whole) return;
+        for (const AccessRect &known : entry.rects) {
+          if (known.holds(rect)) return;
+        }
+        if (entry.rects.size() < kMaxRects) {
+          entry.rects.push_back(rect);
+        } else {
+          AccessRect &last = entry.rects.back();
+          last = {std::min(last.x0, rect.x0), std::min(last.y0, rect.y0), std::max(last.x1, rect.x1), std::max(last.y1, rect.y1)};
+        }
       } else if (!entry.whole && std::find(entry.rows.begin(), entry.rows.end(), region) == entry.rows.end()) {
         entry.rows.push_back(region);
       }
     }
-    bool conflicts(std::uint32_t serial, std::uint32_t region) const {
+    bool conflicts(const Use &use) const { return conflicts(use.serial, use.region, use.rect); }
+    bool conflicts(std::uint32_t serial, std::uint32_t region, const AccessRect &rect = {}) const {
       if (serial == 0) return false;
       const Entry *entry = find(serial);
       if (!entry) return false;
-      return entry->whole || region == kWholeImage ||
-             std::find(entry->rows.begin(), entry->rows.end(), region) != entry->rows.end();
+      if (entry->whole || region == kWholeImage) return true;
+      const bool named = region == kRectOfImage;
+      const AccessRect area = named ? rect : AccessRect{INT32_MIN, static_cast<std::int32_t>(region), INT32_MAX, static_cast<std::int32_t>(region)};
+      for (const AccessRect &known : entry->rects) {
+        if (known.meets(area)) return true;
+      }
+      if (!named) return std::find(entry->rows.begin(), entry->rows.end(), region) != entry->rows.end();
+      return std::any_of(entry->rows.begin(), entry->rows.end(),
+                         [&](std::uint32_t row) { return static_cast<std::int32_t>(row) >= rect.y0 && static_cast<std::int32_t>(row) <= rect.y1; });
+    }
+    // Whether anything `other` holds conflicts with this set.
+    bool conflicts_with(const AccessSet &other) const {
+      for (std::size_t i = 0; i < other.live; ++i) {
+        const Entry &entry = other.entries[i];
+        if (entry.whole && conflicts(entry.serial, kWholeImage)) return true;
+        for (std::uint32_t row : entry.rows) {
+          if (conflicts(entry.serial, row)) return true;
+        }
+        for (const AccessRect &rect : entry.rects) {
+          if (conflicts(entry.serial, kRectOfImage, rect)) return true;
+        }
+      }
+      return false;
     }
     void merge(const AccessSet &other) {
       for (std::size_t i = 0; i < other.live; ++i) {
         const Entry &entry = other.entries[i];
         if (entry.whole) add(entry.serial, kWholeImage);
         for (std::uint32_t row : entry.rows) add(entry.serial, row);
+        for (const AccessRect &rect : entry.rects) add(entry.serial, kRectOfImage, rect);
       }
     }
     void clear() {
@@ -2501,11 +2606,11 @@ struct Gpu::Impl {
     bool hazard = clutHazard || glmRaw || glmWar;
     bool imageRaw = false, imageWaw = false, imageWar = false;  // TASK-182: which image pair (diagnostics)
     for (const Use &use : reads) {
-      imageRaw = imageRaw || pendingWrites.conflicts(use.serial, use.region);
+      imageRaw = imageRaw || pendingWrites.conflicts(use);
     }
     for (const Use &use : writes) {
-      imageWaw = imageWaw || pendingWrites.conflicts(use.serial, use.region);
-      imageWar = imageWar || pendingReads.conflicts(use.serial, use.region);
+      imageWaw = imageWaw || pendingWrites.conflicts(use);
+      imageWar = imageWar || pendingReads.conflicts(use);
     }
     hazard = hazard || imageRaw || imageWaw || imageWar;
     if (hazard || pendingReads.size() + pendingWrites.size() > 512) {
@@ -2525,8 +2630,8 @@ struct Gpu::Impl {
     pendingBufferWrites |= bufferWrites;
     pendingGlmReads.merge(glmReads);
     pendingGlmWrites.merge(glmWrites);
-    for (const Use &use : reads) pendingReads.add(use.serial, use.region);
-    for (const Use &use : writes) pendingWrites.add(use.serial, use.region);
+    for (const Use &use : reads) pendingReads.add(use);
+    for (const Use &use : writes) pendingWrites.add(use);
   }
 
   // Declares the accesses of the compute or transfer command about to be recorded. With IN-420 the deferred draws are
@@ -2539,6 +2644,12 @@ struct Gpu::Impl {
       for (const Use &use : writes) stale_depth(use.serial, 0, 0, INT32_MAX, INT32_MAX);
     }
     staleByHand = false;
+    if (waitingClut.on) {
+      const bool entries = ((bufferReads | bufferWrites) & kClutBuffer) != 0;
+      const bool memory = (bufferWrites & kGlmBuffer) != 0 && (glmWrites == nullptr || glmWrites->meets(waitingClut.pages));
+      if (entries || memory) record_waiting_clut(waitingClutError);
+      for (const Use &use : writes) clut_before_write(use);
+    }
     if (!lazyBarriers) {  // outside_pass and after_op already order every command
       prof_begin(label);
       return;
@@ -2546,12 +2657,12 @@ struct Gpu::Impl {
     if (!deferred.empty()) {
       bool dependsOnDraws = false;
       const char *dependency = "reads what a draw writes";  // TASK-182 diagnostics
-      for (const Use &use : reads) dependsOnDraws = dependsOnDraws || drawWrites.conflicts(use.serial, use.region);
+      for (const Use &use : reads) dependsOnDraws = dependsOnDraws || drawWrites.conflicts(use);
       for (const Use &use : writes) {
-        if (!dependsOnDraws && drawWrites.conflicts(use.serial, use.region)) dependency = "writes what a draw writes";
-        else if (!dependsOnDraws && drawReads.conflicts(use.serial, use.region)) dependency = "writes what a draw reads";
-        dependsOnDraws = dependsOnDraws || drawWrites.conflicts(use.serial, use.region) ||
-                         drawReads.conflicts(use.serial, use.region);
+        if (!dependsOnDraws && drawWrites.conflicts(use)) dependency = "writes what a draw writes";
+        else if (!dependsOnDraws && drawReads.conflicts(use)) dependency = "writes what a draw reads";
+        dependsOnDraws = dependsOnDraws || drawWrites.conflicts(use) ||
+                         drawReads.conflicts(use);
       }
       if (dependsOnDraws) flush_draws(label, dependency);
     }
@@ -2561,6 +2672,117 @@ struct Gpu::Impl {
     order(reads, writes, bufferReads & ~kGlmBuffer, bufferWrites & ~kGlmBuffer, glmRead, glmWrite);
     barrierLabel = "other";
     prof_begin(label);
+  }
+
+  // TASK-090 step 5 (GT4_CORE2_LAZY_CLUT=1, off by default): GT4 loads palettes from drawn targets hundreds of times per frame and reads
+  // few of them. The last load waits here until something reads the GPU CLUT, or changes a pixel or a memory page the load reads;
+  // a load that overwrites all its entries first makes it needless (Gpu::ClutFromTarget).
+  const bool lazyClut = lazyBarriers && std::getenv("GT4_CORE2_LAZY_CLUT") != nullptr && std::strcmp(std::getenv("GT4_CORE2_LAZY_CLUT"), "0") != 0;
+  struct WaitingClut {
+    bool on = false;
+    ImageId target = kNoImage;
+    ClutTargetLoad load{};
+    std::uint32_t groups = 0;  // the entries it writes: a bit per 16 halfwords of the 512
+    Use source{static_cast<const Image *>(nullptr)};
+    GlmPages pages{};
+  };
+  WaitingClut waitingClut;
+  std::string waitingClutError;  // of a load recorded where no error can be returned; the next Draw reports it
+
+  static std::uint32_t clut_groups(const ClutTargetLoad &load) {
+    std::uint32_t groups = 0;
+    for (std::uint32_t i = 0; i < (load.eightBit ? 16u : 1u); ++i) {
+      if (load.cpsm == 0u) {  // CT32: low halfwords in the first half, high ones in the second, nothing past group 15
+        const std::uint32_t group = (load.csa & 15u) + i;
+        if (group <= 15u) groups |= 0x00010001u << group;
+      } else {
+        groups |= 1u << ((load.csa + i) & 31u);
+      }
+    }
+    return groups;
+  }
+  // IN-464: a CSM1 palette lies in the page of CBP and the next one (as the front end reports it before a load); a
+  // CSM2 TEXCLUT row can be anywhere.
+  GlmPages clut_source_pages(const ClutTargetLoad &load) const {
+    return load.csm == 0 ? glm_pages_of_blocks(load.cbp & ~31u, 64u) : GlmPages::all();
+  }
+  // The palette's pixels: its first four blocks lie in the page of CBP and at most the next one, pages the target holds as 64 x 32.
+  Use clut_source(const Image &image, const ClutTargetLoad &load) const {
+    if (load.csm != 0) return Use(&image);
+    const std::uint32_t offset = (load.cbp + 16384u - load.tbp) & 16383u, perRow = std::max(load.tbw, 1u);
+    const std::uint32_t first = offset / 32u, last = (offset + 3u) / 32u;
+    const bool sameRow = first / perRow == last / perRow;
+    const std::uint32_t left = sameRow ? first % perRow * 64u : 0u, right = sameRow ? last % perRow * 64u + 63u : perRow * 64u - 1u;
+    return use_of(&image, {static_cast<std::int32_t>(left), static_cast<std::int32_t>(first / perRow * 32u), static_cast<std::int32_t>(right),
+                           static_cast<std::int32_t>(last / perRow * 32u + 31u)});
+  }
+  bool record_waiting_clut(std::string &error) {
+    if (!waitingClut.on) return true;
+    waitingClut.on = false;
+    const Image *image = image_of(waitingClut.target);
+    return image == nullptr || record_clut_load(*image, waitingClut.load, error);
+  }
+  // Records the waiting load when a command that writes these would change what it reads.
+  void clut_before_write(const Use &use) {
+    if (!waitingClut.on || use.serial != waitingClut.source.serial) return;
+    const bool apart = use.region == kRectOfImage && waitingClut.source.region == kRectOfImage && !use.rect.meets(waitingClut.source.rect);
+    if (!apart) record_waiting_clut(waitingClutError);
+  }
+
+  bool record_clut_load(const Image &loaded, const ClutTargetLoad &load, std::string &error) {
+    const Image *const image = &loaded;
+    if (!begin_recording(error)) return false;
+    outside_pass();
+    const GlmPages palettePages = clut_source_pages(load);
+    touch("clut from target", {clut_source(loaded, load)}, {}, kGlmBuffer, kClutBuffer, &palettePages);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!allocate_set(decodeSetLayout, set, error)) return false;
+    VkDescriptorBufferInfo buffers[4] = {{glm, 0, 4u << 20},
+                                         {glmTables.buffer, 0, glmTableBytes},
+                                         {inverseCt32.buffer, 0, 2048 * 4},
+                                         {clut, 0, 512 * 4}};
+    VkDescriptorImageInfo source{VK_NULL_HANDLE, image->view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[5]{};
+    const std::uint32_t bindingOf[5] = {0, 1, 2, 3, 5};
+    for (std::uint32_t i = 0; i < 5; ++i) {
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = set;
+      writes[i].dstBinding = bindingOf[i];
+      writes[i].descriptorCount = 1;
+      if (i == 3) {
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &source;
+      } else {
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
+      }
+    }
+    update_sets(5, writes);
+    std::uint32_t push[18] = {load.cbp,
+                              load.cpsm,
+                              load.csm,
+                              load.csa,
+                              load.eightBit ? 1u : 0u,
+                              load.cbw,
+                              load.cou,
+                              load.cov,
+                              load.tbp,
+                              load.tbw,
+                              image->nativeWidth,
+                              image->nativeHeight,
+                              static_cast<std::uint32_t>(load.heldX0),
+                              static_cast<std::uint32_t>(load.heldY0),
+                              static_cast<std::uint32_t>(load.heldX1),
+                              static_cast<std::uint32_t>(load.heldY1),
+                              load.fullWord ? 1u : 0u,
+                              FloatBits(static_cast<float>(image->scale))};
+    gt4_hwd_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clutTargetPipeline);
+    gt4_hwd_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decodeLayout, 0, 1, &set, 0, nullptr);
+    gt4_hwd_vkCmdPushConstants(cmd, decodeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+    gt4_hwd_vkCmdDispatch(cmd, 4, 1, 1);  // 256 entries, 64 per group
+    after_op();
+    stats.clutTargetLoads++;
+    return true;
   }
 
   // After a compute or transfer command: a barrier at once only without IN-419 (touch orders it otherwise).
@@ -2641,6 +2863,7 @@ struct Gpu::Impl {
     VkRenderPass ropPass = VK_NULL_HANDLE;
     VkFramebuffer ropFramebuffer = VK_NULL_HANDLE;
     std::uint32_t ropWidth = 0, ropHeight = 0;
+    float clearDepth = 0.0f;  // TASK-090 step 5: the value of a depthClearPass, which draws nothing
     std::uint32_t firstCommand = 0, commandCount = 0;
     std::string profileLabel;  // S3: only while profiling
   };
@@ -2738,6 +2961,12 @@ struct Gpu::Impl {
     begin.renderPass = draw.ropPass;
     begin.framebuffer = draw.ropFramebuffer;
     begin.renderArea = {{0, 0}, {draw.ropWidth, draw.ropHeight}};
+    VkClearValue clear{};
+    clear.depthStencil.depth = draw.clearDepth;
+    if (draw.ropPass == depthClearPass) {
+      begin.clearValueCount = 1;
+      begin.pClearValues = &clear;
+    }
     gt4_hwd_vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
     stats.renderPasses++;
     renderPassOpen = true;
@@ -2774,6 +3003,10 @@ struct Gpu::Impl {
   }
 
   void record_draw(const DeferredDraw &draw, bool first) {
+    if (draw.ropPass != VK_NULL_HANDLE && draw.ropPass == depthClearPass) {  // the pass itself is the clear
+      drewSinceBarrier = true;
+      return;
+    }
     prof_begin(draw.profileLabel);
     if (draw.plain && drewSinceBarrier) fragment_barrier("plain batch, wait before (IN-496)");
     if (earlyOut) {  // IN-492
@@ -2943,22 +3176,7 @@ struct Gpu::Impl {
       if (*detail) flushKey += std::string(": ") + detail;
       ++SyncTrace::row(trace.flushes, flushKey).count;
     }
-    bool hazard = false;
-    for (std::size_t i = 0; i < drawReads.live; ++i) {
-      const AccessSet::Entry &entry = drawReads.entries[i];
-      if (entry.whole) hazard = hazard || pendingWrites.conflicts(entry.serial, kWholeImage);
-      for (std::uint32_t row : entry.rows) hazard = hazard || pendingWrites.conflicts(entry.serial, row);
-    }
-    for (std::size_t i = 0; i < drawWrites.live; ++i) {
-      const AccessSet::Entry &entry = drawWrites.entries[i];
-      if (entry.whole) {
-        hazard = hazard || pendingWrites.conflicts(entry.serial, kWholeImage) ||
-                 pendingReads.conflicts(entry.serial, kWholeImage);
-      }
-      for (std::uint32_t row : entry.rows) {
-        hazard = hazard || pendingWrites.conflicts(entry.serial, row) || pendingReads.conflicts(entry.serial, row);
-      }
-    }
+    const bool hazard = pendingWrites.conflicts_with(drawReads) || pendingWrites.conflicts_with(drawWrites) || pendingReads.conflicts_with(drawWrites);
     if (hazard) {
       // A full barrier cannot be recorded inside a render pass; a pass the self copy draw left open ends here.
       end_render_pass("a full barrier before the draws");
@@ -2979,10 +3197,11 @@ struct Gpu::Impl {
     const DeferredDraw *open = nullptr;  // the batch that began or continued the pass
     for (std::size_t i = 0; i < deferred.size(); ++i) {
       const DeferredDraw &draw = deferred[i];
-      const bool sameKind = open == nullptr ? !draw.rop : draw.rop == open->rop;
+      // Storage writes have a pass of their own without attachments, or (TASK-090 step 5) one with the depth attachment alone.
+      const bool sameKind = open == nullptr ? draw.ropPass == VK_NULL_HANDLE : draw.rop == open->rop;
       const bool newPass = !passOpen || !sameKind ||
-                           (draw.rop && (draw.ropFramebuffer != open->ropFramebuffer || draw.ropPass != open->ropPass ||
-                                         (draw.textureFromTarget && drewSinceBarrier)));
+                           (open != nullptr && (draw.ropFramebuffer != open->ropFramebuffer || draw.ropPass != open->ropPass)) ||
+                           (draw.rop && draw.textureFromTarget && drewSinceBarrier);
       if (newPass) {
         if (passOpen) {
           end_render_pass(open == nullptr || draw.rop != open->rop
@@ -2992,7 +3211,7 @@ struct Gpu::Impl {
                               : "pass change: texture from target after a draw (attachments)");
           rop_barrier();
         }
-        if (draw.rop) {
+        if (draw.ropPass != VK_NULL_HANDLE) {
           begin_rop_pass(draw);
         } else {
           begin_draw_pass();
@@ -3839,6 +4058,13 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
     for (std::uint32_t i = 1; i < 6; ++i) {
       bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     }
+    if (s.sampledTextures != 0) {
+      VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};  // nearest, one level, clamped: whole words
+      sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      if (!check(gt4_hwd_vkCreateSampler(s.device, &sampler, nullptr, &s.wordSampler), "vkCreateSampler", error)) return false;
+      for (const std::uint32_t i : {3u, 4u}) bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &s.wordSampler};
+      std::fprintf(stderr, "[core2] textures through the texture unit (GT4_CORE2_SAMPLED=%u)\n", s.sampledTextures);
+    }
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     info.bindingCount = 6;
     info.pBindings = bindings;
@@ -3875,12 +4101,13 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
                error)) return false;
   }
   {
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kTransientSets},
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kTransientSets},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * kTransientSets + 64},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kTransientSets}};
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kTransientSets},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kTransientSets}};
     VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     info.maxSets = kTransientSets;
-    info.poolSizeCount = 3;
+    info.poolSizeCount = s.sampledTextures != 0 ? 4 : 3;
     info.pPoolSizes = sizes;
     for (std::uint32_t i = 0; i < s.slotCount; ++i) {
       Impl::Slot &slot = s.slots[i];
@@ -3914,7 +4141,7 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
   s.open_shader_cache();  // IN-489
   s.vertexModule = s.make_module(hwgs::shaders::hw_vertex_core2_words, hwgs::shaders::hw_vertex_core2_word_count, error);
   s.fragmentModule =
-      s.make_module(hwgs::shaders::hw_pixel_uber_core2_words, hwgs::shaders::hw_pixel_uber_core2_word_count, error);
+      s.pixel_module(hwgs::shaders::hw_pixel_uber_core2_words, hwgs::shaders::hw_pixel_uber_core2_word_count, hwgs::shaders::hw_pixel_uber_core2_sampled_words, hwgs::shaders::hw_pixel_uber_core2_sampled_word_count, error);
   if (!s.vertexModule || !s.fragmentModule) return false;
   {
     // TASK-179: points of `scale` pixels as points where the device was created with largePoints and draws them that
@@ -3978,8 +4205,8 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
           return false;
         }
       }
-      s.ropModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_rop_words, hwgs::shaders::hw_pixel_uber_core2_rop_word_count, error);
-      s.ropBlendModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_rop_blend_words, hwgs::shaders::hw_pixel_uber_core2_rop_blend_word_count, error);
+      s.ropModule = s.pixel_module(hwgs::shaders::hw_pixel_uber_core2_rop_words, hwgs::shaders::hw_pixel_uber_core2_rop_word_count, hwgs::shaders::hw_pixel_uber_core2_rop_sampled_words, hwgs::shaders::hw_pixel_uber_core2_rop_sampled_word_count, error);
+      s.ropBlendModule = s.pixel_module(hwgs::shaders::hw_pixel_uber_core2_rop_blend_words, hwgs::shaders::hw_pixel_uber_core2_rop_blend_word_count, hwgs::shaders::hw_pixel_uber_core2_rop_blend_sampled_words, hwgs::shaders::hw_pixel_uber_core2_rop_blend_sampled_word_count, error);
       if (!s.ropModule || !s.ropBlendModule) return false;
       if (depthWanted) {
         VkAttachmentDescription depthDescription = attachment;
@@ -4004,11 +4231,21 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
         subpass.pDepthStencilAttachment = &depthAlone;
         info.attachmentCount = 1;
         info.pAttachments = &depthDescription;
+        VkSubpassDependency self{};  // the storage batches of keepDepth wait for each other inside it, as in renderPass
+        self.srcStageMask = self.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        self.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        self.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        self.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        info.dependencyCount = 1;
+        info.pDependencies = &self;
         if (!check(gt4_hwd_vkCreateRenderPass(s.device, &info, nullptr, &s.depthSyncPass), "vkCreateRenderPass", error)) return false;
-        s.ropDepthModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_rop_depth_words, hwgs::shaders::hw_pixel_uber_core2_rop_depth_word_count, error);
+        depthDescription.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        if (!check(gt4_hwd_vkCreateRenderPass(s.device, &info, nullptr, &s.depthClearPass), "vkCreateRenderPass", error)) return false;
+        s.ropDepthModule = s.pixel_module(hwgs::shaders::hw_pixel_uber_core2_rop_depth_words, hwgs::shaders::hw_pixel_uber_core2_rop_depth_word_count, hwgs::shaders::hw_pixel_uber_core2_rop_depth_sampled_words, hwgs::shaders::hw_pixel_uber_core2_rop_depth_sampled_word_count, error);
         s.depthSyncModule = s.make_module(hwgs::shaders::core2_depth_sync_words, hwgs::shaders::core2_depth_sync_word_count, error);
         s.depthSyncVertexModule = s.make_module(hwgs::shaders::core2_self_copy_vertex_words, hwgs::shaders::core2_self_copy_vertex_word_count, error);
-        if (!s.ropDepthModule || !s.depthSyncModule || !s.depthSyncVertexModule) return false;
+        s.interlockDepthModule = handles.pixelInterlock ? s.pixel_module(hwgs::shaders::hw_pixel_uber_core2_interlock_depth_words, hwgs::shaders::hw_pixel_uber_core2_interlock_depth_word_count, hwgs::shaders::hw_pixel_uber_core2_interlock_depth_sampled_words, hwgs::shaders::hw_pixel_uber_core2_interlock_depth_sampled_word_count, error) : VK_NULL_HANDLE;
+        if (!s.ropDepthModule || !s.depthSyncModule || !s.depthSyncVertexModule || (handles.pixelInterlock && !s.interlockDepthModule)) return false;
         s.depthSyncPipeline = s.make_depth_sync_pipeline(error);
         if (!s.depthSyncPipeline) return false;
         s.ropDepthOn = true;
@@ -4020,7 +4257,7 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
     if (s.ropDepthOn) std::fprintf(stderr, "[core2] depth attachments (GT4_CORE2_ROP_DEPTH=1) on\n");
   }
   if (handles.pixelInterlock) {
-    s.interlockModule = s.make_module(hwgs::shaders::hw_pixel_uber_core2_interlock_words, hwgs::shaders::hw_pixel_uber_core2_interlock_word_count, error);
+    s.interlockModule = s.pixel_module(hwgs::shaders::hw_pixel_uber_core2_interlock_words, hwgs::shaders::hw_pixel_uber_core2_interlock_word_count, hwgs::shaders::hw_pixel_uber_core2_interlock_sampled_words, hwgs::shaders::hw_pixel_uber_core2_interlock_sampled_word_count, error);
     if (!s.interlockModule) return false;
     s.interlockTriangles = s.make_graphics(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, s.interlockModule, error);
     if (!s.interlockTriangles) return false;
@@ -4250,6 +4487,7 @@ bool Gpu::GrowImage(ImageId id, std::uint32_t nativeWidth, std::uint32_t nativeH
   }
   Image &old = s.images[static_cast<std::size_t>(id)];
   if (nativeWidth <= old.nativeWidth && nativeHeight <= old.nativeHeight) return true;
+  if (s.waitingClut.on && s.waitingClut.target == id && !(s.begin_recording(error) && s.record_waiting_clut(error))) return false;
   s.flush_draws();
   Image grown;
   if (!s.make_image(grown, std::max(nativeWidth, old.nativeWidth), std::max(nativeHeight, old.nativeHeight), old.scale,
@@ -4275,6 +4513,7 @@ bool Gpu::RescaleImage(ImageId id, std::uint32_t wanted, std::string &error) {
   }
   Image &old = s.images[static_cast<std::size_t>(id)];
   if (old.scale == wanted) return true;
+  if (s.waitingClut.on && s.waitingClut.target == id && !(s.begin_recording(error) && s.record_waiting_clut(error))) return false;
   s.flush_draws();
   Image fresh;
   if (!s.make_image(fresh, old.nativeWidth, old.nativeHeight, wanted, error)) return false;
@@ -4311,6 +4550,10 @@ void Gpu::SetRoadSheenSkipped(bool skipped) { impl_->skipRoadSheen = skipped; }
 void Gpu::DestroyImage(ImageId id) {
   Impl &s = *impl_;
   if (!s.image_of(id)) return;
+  if (s.waitingClut.on && s.waitingClut.target == id && s.begin_recording(s.waitingClutError)) {
+    s.outside_pass();
+    s.record_waiting_clut(s.waitingClutError);
+  }
   s.doom(s.images[static_cast<std::size_t>(id)]);
   s.freeIds.push_back(id);
 }
@@ -4472,6 +4715,15 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     s.stats.selfTextureBatches++;
   }
   if (!s.begin_recording(error)) return false;
+  if (s.waitingClut.on) {  // TASK-090 step 5: this batch may draw over the palette's pixels
+    s.outside_pass();
+    s.clut_before_write(Impl::Use(frame));
+    s.clut_before_write(Impl::Use(depth));
+  }
+  if (!s.waitingClutError.empty()) {
+    error = s.waitingClutError;
+    return false;
+  }
   // Before anything of this batch is placed in the recording, so that the items and the draw land in the same one.
   if (hasCourse && !s.course.fits(*batch.course) && (!s.submit(false, error) || !s.begin_recording(error))) return false;
   const VkDeviceSize vertexBytes = batch.vertices->size() * sizeof(gpu::GpuVertex);
@@ -4495,6 +4747,8 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   state.fields[gpu::gpufield::KeepTopByte] = 1u;
   state.fields[gpu::gpufield::SplitOverlay] = batch.splitOverlay ? 1u : 0u;  // TASK-090 2D overlay split
   std::memcpy(static_cast<std::uint8_t *>(s.uniforms.mapped) + uniformOffset, state.fields, sizeof state.fields);
+
+  static_assert(sizeof state.fields + 4 * sizeof(float) <= kPixelStateBytes);
 
   // Spec 8.8: the texture is the target this batch draws into and the batch samples where it draws. Its sampled
   // rectangle is copied first (after the draws that wrote it) and the batch samples the copy.
@@ -4539,7 +4793,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
       }
       if (!selfCopyInPass) {
         s.outside_pass();
-        s.touch("self copy", {texture}, {copy}, 0, 0);
+        s.touch("self copy", {s.use_of(texture, {left, top, right - 1, bottom - 1})}, {copy}, 0, 0);
         VkImageCopy region{};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -4559,6 +4813,11 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
       }
     }
     texture = copy;
+  }
+  if (s.sampledTextures != 0) {  // TASK-090 step 5: after the state block, one texel of bindings 3 and 4 as a fraction of the image
+    const float steps[4] = {1.0f / static_cast<float>(texels->width), 1.0f / static_cast<float>(texels->height),
+                            1.0f / static_cast<float>(texture->width), 1.0f / static_cast<float>(texture->height)};
+    std::memcpy(static_cast<std::uint8_t *>(s.uniforms.mapped) + uniformOffset + sizeof state.fields, steps, sizeof steps);
   }
 
   // IN-442: a constant fill as compute dispatches. Every vertex of the batch has the same colour and Z, every
@@ -4722,7 +4981,13 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
       std::memcpy(static_cast<std::uint8_t *>(s.staging.mapped) + stateOffset, state.fields, sizeof state.fields);
       s.outside_pass();
       s.staleByHand = true;
-      s.touch("fill", {frame, depth}, {frame, depth}, 0, 0);
+      AccessRect filled{INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+      for (const Rect &r : rects) {
+        const std::int32_t own = static_cast<std::int32_t>(frame->scale);
+        filled = {std::min(filled.x0, r.x0 / own), std::min(filled.y0, r.y0 / own), std::max(filled.x1, (r.x1 - 1) / own), std::max(filled.y1, (r.y1 - 1) / own)};
+      }
+      const Impl::Use filledFrame = s.use_of(frame, filled), filledDepth = depth->scale == frame->scale ? s.use_of(depth, filled) : Impl::Use(depth);
+      s.touch("fill", {filledFrame, filledDepth}, {filledFrame, filledDepth}, 0, 0);
       for (const Rect &r : rects) {
         s.stale_depth(frame->serial, r.x0, r.y0, r.x1, r.y1);
         if (state.fields[gpu::gpufield::Ztest] != 0 && state.fields[gpu::gpufield::Zmsk] == 0) s.stale_depth(depth->serial, r.x0, r.y0, r.x1, r.y1);
@@ -4790,7 +5055,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         writes[i].pBufferInfo = &uniformInfo;
       } else {
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].descriptorType = s.sampledTextures != 0 && (i == 3 || i == 4) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         writes[i].pImageInfo = &imageInfo[i - 1];
       }
     }
@@ -4906,6 +5171,24 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     record.ropHeight = frame->height;
     s.stats.ropBatches++;
   }
+  // TASK-090 step 5: a batch of storage writes that keeps the depth attachment of its target current (keepDepth).
+  VkPipeline keepPipeline = VK_NULL_HANDLE;
+  if (!record.rop && s.keeps_depth(state.fields) && depth != frame && !batch.splitOverlay && depth->width == frame->width &&
+      depth->height == frame->height && depth->width <= s.framebufferWidth && depth->height <= s.framebufferHeight) {
+    const auto found = s.depthAttachments.find(depth->serial);
+    bool triangles = found != s.depthAttachments.end();
+    for (const gpu::GpuDraw &draw : *batch.draws) triangles = triangles && draw.topology == gpu::GpuTopology::Triangles;
+    Impl::SpecKey key = Impl::spec_key(state.fields, record.push[7]);
+    key[Impl::kSpecFieldCount + 2] = Impl::kKeepDepthWord;
+    if (triangles && s.specMode != Impl::SpecMode::off) keepPipeline = s.specialised_pipeline(key);
+    if (keepPipeline) {
+      if (!s.depth_sync_framebuffer(found->second, record.ropFramebuffer, error)) return false;
+      record.ropPass = s.depthSyncPass;
+      record.ropWidth = depth->width;
+      record.ropHeight = depth->height;
+      s.stats.keepDepthBatches++;
+    }
+  }
   bool allTriangles = s.interlock || record.rop;
   for (const gpu::GpuDraw &draw : *batch.draws) allTriangles = allTriangles && draw.topology == gpu::GpuTopology::Triangles;
   if (hasCourse) {
@@ -4930,7 +5213,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     }
     Impl::DeferredCommand command;
     if (scissorOf(x0, y0, x1, y1, command.scissor)) {
-      command.pipeline = record.rop ? ropPipeline : s.triangle_pipeline(state.fields, record.push[7]);
+      command.pipeline = record.rop ? ropPipeline : keepPipeline ? keepPipeline : s.triangle_pipeline(state.fields, record.push[7]);
       const std::uint32_t firstPlace = s.course.append(*batch.course);
       s.stats.courseItems += batch.course->items.size();
       std::uint32_t drawn = 0;
@@ -4975,10 +5258,10 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     }
     Impl::DeferredCommand command;
     if (end > first && scissorOf(x0, y0, x1, y1, command.scissor)) {
-      command.pipeline = record.rop ? ropPipeline : VK_NULL_HANDLE;
+      command.pipeline = record.rop ? ropPipeline : keepPipeline;
       // IN-496: a batch over at least 40% of the target, on an interlock GPU, whose triangles share no pixel. Each costs two
       // waits, so a smaller one gains nothing.
-      if (!record.rop && s.interlock && s.plainDisjoint && batch.draws->size() <= 64u &&
+      if (!record.rop && !keepPipeline && s.interlock && s.plainDisjoint && batch.draws->size() <= 64u &&
           static_cast<std::int64_t>(x1 - x0 + 1) * (y1 - y0 + 1) * sc * sc * 5 >= static_cast<std::int64_t>(frame->width) * frame->height * 2) {
         std::vector<PrimitiveShape> &shapes = s.disjointGroup;
         shapes.clear();
@@ -5115,13 +5398,30 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
   record.commandCount = static_cast<std::uint32_t>(s.deferredCommands.size()) - record.firstCommand;
   if (!s.depthAttachments.empty()) {  // TASK-090 step 5: what this batch leaves behind in a depth attachment, and what it needs
     namespace g = gpu::gpufield;
-    const bool writesWords = !depthAttached && state.fields[g::Ztest] != 0 && state.fields[g::Zmsk] == 0;
+    const bool writesWords = !depthAttached && !keepPipeline && state.fields[g::Ztest] != 0 && state.fields[g::Zmsk] == 0;
     for (std::uint32_t i = 0; i < record.commandCount; ++i) {
       const VkRect2D &area = s.deferredCommands[record.firstCommand + i].scissor;
       const std::int32_t right = area.offset.x + static_cast<std::int32_t>(area.extent.width);
       const std::int32_t bottom = area.offset.y + static_cast<std::int32_t>(area.extent.height);
       s.stale_depth(frame->serial, area.offset.x, area.offset.y, right, bottom);
       if (writesWords) s.stale_depth(depth->serial, area.offset.x, area.offset.y, right, bottom);
+    }
+    if ((depthAttached || keepPipeline) && record.commandCount != 0) {
+      Impl::DepthAttachment &attachment = depthAttached ? *depthAttached : s.depthAttachments.find(depth->serial)->second;
+      if (attachment.cleared) {
+        Impl::DeferredDraw clear;
+        clear.rop = true;
+        clear.ropPass = s.depthClearPass;
+        if (!s.depth_sync_framebuffer(attachment, clear.ropFramebuffer, error)) return false;
+        clear.ropWidth = attachment.width;
+        clear.ropHeight = attachment.height;
+        clear.clearDepth = attachment.clearValue;
+        clear.firstCommand = static_cast<std::uint32_t>(s.deferredCommands.size());
+        if (s.profiling) clear.profileLabel = "depth clear";
+        s.deferred.push_back(clear);
+        s.stats.depthClears++;
+        attachment.cleared = false;
+      }
     }
     if (depthAttached && depthAttached->x1 > depthAttached->x0 && record.commandCount != 0) {
       Impl::DeferredDraw sync;
@@ -5145,6 +5445,8 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
                              static_cast<std::uint32_t>(depthAttached->y1 - depthAttached->y0)};
       s.deferredCommands.push_back(copy);
       s.deferred.push_back(sync);
+      const std::int32_t own = static_cast<std::int32_t>(depth->scale);
+      s.drawReads.add(s.use_of(depth, {depthAttached->x0 / own, depthAttached->y0 / own, (depthAttached->x1 - 1) / own, (depthAttached->y1 - 1) / own}));
       s.stats.depthSyncs++;
       s.stats.depthSyncPixels += static_cast<std::uint64_t>(copy.scissor.extent.width) * copy.scissor.extent.height;
       depthAttached->x0 = depthAttached->y0 = depthAttached->x1 = depthAttached->y1 = 0;
@@ -5170,17 +5472,27 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     // would be illegal inside the pass), so it is not added to the pending writes.
     s.pendingReads.add(textureUse.serial, textureUse.region);
     for (const Impl::Use &use : {Impl::Use(texels), Impl::Use(frame), Impl::Use(depth)}) {
-      s.pendingReads.add(use.serial, use.region);
+      s.pendingReads.add(use);
     }
     for (const std::int32_t row : segmentRows) s.pendingReads.add(texture->serial, static_cast<std::uint32_t>(row));
-    for (const Impl::Use &use : {Impl::Use(frame), Impl::Use(depth)}) s.pendingWrites.add(use.serial, use.region);
+    for (const Impl::Use &use : {Impl::Use(frame), Impl::Use(depth)}) s.pendingWrites.add(use);
   } else if (s.deferDraws) {
-    // IN-420: recorded with the next render pass.
-    for (const Impl::Use &use : {Impl::Use(texels), textureUse, Impl::Use(frame), Impl::Use(depth)}) {
-      s.drawReads.add(use.serial, use.region);
+    // IN-420: recorded with the next render pass. A batch of storage writes touches no pixel of its targets outside its commands'
+    // scissors; a pass with attachments loads and stores all of them.
+    AccessRect drawn{INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+    for (std::uint32_t i = 0; i < record.commandCount; ++i) {
+      const VkRect2D &area = s.deferredCommands[record.firstCommand + i].scissor;
+      const std::int32_t own = static_cast<std::int32_t>(sc);
+      drawn = {std::min(drawn.x0, area.offset.x / own), std::min(drawn.y0, area.offset.y / own),
+               std::max(drawn.x1, (area.offset.x + static_cast<std::int32_t>(area.extent.width) - 1) / own),
+               std::max(drawn.y1, (area.offset.y + static_cast<std::int32_t>(area.extent.height) - 1) / own)};
     }
+    const bool wholeTargets = record.ropPass != VK_NULL_HANDLE || depth->scale != frame->scale;
+    const Impl::Use frameUse = wholeTargets ? Impl::Use(frame) : s.use_of(frame, drawn);
+    const Impl::Use depthUse = wholeTargets ? Impl::Use(depth) : s.use_of(depth, drawn);
+    for (const Impl::Use &use : {Impl::Use(texels), textureUse, frameUse, depthUse}) s.drawReads.add(use);
     for (const std::int32_t row : segmentRows) s.drawReads.add(texture->serial, static_cast<std::uint32_t>(row));
-    for (const Impl::Use &use : {Impl::Use(frame), Impl::Use(depth)}) s.drawWrites.add(use.serial, use.region);
+    for (const Impl::Use &use : {frameUse, depthUse}) s.drawWrites.add(use);
     s.deferred.push_back(record);
   } else {
     bool first = false;
@@ -5193,10 +5505,10 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
       first = true;
     } else if (s.lazyBarriers) {
       for (const Impl::Use &use : {Impl::Use(texels), textureUse, Impl::Use(frame), Impl::Use(depth)}) {
-        s.pendingReads.add(use.serial, use.region);
+        s.pendingReads.add(use);
       }
       for (const std::int32_t row : segmentRows) s.pendingReads.add(texture->serial, static_cast<std::uint32_t>(row));
-      for (const Impl::Use &use : {Impl::Use(frame), Impl::Use(depth)}) s.pendingWrites.add(use.serial, use.region);
+      for (const Impl::Use &use : {Impl::Use(frame), Impl::Use(depth)}) s.pendingWrites.add(use);
     }
     s.record_draw(record, first);
     s.deferredCommands.resize(record.firstCommand);
@@ -5501,60 +5813,12 @@ bool Gpu::ClutFromTarget(ImageId target, const ClutTargetLoad &load, std::string
     error = "CORE2 CLUT load from a target image that does not exist";
     return false;
   }
-  if (!s.begin_recording(error)) return false;
-  s.outside_pass();
-  // IN-464: a CSM1 palette lies in the page of CBP and the next one (as the front end reports it before a load); a
-  // CSM2 TEXCLUT row can be anywhere.
-  const GlmPages palettePages =
-      load.csm == 0 ? s.glm_pages_of_blocks(load.cbp & ~31u, 64u) : GlmPages::all();
-  s.touch("clut from target", {image}, {}, s.kGlmBuffer, s.kClutBuffer, &palettePages);
-  VkDescriptorSet set = VK_NULL_HANDLE;
-  if (!s.allocate_set(s.decodeSetLayout, set, error)) return false;
-  VkDescriptorBufferInfo buffers[4] = {{s.glm, 0, 4u << 20},
-                                       {s.glmTables.buffer, 0, s.glmTableBytes},
-                                       {s.inverseCt32.buffer, 0, 2048 * 4},
-                                       {s.clut, 0, 512 * 4}};
-  VkDescriptorImageInfo source{VK_NULL_HANDLE, image->view, VK_IMAGE_LAYOUT_GENERAL};
-  VkWriteDescriptorSet writes[5]{};
-  const std::uint32_t bindingOf[5] = {0, 1, 2, 3, 5};
-  for (std::uint32_t i = 0; i < 5; ++i) {
-    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[i].dstSet = set;
-    writes[i].dstBinding = bindingOf[i];
-    writes[i].descriptorCount = 1;
-    if (i == 3) {
-      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-      writes[i].pImageInfo = &source;
-    } else {
-      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      writes[i].pBufferInfo = &buffers[i < 3 ? i : 3];
-    }
-  }
-  s.update_sets(5, writes);
-  std::uint32_t push[18] = {load.cbp,
-                            load.cpsm,
-                            load.csm,
-                            load.csa,
-                            load.eightBit ? 1u : 0u,
-                            load.cbw,
-                            load.cou,
-                            load.cov,
-                            load.tbp,
-                            load.tbw,
-                            image->nativeWidth,
-                            image->nativeHeight,
-                            static_cast<std::uint32_t>(load.heldX0),
-                            static_cast<std::uint32_t>(load.heldY0),
-                            static_cast<std::uint32_t>(load.heldX1),
-                            static_cast<std::uint32_t>(load.heldY1),
-                            load.fullWord ? 1u : 0u,
-                            FloatBits(static_cast<float>(image->scale))};
-  gt4_hwd_vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.clutTargetPipeline);
-  gt4_hwd_vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.decodeLayout, 0, 1, &set, 0, nullptr);
-  gt4_hwd_vkCmdPushConstants(s.cmd, s.decodeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
-  gt4_hwd_vkCmdDispatch(s.cmd, 4, 1, 1);  // 256 entries, 64 per group
-  s.after_op();
-  s.stats.clutTargetLoads++;
+  if (!s.lazyClut) return s.record_clut_load(*image, load, error);
+  // A load that writes every entry of the one that waits makes it needless: nothing read it in between.
+  const std::uint32_t groups = Impl::clut_groups(load);
+  if (s.waitingClut.on && (s.waitingClut.groups & ~groups) != 0 && !s.record_waiting_clut(error)) return false;
+  if (s.waitingClut.on) s.stats.clutLoadsDropped++;
+  s.waitingClut = {true, target, load, groups, s.clut_source(*image, load), s.clut_source_pages(load)};
   return true;
 }
 
@@ -5569,7 +5833,7 @@ bool Gpu::MaterializeTarget(ImageId id, std::uint32_t psm, std::uint32_t tbp, st
   if (!s.begin_recording(error)) return false;
   s.outside_pass();
   const GlmPages targetPages = s.glm_pages_of_rect(tbp, tbw, psm, x0, y0, x1, y1);  // IN-464
-  s.touch("glm write (target)", {image}, {}, s.kGlmBuffer, s.kGlmBuffer, &targetPages, &targetPages);
+  s.touch("glm write (target)", {s.use_of(image, {x0, y0, x1, y1})}, {}, s.kGlmBuffer, s.kGlmBuffer, &targetPages, &targetPages);
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.allocate_set(s.decodeSetLayout, set, error)) return false;
   VkDescriptorBufferInfo buffers[4] = {{s.glm, 0, 4u << 20},
@@ -5632,6 +5896,7 @@ bool Gpu::ReadClut(std::uint16_t halfwords[512], std::string &error) {
   if (!s.begin_recording(error)) return false;
   s.flush_draws();
   s.end_render_pass();
+  if (!s.record_waiting_clut(error)) return false;
   s.full_barrier();  // a host read or a rare pass: ordered at once
   s.cat_mark(Impl::kCatReadback);  // TASK-182 diagnostics
   VkBufferCopy copy{0, 0, 512 * 4};
@@ -5658,7 +5923,8 @@ bool Gpu::PatchFromGlm(ImageId id, std::uint32_t bp, std::uint32_t bw, std::uint
   const std::int32_t patchScale = static_cast<std::int32_t>(image->scale);
   s.staleByHand = true;
   s.stale_depth(image->serial, x0 * patchScale, y0 * patchScale, (x1 + 1) * patchScale, (y1 + 1) * patchScale);
-  s.touch("dirty patch", {image}, {image}, s.kGlmBuffer, 0, &patchPages);
+  const Impl::Use patched = s.use_of(image, {x0, y0, x1, y1});
+  s.touch("dirty patch", {patched}, {patched}, s.kGlmBuffer, 0, &patchPages);
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.allocate_set(s.decodeSetLayout, set, error)) return false;
   VkDescriptorBufferInfo buffers[3] = {{s.glm, 0, 4u << 20}, {s.glmTables.buffer, 0, s.glmTableBytes},
@@ -5719,7 +5985,8 @@ bool Gpu::Patch(ImageId id, std::int32_t x0, std::int32_t y0, std::int32_t x1, s
   const std::int32_t patchScale = static_cast<std::int32_t>(image->scale);
   s.staleByHand = true;
   s.stale_depth(image->serial, x0 * patchScale, y0 * patchScale, (x1 + 1) * patchScale, (y1 + 1) * patchScale);
-  s.touch("patch (cpu words)", {Impl::Use(image, region)}, {Impl::Use(image, region)}, 0, 0);
+  const Impl::Use patched = y0 == y1 ? Impl::Use(image, region) : s.use_of(image, {x0, y0, x1, y1});
+  s.touch("patch (cpu words)", {patched}, {patched}, 0, 0);
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (!s.compute_set(s.staging.buffer, offset, bytes, image->view, image->view, image->view, set, error)) return false;
   const std::uint32_t push[7] = {0u, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0), width, height,

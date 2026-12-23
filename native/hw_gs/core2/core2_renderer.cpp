@@ -6419,8 +6419,8 @@ void PrintCore2Stats(const Core2Counters &c, const Core2GpuStats &g, std::uint64
                      static_cast<double>(c.replacementBytes) / (1024.0 * 1024.0), (unsigned long long)c.replacementDumps);
     }
     if (g.ropDepthBatches != 0) {  // TASK-090 step 5
-        std::fprintf(stderr, "[core2] depth attachments: batches=%llu syncs=%llu (%.1f Mpx)\n", (unsigned long long)g.ropDepthBatches,
-                     (unsigned long long)g.depthSyncs, static_cast<double>(g.depthSyncPixels) / 1.0e6);
+        std::fprintf(stderr, "[core2] depth attachments: batches=%llu kept_by_storage=%llu clears=%llu syncs=%llu (%.1f Mpx)\n", (unsigned long long)g.ropDepthBatches,
+                     (unsigned long long)g.keepDepthBatches, (unsigned long long)g.depthClears, (unsigned long long)g.depthSyncs, static_cast<double>(g.depthSyncPixels) / 1.0e6);
     }
     // IN-437: specialised pipelines (batches with their own variant, with the uber one while it compiled). TASK-204:
     // variants this session deferred to the next prepare, and the uber batches they caused.
@@ -7070,6 +7070,9 @@ const Core2Counters &Renderer::Core2Stats() const {
     impl_->stats.ropBatches = impl_->gpu_.Stats().ropBatches;
     impl_->stats.ropDepthBatches = impl_->gpu_.Stats().ropDepthBatches;
     impl_->stats.depthSyncs = impl_->gpu_.Stats().depthSyncs;
+    impl_->stats.keepDepthBatches = impl_->gpu_.Stats().keepDepthBatches;
+    impl_->stats.fullBarriers = impl_->gpu_.Stats().fullBarriers;
+    impl_->stats.clutLoadsDropped = impl_->gpu_.Stats().clutLoadsDropped;
     impl_->stats.depthPeekWaits = impl_->gpu_.Stats().depthPeekWaits;
     impl_->stats.roadSheensSkipped = impl_->gpu_.Stats().roadSheensSkipped;
     impl_->stats.sheensEarly = impl_->gpu_.Stats().sheensEarly;

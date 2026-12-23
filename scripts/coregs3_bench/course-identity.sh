@@ -11,7 +11,7 @@
 # `off`. Exit code 1 on any difference.
 #
 # env: NAME=<run prefix, default the scale> SCALE=3 EVERY=100 FROM/FRAMES/DUMP_AT=<of the scene>
-#      SIDES="both cars" (default); any other name takes its switches from SIDE_<name> (step 5)  REUSE_OFF=1 keeps the `off` run of the same NAME
+#      SIDES="both cars" (default); any other name takes its switches from SIDE_<NAME> (step 5)  REUSE_OFF=1 keeps the `off` run of the same NAME
 here=$(cd "$(dirname "$0")" && pwd)
 bench=$(cd "$here/../coregs2_bench" && pwd)
 scene=$1; exe=$2; shift 2
@@ -49,7 +49,7 @@ for side in "${sides[@]}"; do
     both) switches=(GT4_COREGS3_COURSE=1 GT4_COREGS3_CARS=1) ;;
     cars) switches=(GT4_COREGS3_COURSE=0 GT4_COREGS3_CARS=1) ;;
     track) switches=(GT4_COREGS3_COURSE=1 GT4_COREGS3_CARS=0) ;;
-    *) own=SIDE_$side; [ -n "${!own}" ] || { echo "unknown side $side"; exit 2; }; switches=(${!own}) ;;
+    *) own=SIDE_${side^^}; [ -n "${!own}" ] || { echo "unknown side $side"; exit 2; }; switches=(${!own}) ;;
   esac
   run "$side" "${switches[@]}" "$@" &
 done

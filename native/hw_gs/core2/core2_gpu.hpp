@@ -132,6 +132,7 @@ struct Core2GpuStats {
     std::uint64_t atlasResets = 0;
     std::uint64_t imageBytes = 0;
     std::uint64_t clutTargetLoads = 0;  // IN-408: CLUT loads read from a target on the GPU
+    std::uint64_t clutLoadsDropped = 0;     // TASK-090 step 5: of those asked for, overwritten before anything read them
     std::uint64_t clutWrites = 0;       // IN-408: CPU CLUT loads mirrored into the GPU CLUT
     std::uint64_t clutReads = 0;        // IN-408: GPU CLUT read back for a CPU user (a wait)
     std::uint64_t materializations = 0; // IN-408: target rectangles written into the GLM on the GPU
@@ -156,6 +157,8 @@ struct Core2GpuStats {
     std::uint64_t ropBatches = 0;        // IN-481: batches drawn through colour attachments
     std::uint64_t ropDepthBatches = 0;   // TASK-090 step 5: of those, tested by a depth attachment
     std::uint64_t depthSyncs = 0, depthSyncPixels = 0;  // stale rectangles copied from the GS words into one
+    std::uint64_t keepDepthBatches = 0;                 // batches of storage writes that kept one current
+    std::uint64_t depthClears = 0;                      // clears of one before its next use
     std::uint64_t renderPasses = 0;      // B4: render pass begins (one after every compute or transfer break)
     std::uint64_t drawFlushes = 0;       // IN-420: groups of deferred draw batches recorded in one render pass
     std::uint64_t midFrameSubmissions = 0;  // IN-410: submissions after a number of draw batches

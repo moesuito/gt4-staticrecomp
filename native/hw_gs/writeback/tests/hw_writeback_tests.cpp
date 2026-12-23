@@ -3655,7 +3655,9 @@ cpuref::CaptureWriter Core2PaletteSpritesCapture(uint32_t frames) {
 // take it) and loaded right away as a T8 CLUT; then a T4 CLUT loaded from memory into group 1 (CSA 1); then the T8
 // palette used again without a load, so its groups come from both loads; then a CT32 target drawn on the GPU read
 // back as a T8 texture (GT4 reads its 128 x 128 night render that way), through the same palette.
-cpuref::CaptureWriter Core2GpuPaletteCapture(uint32_t frames) {
+// `wastedLoads` (TASK-090 step 5) goes on with loads of two palettes in turn, which nothing reads, new colours drawn over its pixels, and only then a
+// sprite through the palette as it was loaded; then a load of the new colours, and memory uploaded over them before its use.
+cpuref::CaptureWriter Core2GpuPaletteCapture(uint32_t frames, bool wastedLoads = false) {
     cpuref::CaptureWriter capture;
     constexpr uint64_t kA = 0, kT8 = 12, kClut = 14, kSource = 16, kClut4 = 18, kT4 = 20, kRender = 22;  // pages
     auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
@@ -3749,6 +3751,19 @@ cpuref::CaptureWriter Core2GpuPaletteCapture(uint32_t frames) {
             rgbaq(0x80808080u), 0x01, uv(0, 0), 0x03, xyz(0, 0), 0x05, uv(16, 16), 0x03, xyz(32, 32), 0x05,
             frameReg(kA), 0x4C, tex0(kRender * 32, 0x13, 5, 0, kClut * 32, 0, false), 0x06, kSprite | kTme | kFst,
             0x00, rgbaq(0x80808080u), 0x01, uv(0, 0), 0x03, xyz(0, 40), 0x05, uv(24, 24), 0x03, xyz(24, 64), 0x05});
+        if (wastedLoads) {
+            const uint64_t load = tex0(kT8 * 32, 0x13, 6, 0, kClut * 32, 0, true), use = tex0(kT8 * 32, 0x13, 6, 0, kClut * 32, 0, false);
+            const uint64_t other = tex0(kT8 * 32, 0x13, 6, 0, kRender * 32, 0, true);  // the CT32 render as a palette
+            ad({load, 0x06, other, 0x06, load, 0x06, other, 0x06, load, 0x06,
+                frameReg(kClut), 0x4C, tex0(kSource * 32, 0x00, 4, 0, 0, 0, false), 0x06, kSprite | kTme | kFst, 0x00,
+                rgbaq(0x80404040u), 0x01, uv(0, 0), 0x03, xyz(0, 0), 0x05, uv(16, 16), 0x03, xyz(16, 16), 0x05,
+                frameReg(kA), 0x4C, use, 0x06, kSprite | kTme | kFst, 0x00, rgbaq(0x80808080u),
+                0x01, uv(0, 0), 0x03, xyz(8, 0), 0x05, uv(16, 32), 0x03, xyz(24, 32), 0x05, load, 0x06});
+            ad({blit(kClut * 32, 0x00), 0x50, 0, 0x51, uint64_t{16} | (uint64_t{16} << 32), 0x52, 0, 0x53});
+            image(std::vector<uint64_t>(16 * 16 / 2, 0x80FF00FF8000FF00ull));
+            ad({frameReg(kA), 0x4C, use, 0x06, kSprite | kTme | kFst, 0x00, rgbaq(0x80808080u),
+                0x01, uv(0, 0), 0x03, xyz(32, 0), 0x05, uv(16, 32), 0x03, xyz(48, 32), 0x05});
+        }
         capture.FrameEnd(frame);
     }
     return capture;
@@ -5664,20 +5679,103 @@ cpuref::CaptureWriter Core2DepthAttachmentCapture(uint32_t frames) {
 int TestCore2RopDepth(const gpu::VulkanHandles& handles) {
     int failures = 0;
     _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
-    for (uint32_t scale : {1u, 2u, 3u}) {
-        const std::string tag = "depth attachment at " + std::to_string(scale) + "x";
-        failures += CheckCore2Ab(handles, tag.c_str(), Core2DepthAttachmentCapture(4), 4, "GT4_CORE2_ROP_DEPTH", false,
-                                 [](const Core2AbRun& off, const Core2AbRun& on) {
-                                     std::printf("  batches with the attachment %llu, stale rectangles copied %llu\n",
-                                                 static_cast<unsigned long long>(on.stats.ropDepthBatches),
-                                                 static_cast<unsigned long long>(on.stats.depthSyncs));
-                                     const bool used = on.stats.ropDepthBatches >= 96 && on.stats.depthSyncs >= 24 && off.stats.ropDepthBatches == 0;
-                                     return used && off.memory == on.memory ? 0 : 1;
-                                 },
-                                 false, scale, "1");
+    // 24 blended batches per run write the depth: with GT4_CORE2_KEEP_DEPTH=0 each leaves a rectangle to copy, else each keeps the
+    // attachment current itself and only fills and uploads leave one.
+    for (const char* keep : {"0", "1"}) {
+        const bool kept = keep[0] == '1';
+        _putenv_s("GT4_CORE2_KEEP_DEPTH", keep);
+        for (uint32_t scale : {1u, 2u, 3u}) {
+            const std::string tag = std::string(kept ? "depth kept" : "depth copied") + " at " + std::to_string(scale) + "x";
+            failures += CheckCore2Ab(handles, tag.c_str(), Core2DepthAttachmentCapture(4), 4, "GT4_CORE2_ROP_DEPTH", false,
+                                     [kept, &handles](const Core2AbRun& off, const Core2AbRun& on) {
+                                         std::printf("  batches with the attachment %llu, kept by storage batches %llu, rectangles copied %llu\n",
+                                                     static_cast<unsigned long long>(on.stats.ropDepthBatches),
+                                                     static_cast<unsigned long long>(on.stats.keepDepthBatches),
+                                                     static_cast<unsigned long long>(on.stats.depthSyncs));
+                                         const bool keeping = kept && handles.pixelInterlock;
+                                         const bool used = on.stats.ropDepthBatches >= 96 && off.stats.ropDepthBatches == 0 &&
+                                                           (keeping ? on.stats.keepDepthBatches >= 24 && on.stats.depthSyncs >= 6
+                                                                    : on.stats.keepDepthBatches == 0 && on.stats.depthSyncs >= 24);
+                                         return used && off.memory == on.memory ? 0 : 1;
+                                     },
+                                     false, scale, "1");
+        }
     }
+    _putenv_s("GT4_CORE2_KEEP_DEPTH", "");
     _putenv_s("GT4_CORE2_SPECIALIZE", "");
     std::printf("hw_core2_rop_depth: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_hazard_rects (TASK-090 step 5): hazards by rectangle against hazards by image, over the streams with the most writes into
+// drawn targets: the same images and the same GS memory, with fewer barriers.
+int TestCore2HazardRects(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    uint64_t barriersOff = 0, barriersOn = 0;
+    auto same = [&](const Core2AbRun& off, const Core2AbRun& on) {
+        barriersOff += off.stats.fullBarriers;
+        barriersOn += on.stats.fullBarriers;
+        return off.memory == on.memory ? 0 : 1;
+    };
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+    for (const char* depthPath : {"0", "1"}) {
+        _putenv_s("GT4_CORE2_ROP_DEPTH", depthPath);
+        for (uint32_t scale : {1u, 3u}) {
+            const std::string tag = std::string(depthPath[0] == '1' ? "with depth attachments at " : "storage writes at ") + std::to_string(scale) + "x";
+            failures += CheckCore2Ab(handles, ("depth stream, " + tag).c_str(), Core2DepthAttachmentCapture(3), 3, "GT4_CORE2_HAZARD_RECTS", false, same, false, scale, "1");
+            failures += CheckCore2Ab(handles, ("cache stream, " + tag).c_str(), CacheFixtureCapture(), kCacheFixtureFrames, "GT4_CORE2_HAZARD_RECTS", false, same, false, scale, "1");
+            failures += CheckCore2Ab(handles, ("palette stream, " + tag).c_str(), Core2GpuPaletteCapture(4), 4, "GT4_CORE2_HAZARD_RECTS", false, same, false, scale, "1");
+        }
+    }
+    _putenv_s("GT4_CORE2_ROP_DEPTH", "");
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    std::printf("  full barriers: by image %llu, by rectangle %llu\n", static_cast<unsigned long long>(barriersOff), static_cast<unsigned long long>(barriersOn));
+    if (barriersOn >= barriersOff) ++failures;
+    std::printf("hw_core2_hazard_rects: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_sampled (TASK-090 step 5): textures and palettes through the texture unit against storage reads: the same images and the same
+// GS memory, word by word, fetched one by one (1) and gathered (2), over streams with memory textures, palettes and drawn targets.
+int TestCore2Sampled(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    auto same = [](const Core2AbRun& off, const Core2AbRun& on) { return off.memory == on.memory ? 0 : 1; };
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+    for (const char* how : {"1", "2"}) {
+        for (uint32_t scale : {1u, 2u, 3u}) {
+            const std::string tag = std::string(how[0] == '1' ? " fetched at " : " gathered at ") + std::to_string(scale) + "x";
+            failures += CheckCore2Ab(handles, ("cache stream" + tag).c_str(), CacheFixtureCapture(), kCacheFixtureFrames, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
+            failures += CheckCore2Ab(handles, ("palette stream" + tag).c_str(), Core2GpuPaletteCapture(4), 4, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
+            failures += CheckCore2Ab(handles, ("copies" + tag).c_str(), Core2CopiesCapture(3), 3, "GT4_CORE2_SAMPLED", false, same, false, scale, how);
+        }
+    }
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    std::printf("hw_core2_sampled: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_lazy_clut (TASK-090 step 5): palette loads recorded only when something reads them against loads recorded at once.
+int TestCore2LazyClut(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    uint64_t dropped = 0;
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+    for (const char* rects : {"0", "1"}) {
+        _putenv_s("GT4_CORE2_HAZARD_RECTS", rects);
+        for (uint32_t scale : {1u, 3u}) {
+            const std::string tag = std::string("loads nobody reads, ") + (rects[0] == '1' ? "hazards by rectangle, " : "") + std::to_string(scale) + "x";
+            failures += CheckCore2Ab(handles, tag.c_str(), Core2GpuPaletteCapture(4, true), 4, "GT4_CORE2_LAZY_CLUT", false,
+                                     [&](const Core2AbRun& off, const Core2AbRun& on) {
+                                         dropped += on.stats.clutLoadsDropped;
+                                         return off.memory == on.memory && off.stats.clutLoadsDropped == 0 ? 0 : 1;
+                                     },
+                                     false, scale, "1");
+        }
+    }
+    _putenv_s("GT4_CORE2_HAZARD_RECTS", "");
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    std::printf("  loads never recorded: %llu\n", static_cast<unsigned long long>(dropped));
+    if (dropped == 0) ++failures;
+    std::printf("hw_core2_lazy_clut: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
 
@@ -8377,6 +8475,9 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_whole_clears") return TestCore2WholeClears(handles);
     if (name == "hw_core2_rop") return TestCore2Rop(handles);
     if (name == "hw_core2_rop_add") return TestCore2RopAdd(handles);
+    if (name == "hw_core2_sampled") return TestCore2Sampled(handles);
+    if (name == "hw_core2_lazy_clut") return TestCore2LazyClut(handles);
+    if (name == "hw_core2_hazard_rects") return TestCore2HazardRects(handles);
     if (name == "hw_core2_rop_depth") return TestCore2RopDepth(handles);
     if (name == "hw_core2_road_sheen") return TestCore2RoadSheen(handles);
     if (name == "hw_core2_shader_cache") return TestCore2ShaderCache(handles);
