@@ -199,6 +199,7 @@ pub fn settings_table_with_monitors(
             || definition.id == "frame_rate"
             || definition.id == "present_thread"
             || definition.id == "controller"
+            || definition.id == "controller_2"
         {
             continue;
         }

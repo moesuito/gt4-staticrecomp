@@ -4870,3 +4870,11 @@ good and move, in Portuguese and English.
   camera, zoom, full trigger range, wheel force, performance display, fullscreen, language, quit), and saving through the launcher
   or a direct start.
 - 🧪 Waiting for the owner's test: GitHub draft `v1.3.0-rc18` (slice429, both games). With GSdx the menu does not open yet.
+### TASK-219: two-player split screen (PR #303 by Pablo-Ortiz-Lopez, issues #213 and #251; rc18)
+
+🧪 Waiting for the owner's test with two controllers. docs/fork/SPLIT-SCREEN.md. GT4's own two-player mode (Arcade "2P Battle") with a second
+controller in PS2 port 2: `set_connected()` in the memory card capsule (`prepare_memcard_flush.py --second-pad`; without
+the flag the capsule is the slice200 one), and the game window reads a second controller that is neither player 1's
+nor the wheel's (`GT4_SECOND_PAD=0` leaves port 2 empty). Player 1 always comes first; the keyboard stays player 1's.
+Checks: `test_memcard_flush.py` (the overlay adds only `set_connected()` and reverses exactly); in game (2026-12-06), two
+virtual pads each drive their own car in a 2-player race at 60 FPS.
