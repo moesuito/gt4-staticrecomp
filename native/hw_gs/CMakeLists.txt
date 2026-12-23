@@ -115,6 +115,15 @@ target_link_libraries(gt4_hw_backend PUBLIC gt4_hw_hud gt4_hw_options gt4_pacing
 target_compile_options(gt4_hw_backend PRIVATE /W4)
 target_compile_definitions(gt4_hw_backend PRIVATE _CRT_SECURE_NO_WARNINGS)
 
+# TASK-218: the menu over the game, drawn by the card without a window and compared with the same shapes painted on the processor.
+add_executable(hw_shape_layer_fixture hud/hw_shape_layer_fixture.cpp ${GT4_MENU_FONTS})
+target_include_directories(hw_shape_layer_fixture PRIVATE "${GT4_HW_VULKAN_SDK}/Include")
+target_link_libraries(hw_shape_layer_fixture PRIVATE gt4_hw_backend gt4_overlay_menu_host)
+target_compile_options(hw_shape_layer_fixture PRIVATE /W4)
+target_compile_definitions(hw_shape_layer_fixture PRIVATE _CRT_SECURE_NO_WARNINGS)
+add_test(NAME hw_shape_layer COMMAND hw_shape_layer_fixture)
+set_tests_properties(hw_shape_layer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
 add_executable(hw_options_fixture hw_options_fixture.cpp)
 target_link_libraries(hw_options_fixture PRIVATE gt4_hw_options)
 target_compile_options(hw_options_fixture PRIVATE /W4)

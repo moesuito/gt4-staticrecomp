@@ -28,9 +28,9 @@ inline void paint(Canvas &canvas, const std::vector<Shape> &shapes, const Atlas 
     const float s = std::sin(shape.angle), c = std::cos(shape.angle), grow = shape.blur + 1;
     const float reach_x = std::fabs(c) * (half_w + grow) + std::fabs(s) * (half_h + grow), reach_y = std::fabs(s) * (half_w + grow) + std::fabs(c) * (half_h + grow);
     const int x0 = std::max({0, static_cast<int>(cx - reach_x), static_cast<int>(std::ceil(shape.clip_left - 0.5f))});
-    const int x1 = std::min({canvas.width, static_cast<int>(cx + reach_x) + 1, static_cast<int>(std::min(shape.clip_right, 1e6f)) + 1});
+    const int x1 = std::min({canvas.width, static_cast<int>(cx + reach_x) + 1, static_cast<int>(std::floor(std::min(shape.clip_right, 1e6f) - 0.5f)) + 1});
     const int y0 = std::max({0, static_cast<int>(cy - reach_y), static_cast<int>(std::ceil(shape.clip_top - 0.5f))});
-    const int y1 = std::min({canvas.height, static_cast<int>(cy + reach_y) + 1, static_cast<int>(std::min(shape.clip_bottom, 1e6f)) + 1});
+    const int y1 = std::min({canvas.height, static_cast<int>(cy + reach_y) + 1, static_cast<int>(std::floor(std::min(shape.clip_bottom, 1e6f) - 0.5f)) + 1});
     for (int py = y0; py < y1; ++py) {
       for (int px = x0; px < x1; ++px) {
         const float dx = static_cast<float>(px) + 0.5f - cx, dy = static_cast<float>(py) + 0.5f - cy;

@@ -1,6 +1,7 @@
 // MIT License. Copyright (c) 2026 João Alano and GT4Recomp contributors.
 // TASK-218: how the menu looks and moves, with the game's real rows. `--pictures <folder>` also writes BMP pictures for a person:
 //   every row in both languages, the question, small and wide windows, and the frames of the opening.
+// `--film <folder>` writes a short visit to the menu, 30 pictures a second (ffmpeg makes a film of them).
 #include "fov_adjust.hpp"
 #include "overlay_menu_rows.hpp"
 #include "overlay_menu_scene.hpp"
@@ -23,7 +24,7 @@ void check(bool good, const std::string &what) {
   std::fprintf(stderr, "FAILED: %s\n", what.c_str());
 }
 
-GameControls controls(Language language) {
+GameControls controls(Language language, Menu *menu) {
   GameControls all;
   all.resume = [] {};
   all.remember = [](const std::string &, const std::string &) {};
@@ -32,7 +33,7 @@ GameControls controls(Language language) {
   all.force_strength = [] { return 1.2; };
   all.set_force_strength = [](double) {};
   all.language = [language] { return language; };
-  all.set_language = [](Language) {};
+  all.set_language = [menu](Language chosen) { menu->set_language(chosen); };
   all.quit = [] {};
   all.performance_display = 2;
   return all;
@@ -43,7 +44,7 @@ struct Stage {
   Scene scene;
   int width, height;
   Buttons buttons = Buttons::xbox;
-  Stage(Language language, int w, int h) : menu(game_rows(controls(language)), language), width(w), height(h) {
+  Stage(Language language, int w, int h) : menu(game_rows(controls(language, &menu)), language), width(w), height(h) {
     menu.open();
     scene.open();
   }
@@ -196,6 +197,36 @@ void write_pictures(const std::filesystem::path &folder) {
   }
 }
 
+void write_film(const std::filesystem::path &folder) {
+  std::filesystem::create_directories(folder);
+  Stage stage(Language::pt_br, 1280, 720);
+  int picture = 0;
+  const auto roll = [&](int pictures) {
+    for (int end = picture + pictures; picture < end; ++picture) {
+      stage.run(2);
+      char name[32];
+      std::snprintf(name, sizeof name, "film-%04d.bmp", picture);
+      write_picture(folder / name, stage);
+    }
+  };
+  roll(24);
+  for (const char *step = "d a d r r r r d a d r r r d l d d l r d"; *step != '\0'; ++step) {
+    switch (*step) {
+      case 'd': stage.menu.press(Key::down); roll(26); break;
+      case 'a': stage.menu.press(Key::accept); roll(34); break;
+      case 'r': stage.menu.press(Key::right); roll(7); break;
+      case 'l': stage.menu.press(Key::left); roll(22); break;
+      default: break;
+    }
+  }
+  stage.menu.press(Key::accept);
+  roll(22);
+  stage.menu.press(Key::back);
+  roll(8);
+  stage.scene.close();
+  roll(8);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -203,6 +234,7 @@ int main(int argc, char **argv) {
   test_layouts();
   test_motion();
   if (argc == 3 && std::string(argv[1]) == "--pictures") write_pictures(argv[2]);
+  if (argc == 3 && std::string(argv[1]) == "--film") write_film(argv[2]);
   if (failures == 0) std::puts("overlay menu scene: all checks passed");
   return failures == 0 ? 0 : 1;
 }

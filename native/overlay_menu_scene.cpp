@@ -263,7 +263,7 @@ void Scene::rows(const View &view, const Area &area) {
   }
 
   const float panel_shift = shift_x_, panel_fade = fade_;
-  clip_ = {area.x - 30 + panel_shift, area.y - 6, area.w + 60, area.h + 12};
+  clip_ = {area.x - 30 + panel_shift, area.y - 16, area.w + 60, area.h + 32};  // the rows fade before it, the glow does not
   {
     const Area bar{area.x, area.y + highlight_ - scroll_, area.w, kRowHeight};
     Shape glow = box({bar.x + 6, bar.y + 6, bar.w - 12, bar.h - 4}, 16, faded(kAccent, 0.55f));
