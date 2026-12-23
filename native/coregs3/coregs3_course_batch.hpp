@@ -38,6 +38,10 @@ struct GpuCourseItem {
 enum CourseItemFlag : std::uint32_t {
   kFrontEndCull = 1u,   // leave out the triangles the front end leaves out
   kCullUncovered = 2u,  // ... and those without a pixel centre (1x only, FrontEndOptions::cullUncovered)
+  // Write the triangles as three whole vertices each, from place first_index of the vertex buffer, and no indices. The ordinary
+  // path draws such a list, and only the same list interpolates to the same last bit: at 1x CoreGS 2.0 takes depth from a
+  // varying, and passes that must tie in depth do not when one of them is indexed.
+  kTriangleList = 4u,
 };
 
 // CoreGS 2.0's vertex record, gpu::GpuVertex, as words. Byte 29 (`pad` there) holds the cull reason and ADC.

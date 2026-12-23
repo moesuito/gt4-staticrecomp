@@ -345,7 +345,8 @@ std::string CourseGpu::FloatControls() const {
 bool CourseGpu::Run(const GpuCourseBatch &batch, CourseShader shader, GpuCourseOutput &output, std::string &error,
                     std::uint32_t repeat, CourseTiming *timing) {
   Impl &s = *impl_;
-  output.vertices.resize(batch.vertices.size());
+  const bool triangle_list = !batch.items.empty() && (batch.items.front().flags & kTriangleList) != 0;
+  output.vertices.resize(triangle_list ? batch.index_places : batch.vertices.size());
   output.indices.resize(batch.index_places);
   output.draws.resize(batch.items.size());
   if (batch.items.empty()) return true;

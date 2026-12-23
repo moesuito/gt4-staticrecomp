@@ -124,6 +124,8 @@ constexpr uint32_t kMaxPaletteSegments = 256;
 // primsBefore[i] primitives of the batch and before the next one, in item order. The CPU does not know their vertices, only a
 // rectangle that holds everything they draw (part of Batch::drawRect). Empty unless the front end was given course items.
 struct CourseItems {
+    // The most a renderer must be able to take in one batch; the front end ends a batch before that.
+    static constexpr size_t kMaxItems = 4096, kMaxConstants = 2048;
     gt4::coregs3::course::GpuCourseBatch data;  // items, input vertices and constants as the shader reads them
     std::vector<uint32_t> primsBefore;
     PixelRect rect;

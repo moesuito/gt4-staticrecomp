@@ -3,8 +3,8 @@
 // section 9). Written from the Vulkan specification, clean room (decision 0070).
 //
 // The items of a submission's draw batches are gathered in this recording's share of an input buffer. When the submission
-// goes out, one dispatch in a command buffer of its own, first in the same vkQueueSubmit, turns them into vertices and
-// indices, and the draws in the main command buffer read those. So a batch never ends the render pass to have its vertices
+// goes out, one dispatch in a command buffer of its own, first in the same vkQueueSubmit, turns them into triangles of three
+// whole vertices, as the ordinary path has them, and the draws in the main command buffer read those. So a batch never ends the render pass to have its vertices
 // made, and the draws need no barrier of their own: the one after the dispatch covers every later command of the queue.
 //
 // Included by core2_gpu.cpp only.
@@ -25,24 +25,17 @@ namespace hwgs::core2 {
 class CourseStage {
 public:
   // Per recording. A race frame has about 1,300 items and 64,000 vertices, over several recordings.
-  static constexpr std::uint32_t kItems = 4096, kVertices = 65536, kConstants = 2048;
-  static constexpr std::uint32_t kIndices = 3 * kVertices;
+  static constexpr std::uint32_t kItems = 4096, kVertices = 32768, kConstants = 2048;
+  static constexpr std::uint32_t kTriangleVertices = 3 * kVertices;  // three whole vertices per triangle (kTriangleList)
   static constexpr std::uint32_t kBindings = 6;
 
   struct HostBuffer {  // the renderer's make_buffer result
     VkBuffer buffer = VK_NULL_HANDLE;
     void *mapped = nullptr;
   };
-  struct Range {  // of one run of items, ready for vkCmdDrawIndexed
-    std::uint32_t first_index = 0, index_count = 0;
-  };
-  // Where the CPU batch landed in this recording's share.
-  struct Place {
-    std::uint32_t item = 0, vertex = 0, index = 0;
-  };
 
   static constexpr VkDeviceSize input_bytes() { return kItemBytes + kInputBytes + kConstantBytes; }
-  static constexpr VkDeviceSize output_bytes() { return kVertexBytes + kIndexBytes + kDrawBytes; }
+  static constexpr VkDeviceSize output_bytes() { return kVertexBytes + kDrawBytes; }
 
   bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
   bool fits(const gt4::coregs3::course::GpuCourseBatch &batch) const {
@@ -104,8 +97,8 @@ public:
                                                                 {input_.buffer, in + kItemBytes, kInputBytes},
                                                                 {input_.buffer, in + kItemBytes + kInputBytes, kConstantBytes},
                                                                 {output_, out, kVertexBytes},
-                                                                {output_, out + kVertexBytes, kIndexBytes},
-                                                                {output_, out + kVertexBytes + kIndexBytes, kDrawBytes}}};
+                                                                {output_, out + kVertexBytes, kDrawBytes},  // indices: not written
+                                                                {output_, out + kVertexBytes, kDrawBytes}}};
       std::array<VkWriteDescriptorSet, kBindings> writes{};
       for (std::uint32_t i = 0; i < kBindings; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -143,19 +136,20 @@ public:
   // The recording of `slot` starts empty.
   void begin(std::uint32_t slot) {
     slot_ = slot;
-    items_ = vertices_ = constants_ = indices_ = 0;
+    items_ = vertices_ = constants_ = places_ = 0;
   }
 
-  // Copies the items of one draw batch into this recording's share (fits() first).
-  Place append(const gt4::coregs3::course::GpuCourseBatch &batch) {
-    const Place place{items_, vertices_, indices_};
+  // Copies the items of one draw batch into this recording's share (fits() first). Returns where the triangles of its place 0
+  // (GpuCourseItem::first_index) start in the share's vertices.
+  std::uint32_t append(const gt4::coregs3::course::GpuCourseBatch &batch) {
+    const std::uint32_t first_place = places_;
     std::uint8_t *share = static_cast<std::uint8_t *>(input_.mapped) + slot_ * input_bytes();
     auto *items = reinterpret_cast<gt4::coregs3::course::GpuCourseItem *>(share) + items_;
     for (const gt4::coregs3::course::GpuCourseItem &item : batch.items) {
       gt4::coregs3::course::GpuCourseItem placed = item;
       placed.first_vertex += vertices_;
       placed.constants += constants_;
-      placed.first_index += indices_;
+      placed.first_index += places_;
       std::memcpy(items++, &placed, sizeof placed);
     }
     std::memcpy(share + kItemBytes + vertices_ * sizeof(gt4::coregs3::course::GpuCourseInput), batch.vertices.data(),
@@ -165,8 +159,8 @@ public:
     items_ += static_cast<std::uint32_t>(batch.items.size());
     vertices_ += static_cast<std::uint32_t>(batch.vertices.size());
     constants_ += static_cast<std::uint32_t>(batch.constants.size());
-    indices_ += batch.index_places;
-    return place;
+    places_ += batch.index_places;
+    return first_place;
   }
 
   // The dispatch of the recording's items, or VK_NULL_HANDLE without any: the first command buffer of the submission.
@@ -193,7 +187,7 @@ public:
     }
     VkMemoryBarrier made{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     made.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    made.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+    made.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
     gt4_hw_vkCmdPipelineBarrier(slot.commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &made, 0,
                                 nullptr, 0, nullptr);
     if (queries_ != VK_NULL_HANDLE)
@@ -218,11 +212,10 @@ public:
     return ticks[1] - ticks[0];
   }
 
-  // The vertex and index buffers of this recording's share; the indices count from its first vertex.
+  // The vertices of this recording's share.
   void bind(VkCommandBuffer commands) const {
-    const VkDeviceSize vertices = slot_ * output_bytes(), indices = vertices + kVertexBytes;
+    const VkDeviceSize vertices = slot_ * output_bytes();
     gt4_hwd_vkCmdBindVertexBuffers(commands, 0, 1, &output_, &vertices);
-    gt4_hwd_vkCmdBindIndexBuffer(commands, output_, indices, VK_INDEX_TYPE_UINT32);
   }
 
 private:
@@ -231,11 +224,10 @@ private:
   static constexpr VkDeviceSize kItemBytes = kItems * sizeof(Item);
   static constexpr VkDeviceSize kInputBytes = kVertices * sizeof(gt4::coregs3::course::GpuCourseInput);
   static constexpr VkDeviceSize kConstantBytes = kConstants * sizeof(gt4::coregs3::course::CourseConstants);
-  static constexpr VkDeviceSize kVertexBytes = kVertices * sizeof(gt4::coregs3::course::GpuCourseVertex);
-  static constexpr VkDeviceSize kIndexBytes = kIndices * sizeof(std::uint32_t);
+  static constexpr VkDeviceSize kVertexBytes = kTriangleVertices * sizeof(gt4::coregs3::course::GpuCourseVertex);
   static constexpr VkDeviceSize kDrawBytes = kItems * sizeof(gt4::coregs3::course::GpuCourseDraw);
   static_assert(kItemBytes % 4096 == 0 && kInputBytes % 4096 == 0 && kConstantBytes % 4096 == 0 && kVertexBytes % 4096 == 0 &&
-                kIndexBytes % 4096 == 0 && kDrawBytes % 4096 == 0);
+                kDrawBytes % 4096 == 0);
 
   struct Slot {
     VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -253,7 +245,7 @@ private:
   VkDeviceMemory output_memory_ = VK_NULL_HANDLE;
   std::vector<Slot> slots_;
   std::uint32_t slot_ = 0;
-  std::uint32_t items_ = 0, vertices_ = 0, constants_ = 0, indices_ = 0;
+  std::uint32_t items_ = 0, vertices_ = 0, constants_ = 0, places_ = 0;
 };
 
 }  // namespace hwgs::core2

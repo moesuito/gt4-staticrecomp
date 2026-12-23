@@ -1393,7 +1393,7 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
     item.xy_offset = static_cast<uint32_t>(offsetX) | static_cast<uint32_t>(offsetY) << 16;
     item.scissor_x = static_cast<uint32_t>(scissor.x0) | static_cast<uint32_t>(scissor.x1) << 16;
     item.scissor_y = static_cast<uint32_t>(scissor.y0) | static_cast<uint32_t>(scissor.y1) << 16;
-    item.flags = course::kFrontEndCull | (options_.cullUncovered ? course::kCullUncovered : 0u);
+    item.flags = course::kFrontEndCull | course::kTriangleList | (options_.cullUncovered ? course::kCullUncovered : 0u);
 
     // Where a batch would end or begin, the CPU follows the item up to its first drawn triangle: a batch ends at a vertex
     // without ADC and begins with a primitive that is drawn, and which primitives share a batch decides the rounding of
@@ -1429,7 +1429,8 @@ bool FrontEnd::CourseItem(const gt4::coregs3::course::CourseRecord& record,
     batch_.course.primsBefore.push_back(static_cast<uint32_t>(batch_.prims.size()));
     batch_.course.rect = UnionRects(batch_.course.rect, rect);
     batch_.drawRect = UnionRects(batch_.drawRect, rect);
-    if (batch_.vertices.size() + 3u * data.vertices.size() >= kLimitTriangle) {
+    if (batch_.vertices.size() + 3u * data.vertices.size() >= kLimitTriangle || data.items.size() >= CourseItems::kMaxItems ||
+        data.constants.size() >= CourseItems::kMaxConstants) {
         FlushBatch(FlushReason::Capacity);
     }
     return true;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -182,6 +183,22 @@ void test_front_end_cull(CourseGpu &gpu, const std::vector<RandomCourseItem> &it
       wrong += output.draws[i].index_count != wanted.size() ? 1 : 0;
       for (std::uint32_t place = 0; place < (item.vertex_count - 2) * 3; ++place)
         wrong += output.indices[item.first_index + place] != (place < wanted.size() ? wanted[place] : item.first_vertex) ? 1 : 0;
+    }
+    // The same triangles as whole vertices, which is what CoreGS 2.0 draws.
+    GpuCourseBatch list = batch;
+    for (GpuCourseItem &item : list.items) item.flags |= kTriangleList;
+    GpuCourseOutput whole;
+    if (!gpu.Run(list, shader, whole, error)) return check(false, error);
+    for (std::size_t i = 0; i < batch.items.size(); ++i) {
+      const GpuCourseItem &item = batch.items[i];
+      for (std::uint32_t place = 0; place < (item.vertex_count - 2) * 3; ++place) {
+        const GpuCourseVertex &got = whole.vertices[item.first_index + place];
+        if (place < output.draws[i].index_count) {
+          wrong += std::memcmp(&got, &output.vertices[output.indices[item.first_index + place]], sizeof got) != 0 ? 1 : 0;
+        } else {
+          wrong += got.xy != 0 || got.z != 0 ? 1 : 0;
+        }
+      }
     }
     std::printf("  %-10s front end cull: %llu triangles kept, %llu left out, %llu wrong\n", gt4::hw::coregs3::course_shader_name(shader),
                 static_cast<unsigned long long>(kept), static_cast<unsigned long long>(left_out), static_cast<unsigned long long>(wrong));

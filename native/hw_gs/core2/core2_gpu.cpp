@@ -2327,7 +2327,7 @@ struct Gpu::Impl {
     VkRect2D scissor{};
     VkPipeline pipeline = VK_NULL_HANDLE;
     std::uint32_t first = 0, count = 0;
-    bool course = false;  // TASK-090: `first` and `count` are indices of the course stage's share
+    bool course = false;  // TASK-090: `first` and `count` are vertices of the course stage's share
     bool barrierFirst = false;  // without the pixel interlock every primitive waits for the one before
   };
   struct DeferredDraw {
@@ -2374,7 +2374,7 @@ struct Gpu::Impl {
                              std::strcmp(std::getenv("GT4_CORE2_SKIP_REDUNDANT"), "0") != 0;
   struct PassState {
     bool vertexRing = false;  // the vertex ring bound at offset 0
-    bool courseShare = false;  // TASK-090: the course stage's vertices and indices of this recording bound instead
+    bool courseShare = false;  // TASK-090: the course stage's vertices of this recording bound instead
     VkDescriptorSet set = VK_NULL_HANDLE;
     std::uint32_t uniformOffset = 0;
     bool viewportSet = false;
@@ -2534,7 +2534,7 @@ struct Gpu::Impl {
           bound.courseShare = true;
           bound.vertexRing = false;
         }
-        gt4_hwd_vkCmdDrawIndexed(cmd, command.count, 1, command.first, 0, 0);
+        gt4_hwd_vkCmdDraw(cmd, command.count, 1, command.first, 0);
         stats.courseDraws++;
         stats.draws++;
         if (trace.on) ++trace.drawCalls;
@@ -3170,7 +3170,7 @@ bool Gpu::PrepareCourse(std::string &error) {
     return false;
   VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   info.size = outputBytes;
-  info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+  info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
   VkBuffer output = VK_NULL_HANDLE;
   if (!check(gt4_hwd_vkCreateBuffer(s.device, &info, nullptr, &output), "vkCreateBuffer", error)) return false;
   VkMemoryRequirements requirements{};
@@ -4542,7 +4542,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
     Impl::DeferredCommand command;
     if (scissorOf(x0, y0, x1, y1, command.scissor)) {
       command.pipeline = record.rop ? ropPipeline : s.triangle_pipeline(state.fields, record.push[7]);
-      const CourseStage::Place place = s.course.append(*batch.course);
+      const std::uint32_t firstPlace = s.course.append(*batch.course);
       s.stats.courseItems += batch.course->items.size();
       std::uint32_t drawn = 0;
       const auto ordinary = [&](std::uint32_t end) {  // draws [drawn, end): their vertices follow each other
@@ -4564,7 +4564,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
         const auto &firstItem = batch.course->items[run.firstItem];
         const auto &lastItem = batch.course->items[run.firstItem + run.itemCount - 1u];
         command.course = true;
-        command.first = place.index + firstItem.first_index;
+        command.first = firstPlace + firstItem.first_index;
         command.count = lastItem.first_index + 3u * (lastItem.vertex_count - 2u) - firstItem.first_index;
         s.deferredCommands.push_back(command);
       }

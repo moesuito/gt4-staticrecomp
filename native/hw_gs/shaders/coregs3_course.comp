@@ -285,13 +285,14 @@ uint vu_to_fixed4(uint bits) {
 const uint kKeepPositive = 1u, kKeepNegative = 2u, kClipTwoSided = 3u, kClipKeepPositive = 4u, kClipKeepNegative = 5u;
 const uint kFloatInput = 8u;
 // CourseItemFlag.
-const uint kFrontEndCull = 1u, kCullUncovered = 2u;
+const uint kFrontEndCull = 1u, kCullUncovered = 2u, kTriangleList = 4u;
 // CourseCull.
 const uint kDrawn = 0u, kStripStart = 1u, kOutside = 2u, kClipped = 3u, kFacing = 4u;
 
 shared uint shared_flags[64];     // clip_flags of the position, and those of position * guard six bits higher
 shared uvec2 shared_projected[64];
 shared ivec2 shared_window[64];   // the 16-bit XYZF2 position less XYOFFSET, not wrapped again
+shared OutputVertex shared_vertex[64];  // kTriangleList only
 shared uint shared_drawn[2];      // one bit per vertex whose triangle the GS draws
 shared uint shared_clipped[2];    // one bit per vertex whose triangle goes to the clipper
 
@@ -441,7 +442,8 @@ void main() {
         result.z = (z >> 4) & 0xFFFFFFu;
         result.uv = 0u;
         result.fog_flags = ((fog_adc >> 4) & 0xFFu) | (cull << 8) | (adc << 15);
-        output_vertices[item.first_vertex + vertex] = result;
+        if ((item.flags & kTriangleList) != 0u) shared_vertex[vertex] = result;
+        else output_vertices[item.first_vertex + vertex] = result;
 
         // The GS draws the triangle of every vertex without ADC once it holds three.
         uint word = vertex >> 5, bit = 1u << (vertex & 31u);
@@ -459,19 +461,30 @@ void main() {
     // Phase 3: the drawn triangles, packed. The place of one is the number of drawn ones before it.
     uvec2 drawn = uvec2(shared_drawn[0], shared_drawn[1]);
     uint drawn_count = uint(bitCount(drawn.x) + bitCount(drawn.y));
-    // The places after them hold triangles without area, so a run of items can also be drawn as one plain index range.
+    // The places after them hold triangles without area, so a run of items can be drawn as one plain range.
     if (active_vertex && vertex >= 2u && vertex - 2u >= drawn_count) {
         uint at = item.first_index + 3u * (vertex - 2u);
-        indices[at] = item.first_vertex;
-        indices[at + 1u] = item.first_vertex;
-        indices[at + 2u] = item.first_vertex;
+        for (uint corner = 0u; corner < 3u; ++corner) {
+            if ((item.flags & kTriangleList) != 0u) {
+                output_vertices[at + corner].xy = 0u;  // one point, three times
+                output_vertices[at + corner].z = 0u;
+            } else {
+                indices[at + corner] = item.first_vertex;
+            }
+        }
     }
     if (active_vertex && ((drawn[vertex >> 5] >> (vertex & 31u)) & 1u) != 0u) {
         uint place = bitCount(drawn.x & bits_below(0u, vertex)) + bitCount(drawn.y & bits_below(1u, vertex));
         uint at = item.first_index + 3u * place, last = item.first_vertex + vertex;
-        indices[at] = last - 2u;
-        indices[at + 1u] = last - 1u;
-        indices[at + 2u] = last;
+        if ((item.flags & kTriangleList) != 0u) {
+            output_vertices[at] = shared_vertex[vertex - 2u];
+            output_vertices[at + 1u] = shared_vertex[vertex - 1u];
+            output_vertices[at + 2u] = shared_vertex[vertex];
+        } else {
+            indices[at] = last - 2u;
+            indices[at + 1u] = last - 1u;
+            indices[at + 2u] = last;
+        }
     }
     if (vertex == 0u) {
         Draw draw;
