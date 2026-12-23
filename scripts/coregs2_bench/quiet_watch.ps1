@@ -44,20 +44,21 @@ function Get-Sample {
     $seconds = ($now.Time - $previous.Time).TotalSeconds
     $all = 100.0 * (1 - ($now.Idle - $previous.Idle) / [Math]::Max(1, $now.Total - $previous.Total))
     $ours = 0.0
+    $games = 0
     $found = @()
     foreach ($id in $names.Keys) {
         $name = $names[$id]
         $before = if ($previous.Cpu.ContainsKey($id)) { $previous.Cpu[$id] } else { 0 }
         $busy = if ($previous.Cpu.ContainsKey($id) -and $now.Cpu.ContainsKey($id)) { ($now.Cpu[$id] - $before) / $seconds } else { 0 }  # in cores
-        if ($name -like 'gt4*' -or $id -eq $PID) { $ours += 100.0 * $busy / $cores; continue }
+        if ($name -like 'gt4*' -or $id -eq $PID) { if ($id -ne $PID) { $games++ }; $ours += 100.0 * $busy / $cores; continue }
         $isCompiler = $compilers -contains $name
         $isDaemon = $daemons -contains $name
         if (($isCompiler -and !$isDaemon) -or ($isDaemon -and $busy -gt 0.3)) { $found += '{0}({1:N1})' -f $name, $busy }
     }
     $others = [Math]::Max(0, $all - $ours)
-    return @{ Others = $others; Compilers = @($found | Sort-Object); Busy = ($found.Count -gt 0 -or $others -gt $OthersLimit) }
+    return @{ Others = $others; Compilers = @($found | Sort-Object); Games = $games; Busy = ($found.Count -gt 0 -or $others -gt $OthersLimit) }
 }
-function Format-Sample($sample) { '{0:HH:mm:ss} others={1:N0}% {2}' -f (Get-Date), $sample.Others, ($sample.Compilers -join ' ') }
+function Format-Sample($sample) { '{0:HH:mm:ss} others={1:N0}% games={2} {3}' -f (Get-Date), $sample.Others, $sample.Games, ($sample.Compilers -join ' ') }
 
 [void](Get-Sample)
 if ($Wait) {
@@ -67,7 +68,7 @@ if ($Wait) {
     while ((Get-Date) -lt $end) {
         Start-Sleep -Milliseconds 1000
         $sample = Get-Sample
-        if ($sample.Busy) {
+        if ($sample.Busy -or $sample.Games) {  # a game of ours still running is no quiet PC either
             $quiet = 0
             if (((Get-Date) - $said).TotalSeconds -gt 30) { "waiting: $(Format-Sample $sample)"; $said = Get-Date }
         }

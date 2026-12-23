@@ -7,6 +7,9 @@ On `release/1.3.0-rc18` (from rc17): the animated menu drawn by CoreGS 2.0 over 
 `docs/tasks/RC18-LIVE-SETTINGS.md`); two-player split screen (TASK-219); the steering response (TASK-220); the saved camera zoom
 (TASK-221); the launcher's texts; two processor savings of TASK-215. A race whose settings change in the menu shows the same pixels as
 one that started with them; with the menu never opened, frames and cycles are those of rc17. Evidence: journal 2026-12-23.
+The exact menu savings of TASK-182 are on by default. Release build slice431 (PGO + ThinLTO, `docs/inputs/slice431-*.json`,
+`private/slice431-dist-130-rc18`). Open: the race speed against rc17 was not measured (no quiet PC); split screen with two real
+controllers is the owner's test.
 
 ## TASK-216: 1.3.0-rc17, the corrections (owner, 2026-12-22)
 
