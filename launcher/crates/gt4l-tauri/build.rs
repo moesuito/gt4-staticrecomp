@@ -37,6 +37,9 @@ fn is_language_tag(text: &str) -> bool {
 /// - `docs/release-notes/launcher/<version>.md` is the en-US text (the fallback for every language);
 /// - `docs/release-notes/launcher/<tag>/<version>.md` is the text in another language (for example `pt-BR`). Any tag
 ///   folder is embedded, so a new language needs no Rust change; a version without a translation shows en-US.
+/// - a release candidate (`GT4_RELEASE_LABEL=rc18`) also embeds its own `<version>-rc18.md`, first; it must exist too. The notes of
+///   other candidates are left out: `<version>.md` sums the whole version up.
+///
 /// The result is `RELEASE_NOTES: &[(tag, version, markdown)]` in `$OUT_DIR/release_notes.rs`. The version of this build
 /// must have its en-US note at the top folder, or the build stops.
 fn embed_release_notes() {
@@ -45,6 +48,8 @@ fn embed_release_notes() {
     println!("cargo:rerun-if-changed={}", folder.display());
     let current_text = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     let current = parse_version(&current_text).expect("the launcher version is x.y.z");
+    println!("cargo:rerun-if-env-changed=GT4_RELEASE_LABEL");
+    let label = std::env::var("GT4_RELEASE_LABEL").unwrap_or_default();
     // (tag, version, path); the top folder is the en-US note.
     let mut notes: Vec<(String, (u32, u32, u32), String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(&folder).expect("docs/release-notes/launcher is readable") {
@@ -72,6 +77,24 @@ fn embed_release_notes() {
         "docs/release-notes/launcher/{current_text}.md is missing: every launcher version ships its own en-US short release notes"
     );
     notes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    if !label.is_empty() {
+        let name = format!("{current_text}-{label}");
+        let english = folder.join(format!("{name}.md"));
+        assert!(english.is_file(), "{} is missing: a release candidate ships its own short release notes", english.display());
+        let mut own = Vec::new();
+        for (tag, path) in std::iter::once(("en-US".to_string(), english)).chain(
+            std::fs::read_dir(&folder).expect("docs/release-notes/launcher is readable").filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let tag = path.file_name()?.to_str().filter(|tag| path.is_dir() && is_language_tag(tag))?.to_string();
+                let file = path.join(format!("{name}.md"));
+                file.is_file().then_some((tag, file))
+            }),
+        ) {
+            println!("cargo:rerun-if-changed={}", path.display());
+            own.push((tag, current, name.clone(), path.canonicalize().expect("a release notes path")));
+        }
+        notes.splice(0..0, own);
+    }
     let mut source = String::from("/// Release notes embedded by build.rs: (language tag, version, Markdown), newest version first.\n");
     source.push_str("pub const RELEASE_NOTES: &[(&str, &str, &str)] = &[\n");
     for (tag, _, version, path) in &notes {
