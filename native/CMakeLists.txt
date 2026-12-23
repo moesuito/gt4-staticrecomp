@@ -1205,6 +1205,11 @@ add_executable(coregs3_course_item_fixture coregs3/coregs3_course_item_fixture.c
 target_link_libraries(coregs3_course_item_fixture PRIVATE gt4_coregs3_course_core)
 target_compile_options(coregs3_course_item_fixture PRIVATE /W4)
 add_test(NAME native_coregs3_course_item COMMAND $<TARGET_FILE:coregs3_course_item_fixture>)
+# TASK-090 step 4: the lighting programs of the cars, on hand-made vertices.
+add_executable(coregs3_vu1_lighting_fixture coregs3/coregs3_vu1_lighting_fixture.cpp)
+target_link_libraries(coregs3_vu1_lighting_fixture PRIVATE gt4_coregs3_course_core)
+target_compile_options(coregs3_vu1_lighting_fixture PRIVATE /W4)
+add_test(NAME native_coregs3_vu1_lighting COMMAND $<TARGET_FILE:coregs3_vu1_lighting_fixture>)
 # TASK-090: the measured VU1 vertex transform (docs/COREGS3-HOOKS.md §10.2), on hand-checked pairs and synthetic cases.
 add_executable(coregs3_vertex_fixture coregs3/coregs3_vertex_fixture.cpp)
 target_link_libraries(coregs3_vertex_fixture PRIVATE gt4_coregs3)

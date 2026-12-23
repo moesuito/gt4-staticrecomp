@@ -4729,14 +4729,17 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         const auto psm = memory::decodePsm(tex0::Psm(tex0));
         if (!psm || ClassOf(*psm) == FormatClass::None) return;
         const BufferView view{tex0::Tbp0(tex0), tex0::Tbw(tex0), *psm};
-        const PixelRect whole{0, 0, (1 << tex0::Tw(tex0)) - 1, (1 << tex0::Th(tex0)) - 1};
+        // The whole texture as the translation sees it (TextureExtent): a region mode may reach beyond 2^TW and 2^TH.
+        PixelRect whole{0, 0, (1 << tex0::Tw(tex0)) - 1, (1 << tex0::Th(tex0)) - 1};
+        if (clampreg::Wms(clamp) >= 2u) whole.x1 = std::max(whole.x1, static_cast<std::int32_t>(clampreg::Maxu(clamp)));
+        if (clampreg::Wmt(clamp) >= 2u) whole.y1 = std::max(whole.y1, static_cast<std::int32_t>(clampreg::Maxv(clamp)));
         const Target *target = TextureTarget(view, whole);
         if (target == nullptr) return;
         const PixelRect known = Union(target->valid, target->drawn);
         const bool covered = !target->dirty.empty() || (known.x0 <= 0 && known.y0 <= 0 && known.x1 >= whole.x1 && known.y1 >= whole.y1);
         const std::uint32_t page = memory::kBlocksPerPage;
         const bool own = view.basePointer == frame::Fbp(batch.state.ctx.frame) * page || view.basePointer == zbuf::Zbp(batch.state.ctx.zbuf) * page;
-        if (!covered || own || clampreg::Wms(clamp) >= 2u || clampreg::Wmt(clamp) >= 2u) frontEnd_.FindCourseVertices(batch);
+        if (!covered || own) frontEnd_.FindCourseVertices(batch);
     }
 
     // One batch to the GPU. toneHook false: ToneHook was already decided for it (RoutePaletteSegments).
