@@ -2421,7 +2421,14 @@ open. State, hook table, capture format and the first measurements: [COREGS3-HOO
 
 **Resumed (owner, 2026-12-23), right after 1.3.0-rc18.** The most it can save was measured first: `docs/COREGS3-CEILING.md`. The first
 proof is the track, drawn natively with its VU1 and GS work really off. State of the renderer: `docs/COREGS3-NATIVE-PIPELINE-HANDOFF.md`.
-Plan and results of the track: `docs/COREGS3-COURSE-CUTOVER.md` (step 1 done, 2026-12-23: the CPU reference equals VU1 on every track vertex).
+Plan and results of the track: `docs/COREGS3-COURSE-CUTOVER.md`.
+- Steps 1 and 2 done (2026-12-23): the CPU reference and the compute shader equal VU1 on every track vertex.
+- Step 3 done (2026-12-23), awaiting the owner's test: `GT4_COREGS3_COURSE=1`, off by default, draws the track with the compute shader inside
+  CoreGS 2.0's frame and does not run the microprogram. Identical pictures and simulation in six scenes of both games; processor time -14%
+  (night race) and -20% (licence replay) at 3x, graphics card time +3 to +5%.
+- Also fixed in CoreGS 2.0 for everybody: blocks missing from the licence replay's emblem (`GT4_CORE2_PEEK_ORDER`), present in rc18. To decide
+  (owner): whether it goes into the next rc on its own.
+- Next: fewer, larger batches of the track on the GS thread (74% of its ceiling is left), then the car programs.
 
 Before, paused (owner, 2026-11-06). Phase 1 work is on branch `task/090-coregs3` at 4c3d3237 (pushed;
 worktree `C:\Antigravity\gt4-wt-090-coregs3`). The plan is `docs/COREGS3-PLAN.md`, and the state is in

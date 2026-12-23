@@ -50,4 +50,7 @@ full runs. ms per VBlank:
 - Cars: 2.7 ms of the GS thread, 0.4 ms of graphics time and 27% of the VU1 programs.
 - Limits: the two full runs differ by 1.5% in graphics time and 9% in processor time. Stuck Adobe licence windows, outside the queue, used about
   five cores during all four runs.
+- **Repeated on a quiet PC (2026-12-23), VBlanks 7,800 to 9,600:** without the track the GS thread needs 2.38 ms less (7.15 to 4.77) and the
+  graphics card 1.47 ms less (5.91 to 4.44); the VU1 programs take 2.58 ms, 55% of them the track. So at most 3.8 of 17.3 ms of processor time.
+  What the track on the graphics card reaches: [COREGS3-COURSE-CUTOVER](COREGS3-COURSE-CUTOVER.md) section 9.7.
 - A first try was thrown away: a run that recorded new shader variants sent the next one to the general pipeline (`gpu_busy` 12.7 ms).

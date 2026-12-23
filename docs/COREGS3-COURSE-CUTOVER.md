@@ -1,6 +1,6 @@
 # The track drawn by the graphics card, inside CoreGS 2.0's frame (TASK-090, plan of 2026-12-23)
 
-Status: steps 1 and 2 are done (sections 7 and 8); the rest is a plan. Only the pass routing (`native/coregs3/coregs3_routing.*`) runs in the game. It follows
+Status: steps 1 to 4 are done (sections 7, 8 and 9). The game has the track on the graphics card behind `GT4_COREGS3_COURSE=1`, off by default. The plan follows
 [COREGS3-CEILING](COREGS3-CEILING.md) (what can be saved) and narrows [COREGS3-NATIVE-PIPELINE-HANDOFF](COREGS3-NATIVE-PIPELINE-HANDOFF.md)
 to one provable step.
 
@@ -17,12 +17,16 @@ the graphics card (a compute shader since step 2, section 8.1). The rest of the 
 
 | Part | Today | With the cutover |
 |---|---|---|
-| Vertices | VIF unpack and VU1 program on the CPU, GIF packet, parsed again on the GS thread | the model's own data in a GPU buffer, uploaded once; matrix and ITOP per draw |
+| Vertices | VIF unpack and VU1 program on the CPU, GIF packet, parsed again on the GS thread | VIF unpack stays; the item's input is copied from VU1 memory (24 bytes per vertex) and the graphics card runs the program |
 | GS state (TEX0, TEST, ALPHA, ...) | A+D packets | the same packets: the state path stays |
 | Raster, texture, blend, Z | CoreGS 2.0's pipelines | **the same pipelines** in the first step |
 | Flares, post, HUD, cars, read-backs | CoreGS 2.0 | unchanged |
 
 Keeping the fragment stage means one unknown at a time: any difference in the picture comes from the vertices.
+
+**Changed for step 3: the input is VU1's own memory, not the game's model.** The item is taken at its MSCAL, on the VU1 worker, from the buffer
+at TOP. That input is exact by construction: there is nothing to rebuild, no model to follow when the game changes it, and a value an
+earlier item left in the buffer is there as VU1 would see it. The cost is a copy per item per frame, and the VIF unpack stays.
 
 ## 3. Why the course, and why one program first (C)
 
@@ -45,12 +49,11 @@ transform is measured: 99.99% of 19,317 vertices within 1 pixel at the native si
    written down, and the cull rule (580 exceptions). Gate: every vertex of the captured frames equal, or the difference named.
 2. **The same on the GPU.** The vertex stage in GLSL against the CPU reference, read back through a storage buffer. A shader has no VU
    rounding, so this shows how many vertices move and by how much. **Done: none moves (section 8).**
-3. **In the frame, both paths alive.** The course pass drawn from the GPU buffers into CoreGS 2.0's targets, with VU1's course output
-   thrown away (`GT4_COREGS3_DROP_PASSES=5` already does that half). VU1 still runs. Gate: picture against the normal run in the night,
-   day and rain scenes; race clock, simulation digest and state identical.
-4. **VU1 course programs really skipped.** Only packets that a later program does not read may be skipped: the carried matrix, light block
-   and double-buffer state must stay right. Gate: every PATH1 byte of the other passes identical to the normal run.
-5. **Measure** against [COREGS3-CEILING](COREGS3-CEILING.md) in a `bench` of the agent queue.
+3. **In the frame, with the program really skipped** (steps 3 and 4 of the first plan, made one). `GT4_COREGS3_COURSE=1` takes each item of the
+   track program on the VU1 worker, puts a compact record in PATH1 in place of its GIF packet, and does not run the microprogram. What the
+   program would leave in VU1 for a later one is written by hand. Items that cannot be proven the same run as before, counted by cause.
+   Gate: **identical pictures**, cycles, race clock, simulation digest and state, and a verify mode that also runs the microcode.
+4. **Measure** against [COREGS3-CEILING](COREGS3-CEILING.md) in a `bench` of the agent queue.
 
 Then the cars and the environment map with the same steps, and only afterwards ordinary colour and depth attachments for the opaque part,
 which is where the graphics card saves.
@@ -65,7 +68,7 @@ which is where the graphics card saves.
 
 ## 6. Stop rule
 
-Stop and report if after step 1 the program's output cannot be reproduced on the CPU, or if step 5 saves less than a third of the course's
+Stop and report if after step 1 the program's output cannot be reproduced on the CPU, or if step 4 saves less than a third of the course's
 share of the ceiling.
 
 ## 7. Step 1: result (2026-12-23)
@@ -294,3 +297,149 @@ stays. The compute dispatch of a frame's items goes before the first render pass
 - `ctest -R hw_coregs3_course_gpu`: 6,000 random items on every Vulkan device, both builds; checks that the edge cases are present and that
   one wrong bit in any output is noticed. The Vulkan validation layer reports nothing on either card.
 - `gt4_coregs3_course gpu <tap> <scene> [--device n]`, `gpu-random <items> [--device n] [--seed n]`, `gpu-cost <tap> <scene> [--device n]`.
+
+## 9. Step 3: result (2026-12-23)
+
+`GT4_COREGS3_COURSE=1` (off by default): the graphics card draws what VU1's track program makes, inside CoreGS 2.0's frame, and the
+microprogram does not run for those items. **Pictures, processor cycles, race clock, simulation digest and state are identical to the normal
+run (C)**, in v2.00 and in Spec II. It saves 13% of the game's processor time in the night race and 21% in the licence replay. It does not
+lower the graphics card's time.
+
+### 9.1 How an item travels
+
+1. **VU1 worker.** The 48 entries of the 24 output stubs (`0x1B08` on, `0x28` apart, each also at +8) point to our function in the program table.
+   The generated VU1 code is not edited: a header made at configure time (`scripts/coregs3_course_stubs.py`) renames the entries, and no new
+   runtime capsule was needed. The function reads the item at TOP, decides whether it can go, sends the state packet at TOP+0xD9 as an ordinary
+   GIF packet and then a record: 176 bytes, plus 24 per vertex.
+2. **Ring.** The record takes the place of the item's GIF packet, so the order of PATH1 is kept without any extra ordering.
+3. **GS thread.** The front end treats it as the packet: PRIM, vertex queue, latches and the ends of batches come out the same. A batch holds
+   runs of ordinary primitives and runs of course items.
+4. **Graphics card.** One dispatch per submission, in a command buffer of its own that goes first in the same `vkQueueSubmit`. A dispatch
+   cannot be recorded inside a render pass, and this way no pass is cut in two and one barrier serves every draw. The shader writes
+   three vertices per triangle; the draws use the ordinary pipelines.
+
+The record is the whole input, so the GS thread can always run the exact CPU reference instead. It does so for batches whose registers
+depend on vertex values: constant depth (S, T and Q are rounded, chapter 02.4) and a direct-colour texture that may overlap the frame.
+
+### 9.2 What a later program can still see
+
+`scripts/coregs3_bench/vu1_liveness.py` follows the decrypted microcode from every entry and lists what each program reads before it writes.
+
+| Left by the track program | Live? | Why |
+|---|---|---|
+| `vf23`-`vf26`, `vf28`-`vf31` (constants) | yes | the stubs entered at +8 keep them |
+| `vf27` (= `vf26`) | yes | same |
+| `vf9.zw` | yes | read by the programs at ITOP `0x1278` to `0x12C8` |
+| the item converted in place (`0x1810`) | yes | a second output stub may run on the same buffer |
+| qword `0x366`, lanes x and y | yes | the clip loops leave the packet's address and a zero count there; found by the verify mode, not by reading |
+| qwords `0x367` to `0x36C`, output at TOP+0xF2, clip flags, `vf7`, every other register | no | always written before they are read |
+| end address (TPC) | no | GT4 never continues a program with MSCNT |
+
+Three proofs that this is all:
+
+- **Verify mode.** `GT4_COREGS3_COURSE_VERIFY=N` also runs the microcode on every Nth item and compares registers, memory and packet.
+- **Poison.** `GT4_COREGS3_COURSE_POISON=1` checks every item *and* fills everything the table calls dead with garbage. Night race, 7,700
+  VBlanks: 1,371,234 items checked, **0 different**; 89.7 million register lanes of garbage and the same pictures, cycles, clock and state.
+- **Random items.** The course oracle, now with random registers before each item: 36,000 items, 0 different.
+
+### 9.3 What goes to the graphics card, and what does not
+
+| Scene | Items | Vertices | may reach the clipper | reaches the eye plane | GIF tag |
+|---|---|---|---|---|---|
+| v2.00 night race | 91.6% | 92.9% | 6.5% | 0.6% | 0 |
+| v2.00 Arcade (menus, showroom, race) | 93.8% | 92.9% | 7.0% | 0.04% | 0.02% |
+| v2.00 licence replay | 81.3% | 82.8% | 17.0% | 0.3% | 0.01% |
+| Spec II night race | 91.8% | 91.0% | 8.9% | 0.1% | 0.03% |
+| Spec II George V race | 91.2% | 90.4% | 9.1% | 0.6% | 0.02% |
+| Spec II George V, recorded lap | 95.8% | 95.6% | 4.0% | 0.4% | 0 |
+
+The last three columns are shares of the vertices that stay on the microcode; 0.05% more of the recorded lap leaves the 4096-pixel window.
+Nothing is guessed: an item is refused when its tag, strips, fog constants, numbers or position are not the proven ones. Of the items taken,
+the GS thread expanded 34,529 (138,136 vertices) in the night race for constant depth and 2,108 for a direct-colour texture.
+
+### 9.4 The drawn rectangle
+
+The box of an item is its projected bounds, cut by SCISSOR. In one licence frame 143 of 290 batches get a larger rectangle than before (area 1.06
+to 4.29 million pixels, up to 386 pixels on a side). In the scenes above it causes **no extra read-back and no target growth**
+(`scripts/coregs3_bench/course_rect_cost.py` compares the counters of an off and an on run).
+
+### 9.5 A fault of CoreGS 2.0 found on the way
+
+The licence replay sometimes shows blocks missing from the emblem over the car. The first suspicion was the new path, and the commit
+message of `eff9399b` blames indexed drawing; **that was wrong**. The published rc18 does it too (3 of 8 runs), and so does this build with the switch off.
+
+- **Cause (C).** The pixel shader reads the depth once before the interlock and drops what already fails (IN-492). A batch that lowers the depth
+  is noted, so that the next one waits. The note was made *before* the batch's own waits, and a wait empties the list. When the batch also
+  sampled a target, its note was lost and the next batch read old depth.
+- **Fix.** The note is made after the waits. `GT4_CORE2_PEEK_ORDER=0` brings the old order back. It costs about one wait in six VBlanks.
+- **Proof.** The scene at 3x, two runs at a time: old order 14 of 24 runs broken (9 of 12 with the course switch off, 5 of 12 with it on),
+  new order **0 of 24**. CTest `hw_core2_peek_order` draws the case: with the old order words are wrong in every run, with the new one the
+  frame equals the reference at 1x.
+
+This is the one change that acts with the switch off. The plain triangle lists of `eff9399b` stay: they are proven and need no index buffer.
+
+### 9.6 Gates, on the final build
+
+Each scene runs with the switch off and on at the same time. Frames, race clock, simulation digest, state dump and cycles must all be equal.
+
+| Scene | Scale | Frames compared | Result |
+|---|---|---|---|
+| v2.00 night race | 3x; 1x with verify and poison | 47; 38 | identical |
+| v2.00 Arcade | 1x, 3x | 92 each | identical |
+| v2.00 licence replay | 1x, 3x | 35 each | identical |
+| Spec II night race | 3x (1x before the fix of 9.5) | 121 each | identical |
+| Spec II George V race | 3x (1x before the fix of 9.5) | 171 each | identical |
+| Spec II George V, recorded lap | 1x, 3x | 71 each | identical |
+| switch off against the published rc18, v2.00 night race | 3x | 13, 8,997 VBlanks | identical |
+
+- CTest: 49 of 49 without a graphics card (coregs3, mtvu, M3), 42 of 42 on it (`hw_core2_*`, `hw_coregs3_*`). `hw_core2_peek_order` failed in
+  the full round because the test did not reach its case; it was corrected and then passed 3 of 3. Python: 831 run, 0 failures, 54 skipped.
+- The end of the licence replay differed by 396 cycles between two *pairs* of runs, never inside a pair, with the same clock, digest and state.
+  The emulated disc drive gives the game the PC's time of day, so runs compared by cycles have to start together (**High confidence**).
+
+### 9.7 Speed
+
+`scripts/coregs3_bench/course-bench.sh`, kind `bench` (alone on the PC), 3x, no window, order off, on, on, off, a fresh copy of the
+prepared shader cache per run, 0 deferred pipelines. Plain Release build. Means in ms per VBlank:
+
+| | night off | night on | change | licence off | licence on | change |
+|---|---|---|---|---|---|---|
+| CPU of the whole process | 17.15 | 14.81 | **-13.6%** | 17.98 | 14.35 | **-20.2%** |
+| GS thread CPU | 7.06 | 6.45 | -8.6% | 6.84 | 5.41 | -20.8% |
+| VU1 programs | 2.57 | 1.65 | -35.7% | 4.86 | 2.30 | -52.7% |
+| `gpu_busy` | 5.71 | 5.90 | +3.3% | 2.98 | 3.13 | +4.8% |
+| wall, no frame limit | 8.57 | 8.04 | -6.1% | 7.61 | 6.22 | -18.3% |
+
+**Against the ceiling.** [COREGS3-CEILING](COREGS3-CEILING.md) was measured on a busy PC, so its milliseconds do not compare. Repeated with
+`CEILING=1` under the same conditions as above, night race: without the track's packets the GS thread needs 2.38 ms less and the
+graphics card 1.47 ms less. The track's share of the VU1 programs (55%) is another 1.4 ms.
+
+| ms per VBlank, night race | Ceiling | Reached | Share |
+|---|---|---|---|
+| GS thread | 2.4 | 0.6 | 26% |
+| VU1 worker | 1.4 | 1.0 | 70% |
+| both | 3.8 | 1.6 | **42%** |
+| graphics card | 1.5 | none, 0.2 more | 0 |
+
+- **The stop rule is passed** (a third of the processor share), but not by the GS thread alone.
+- What is left on the GS thread is per batch, not per vertex: the packet parser and the vertex translation fell, while texture, palette and
+  target look-ups and `Gpu::Draw` stayed (`cpu_summary.py`). A draw holds 2.6 track items on average in the night race and 4.9 in the
+  licence replay, which gains more.
+- The graphics card gains nothing, as section 5 says: the same pixels go through the same pipelines, plus the dispatch.
+- Frames above 60 per second are not the use case. At 60 FPS the gain is a cooler processor and more room for the slow frames, not more frames.
+
+### 9.8 Limits and next steps
+
+- One PC, NVIDIA with pixel interlock. In the game, Intel and AMD were not run; the shader itself is exact on Intel (section 8). Rain and split
+  screen were not run either. Without interlock every triangle waits for the one before, as today.
+- The record costs a copy per item; the VIF unpack stays on the processor.
+- **Next, by size:** (1) batches: a table of textures and states on the graphics card, so that a run of track items with different textures is one
+  draw; this is the rest of the 2.4 ms. (2) The car programs with the same method (28.6% of the VU1 path). (3) Colour and depth attachments
+  for the opaque part, the only step that lowers the graphics card's time.
+
+### 9.9 Reproduction
+
+- `ctest -R "native_coregs3_course_item|hw_coregs3_course_front_end|hw_coregs3_course_gpu|hw_core2_peek_order"`, no game data.
+- `SCALE=3 scripts/coregs3_bench/course-identity.sh <night|arcade|licence|spec2-night|spec2-george|george-lap> <exe>`; add
+  `GT4_COREGS3_COURSE_POISON=1` for the verify mode.
+- `scripts/coregs3_bench/course-bench.sh <night|licence> <exe>`; `CEILING=1` for the ceiling.
