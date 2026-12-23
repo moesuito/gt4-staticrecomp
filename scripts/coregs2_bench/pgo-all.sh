@@ -56,6 +56,9 @@ if [ "$target" = spec2 ]; then
 else
   SCALE=2 EVERY=100000 FROM=999999 FRAMES=11500 bash "$here/night-run.sh" pgo "$exe" "LLVM_PROFILE_FILE=$raw\\night.profraw" "$cache2" "$@"
   SCALE=1 EVERY=100000 FROM=999999 bash "$here/arcade-run.sh" pgo "$exe" "LLVM_PROFILE_FILE=$raw\\arcade.profraw" "$cache1" "$@"
+  # rc18: the first license, the heaviest scene for the processor (TASK-171): the player's view, with the mirror and the HUD.
+  warm_cache 2 -license; cache_license=$CACHE
+  SCALE=2 bash "$here/replay-run.sh" licenca-b1 pgo "$exe" "LLVM_PROFILE_FILE=$raw\\license.profraw" "$cache_license" "$@"
 fi
 for log in "$GT4_BENCH_OUT"/*pgo*/log.txt; do echo "$(basename "$(dirname "$log")"): $(grep -oE 'stopped after .*' "$log" | tail -1); $(grep -oE 'specialised pipelines=[0-9]+' "$log" | tail -1) $(grep -oE 'deferred=[0-9]+' "$log" | tail -1)"; done
 "$llvm/llvm-profdata.exe" merge -o "$work/game.profdata" "$work"/raw/*.profraw
