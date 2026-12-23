@@ -6412,10 +6412,15 @@ void PrintSplitStats(const Core2Counters &c, const Core2GpuStats &g) {
                  (unsigned long long)c.splitDateDraws, (unsigned long long)c.splitDestAlphaDraws);
 }
 
+// The renderer (its Impl) whose split totals are printed when the process exits; null once that renderer is destroyed.
+std::atomic<const void *> splitOwner{nullptr};
+
 }  // namespace
 
 Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 Renderer::~Renderer() {
+    const void *self = impl_.get();
+    splitOwner.compare_exchange_strong(self, nullptr);  // the totals are printed here instead
     PrintCore2Stats(impl_->stats, impl_->gpu_.Stats(), impl_->vblanks_, impl_->gpu_.BarrierReport(), impl_->gpu_.SyncReport(impl_->vblanks_), impl_->frontEnd_.Clut());
     PrintSplitStats(impl_->stats, impl_->gpu_.Stats());
 }
@@ -6491,8 +6496,7 @@ bool Renderer::Init(const gpu::VulkanHandles &handles, std::string &error) {
                  static_cast<unsigned long long>(impl_->textureBudget_ >> 20),
                  impl_->gpu_.Integrated() ? "integrated" : "discrete");
     // TASK-090 2D overlay split: the backend is never destroyed, so the session's split totals are printed at exit
-    // (stderr, after the game's own shutdown). The renderer lives as long as the process.
-    static std::atomic<const void *> splitOwner{nullptr};
+    // (stderr, after the game's own shutdown). A test that destroys its renderer clears splitOwner first.
     splitOwner.store(impl_.get(), std::memory_order_release);
     std::atexit([] {
         const auto *s = static_cast<const Impl *>(splitOwner.load(std::memory_order_acquire));
