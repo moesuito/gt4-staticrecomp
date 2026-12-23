@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "slice": 426,
+  "date": "2026-12-22",
+  "branch": "release/1.3.0-rc17",
+  "purpose": "Issues #247, #264 and #290: with a wheel the game slowed down for as long as it ran. The derived iop/libs.cpp erases a cancelled IOP alarm; the donor kept every one of them and walked them all at each CancelAlarm.",
+  "tool": "scripts/prepare_iop_libs_runtime.py",
+  "command": "scripts/prepare_iop_libs_runtime.py C:/Antigravity/gt4-staticrecomp/private/slice426-iop-libs-runtime --assets-root C:/Antigravity/gt4-staticrecomp",
+  "runtime_source_commit": "1b4808793a12c45125262fd2d5f50a9ec9f7c020",
+  "capsule": "private/slice426-iop-libs-runtime",
+  "files": [
+    {"path": "private/slice426-iop-libs-runtime/libs.cpp", "size_bytes": 48877, "sha256": "8d311c1878b681b719103a2b33af3d92178679a6f280884feebf60670325afc6"},
+    {"path": "private/slice426-iop-libs-runtime/runtime.json", "size_bytes": 389, "sha256": "4bcb542519bd0a255774c988a6f7a555693a58ee94860a5e8e7fbdac1b137113"}
+  ],
+  "cmake": "-DGT4_IOP_LIBS_RUNTIME_SOURCE=C:/Antigravity/gt4-staticrecomp/private/slice426-iop-libs-runtime (CMake checks libs.cpp against runtime.json libs_sha256)"
+}

@@ -41,6 +41,23 @@ class SeamDerivationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'anchor changed'):
             port.apply_gs_stream_hooks(source + port.GS_STREAM_HOOKS[3][0])  # duplicated anchor
 
+    def test_installed_game_hooks_are_unique_and_reversible_on_a_synthetic_source(self):
+        source = ''.join(anchor + '// filler\n' for anchor, _ in port.INSTALLED_GAME_HOOKS)
+        derived = port.apply_installed_game_hooks(source)
+        self.assertIn('gt4::install::run_portable_check(', derived)
+        self.assertIn('ps2::iop::sio2::flush_cards_now();', derived)
+        with self.assertRaisesRegex(ValueError, 'anchor changed'):
+            port.apply_installed_game_hooks(source + port.INSTALLED_GAME_HOOKS[2][0])  # duplicated anchor
+
+    def test_the_slice425_port_is_derived_from_the_donor_and_matches_its_pin(self):
+        if not DONOR.exists():
+            self.skipTest('donor not present')
+        pin = json.loads((ROOT / 'docs/inputs/slice425-port.json').read_text(encoding='utf-8'))['inputs']['PORT']
+        with tempfile.TemporaryDirectory(dir=ASSETS / 'private') as folder:
+            port.prepare(Path(folder) / 'port', ASSETS, gs_stream=True, installed_game=True)
+            derived = {path.name: sha256(path) for path in (Path(folder) / 'port').iterdir()}
+        self.assertEqual(derived, pin)
+
     def test_runtime_hooks_are_unique_and_reversible_on_a_synthetic_source(self):
         for name, sites in runtime.GS_STREAM_PATCHES.items():
             source = ''.join(before + '// filler\n' for before, _ in sites)

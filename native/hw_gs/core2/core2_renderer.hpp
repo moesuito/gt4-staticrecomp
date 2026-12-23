@@ -38,6 +38,7 @@ struct Core2Counters {
     std::uint64_t readbackPixels = 0;
     std::uint64_t toneRuns = 0;
     std::uint64_t toneDrawsSkipped = 0;
+    std::uint64_t toneDropsOnArrival = 0;      // TASK-168b: of those, dropped as the front end emitted them (no OnBatch)
     std::uint64_t toneAlphaOnlyUnsupported = 0;  // 7.2 alpha-only variant: drawn normally (not implemented yet)
     std::uint64_t displayFromTargets = 0;
     std::uint64_t displayFromMemory = 0;
@@ -48,10 +49,23 @@ struct Core2Counters {
     std::uint64_t delayedDownloads = 0;        // IN-439: downloads answered with the previous same download's words
     std::uint64_t hiddenFlareTables = 0;       // IN-441: flare visibility tables answered as zeros        // IN-439: downloads answered with the previous same download's words
     std::uint64_t downloadReadbacks = 0;       // EE downloads (local-to-host transfers) that read back a target
+    // TASK-178: EE downloads handled (hidden flare tables included), and the targets and native pixels the readbacks of
+    // downloads reduced.
+    std::uint64_t downloads = 0;
+    std::uint64_t downloadTargets = 0;
+    std::uint64_t downloadPixels = 0;
+    std::uint64_t drains = 0;                // TASK-178, from the GPU's counters: waited submissions
+    std::uint64_t afterWaitSubmissions = 0;  // TASK-178, from the GPU's counters: submissions by GT4_CORE2_SUBMIT_AFTER_WAIT
     std::uint64_t batchedReadbacks = 0;        // IN-429: target readbacks reduced together in one submission
     std::uint64_t textureBytes = 0;            // IN-431: 1x texels in the texture cache now
     std::uint64_t dirtyMerged = 0;
     std::uint64_t specialisedBatches = 0;      // IN-437: batches drawn with a pipeline specialised to their state
+    std::uint64_t uberBatches = 0;             // IN-437: triangle batches drawn with the uber pipeline instead
+    // TASK-204: variants created in this session, variants recorded for the next prepare instead of compiled, and the
+    // uber batches those deferrals caused.
+    std::uint64_t specPipelines = 0;
+    std::uint64_t specDeferred = 0;
+    std::uint64_t specDeferredBatches = 0;
     std::uint64_t computeFills = 0;            // IN-442: batches drawn as compute fills
     std::uint64_t selfCopies = 0;              // spec 8.8: batches that sampled a copy of the target they draw into
     // IN-470: texture replacement (chapter 11.7).
@@ -91,6 +105,11 @@ struct Core2Counters {
     std::uint64_t decodesOverTargets = 0;      // B2: ... over drawn targets (never cached, IN-411)
     std::uint64_t paletteRowsWritten = 0;      // IN-409: palette rows filled (CPU palettes and GPU CLUT expansions)
     std::uint64_t paletteRowHits = 0;          // IN-409: draws whose palette row was already filled
+    std::uint64_t paletteSegmentBatches = 0;   // TASK-168: batches drawn with several palette segments (rows per vertex)
+    std::uint64_t paletteSegmentsDrawn = 0;    // TASK-168: the segments of those batches
+    std::uint64_t paletteSegmentSplits = 0;    // TASK-168: segmented batches drawn segment by segment (tone hook, replacement)
+    std::uint64_t paletteSegmentsWholeNoTone = 0;  // TASK-168b: segmented T8 sprite batches drawn whole, no segment taking ToneHook
+    std::uint64_t paletteSegmentToneRefusals = 0;  // TASK-168b: CLUT loads that ended a T8 sprite batch during a tone run
     std::uint64_t clutMultiTargetLoads = 0;    // IN-417: GPU CLUT loads read from the GLM over several or depth targets
     std::uint64_t mipDraws = 0;           // C1: textured draws with TEX1.MXL > 0 and MMIN 2..5
     std::uint64_t trilinearDraws = 0;     // C1: ... of which MMIN 3 or 5 (mip-linear)
@@ -121,7 +140,8 @@ public:
     void SetScale(std::uint32_t scale, float shift);
     std::uint32_t Scale() const;
     bool Init(const gpu::VulkanHandles &handles, std::string &error);
-    bool PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error);  // IN-507
+    bool PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error,
+                        std::size_t *recorded = nullptr, std::size_t *added = nullptr);  // IN-507; TASK-204 `recorded`, TASK-206 `added`
 
     bool GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::size_t byteCount);
     bool GifBusy(std::uint32_t path) const;

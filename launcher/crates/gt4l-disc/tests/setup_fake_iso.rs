@@ -357,6 +357,42 @@ fn truncated_copy_is_incomplete_and_a_changed_core_is_a_different_dump() {
     assert_nothing_written(&fixture);
 }
 
+/// The image with a second layer of `layer_sectors` sectors, as a dual-layer DVD dump has it: its own primary descriptor 16
+/// sectors after the layer's start, which is 16 sectors before the end of the first layer's space.
+fn with_second_layer(mut image: Vec<u8>, layer_sectors: u32) -> Vec<u8> {
+    const SECTOR: usize = 2048;
+    let first_layer = u32::from_le_bytes(image[16 * SECTOR + 80..16 * SECTOR + 84].try_into().unwrap()) as usize;
+    let layer_start = first_layer - 16;
+    image.resize((layer_start + layer_sectors as usize) * SECTOR, 0);
+    let mut descriptor = image[16 * SECTOR..17 * SECTOR].to_vec();
+    descriptor[80..84].copy_from_slice(&layer_sectors.to_le_bytes());
+    image[first_layer * SECTOR..(first_layer + 1) * SECTOR].copy_from_slice(&descriptor);
+    image
+}
+
+#[test]
+fn an_image_cut_in_its_second_layer_is_incomplete_whatever_its_version() {
+    // Issue #249: a v1.01 image with 1.5 GB missing at the end was accepted and the game stopped at the opening movie.
+    let (pins, _) = good_pins_and_image("GT4 USA");
+    let complete = with_second_layer(image_for(&game(), "SCUS_973.28", "1.01", "GT4 USA"), 200);
+    for (name, image, accepted) in [
+        ("complete", complete.clone(), true),
+        ("cut", complete[..complete.len() - 50 * 2048].to_vec(), false),
+        ("one-sector-short", complete[..complete.len() - 2048].to_vec(), false),
+    ] {
+        let fixture = Fixture::new(&format!("second-layer-{name}"));
+        let disc = fixture.path("game.iso");
+        fs::write(&disc, &image).unwrap();
+        let result = run_setup(&fixture, &disc, &pins, &AtomicBool::new(false));
+        if accepted {
+            assert!(result.is_ok(), "{name}: {result:?}");
+        } else {
+            assert!(matches!(result, Err(SetupError::IncompleteOrModified)), "{name}: {result:?}");
+            assert_nothing_written(&fixture);
+        }
+    }
+}
+
 #[test]
 fn a_hash_mismatch_leaves_nothing_behind() {
     let fixture = Fixture::new("mismatch");

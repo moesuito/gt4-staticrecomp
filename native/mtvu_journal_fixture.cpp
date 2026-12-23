@@ -23,6 +23,13 @@ namespace {
 
 using namespace gt4::mtvu;
 
+// A delay of really `microseconds`. sleep_for rounds up to the Windows timer (15.6 ms by default since Windows 10 2004), which
+// made these thousands of tiny pauses take minutes and changed what the test exercises.
+void pause_us(std::uint64_t microseconds) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
+  while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
+}
+
 void require(bool value, const char *message) {
   if (!value) throw std::runtime_error(message);
 }
@@ -239,7 +246,7 @@ struct WorkerRun {
         if (header.kind != static_cast<std::uint16_t>(RecordKind::VifPacket)) {
           throw std::logic_error("fixture worker received an unexpected record");
         }
-        if (rng() % 6 == 0) std::this_thread::sleep_for(std::chrono::microseconds(rng() % 60));
+        if (rng() % 6 == 0) pause_us(rng() % 60);
         for (const Output &out : outputs_for_job(header.job, payload)) {
           end.emit_gif(out.path, header.job, out.bytes.data(), out.bytes.size());
         }

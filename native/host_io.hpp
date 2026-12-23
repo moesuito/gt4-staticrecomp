@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 // TASK-075: the PS2 pad state lives in pad_mapping.hpp (shared with the SDL3 path).
@@ -91,15 +92,34 @@ PacedAudioProfile choose_paced_audio_profile(bool wine, const char *latency_ms);
 // True when the game runs under Wine (ntdll exports wine_get_version).
 bool running_under_wine();
 
+// The waveOut calls and the clock of AudioOutput. The fixture replaces them to lose a device on demand.
+class WaveDriver {
+public:
+  virtual ~WaveDriver() = default;
+  virtual UINT device_count();
+  virtual MMRESULT open(HWAVEOUT *device, const WAVEFORMATEX &format, HANDLE completion);
+  virtual MMRESULT prepare(HWAVEOUT device, WAVEHDR *header);
+  virtual MMRESULT write(HWAVEOUT device, WAVEHDR *header);
+  virtual MMRESULT reset(HWAVEOUT device);
+  virtual MMRESULT unprepare(HWAVEOUT device, WAVEHDR *header);
+  virtual MMRESULT close(HWAVEOUT device);
+  virtual ULONGLONG now_ms();
+};
+WaveDriver &system_wave_driver();
+
 class AudioOutput {
 public:
   // `mode` selects the blocking WinMM path (audio) or the non-blocking paced
   // ring with rate control (paced); see pacing.hpp.
   // TASK-129 (issues #93, #115): when Windows has no output device, or opening it fails, the output is silent instead of
   // stopping the game: push() accepts and drops the samples, and silent() is true.
+  // A device that goes away while the game runs (issues #268, #307: a headset switched off, a monitor or USB sound card
+  // unplugged, a driver restart) never stops the game either. Paced mode drops the samples and opens the Windows default
+  // device again as soon as there is one; audio mode stays silent, and the caller paces the game with the frame clock.
   explicit AudioOutput(std::function<bool()> pump_messages = {},
                        gt4::pacing::Mode mode = gt4::pacing::Mode::audio,
-                       AudioDevice requested = AudioDevice::system);
+                       AudioDevice requested = AudioDevice::system,
+                       WaveDriver &driver = system_wave_driver());
   ~AudioOutput();
   AudioOutput(const AudioOutput &) = delete;
   AudioOutput &operator=(const AudioOutput &) = delete;
@@ -114,6 +134,9 @@ public:
   std::uint64_t queued_frames();
   gt4::pacing::Mode mode() const { return mode_; }
   bool silent() const { return silent_; }
+  // Times a device was lost while playing, and times a new one was opened after that.
+  std::uint64_t devices_lost() const { return devices_lost_; }
+  std::uint64_t devices_reopened() const { return devices_reopened_; }
   double resampler_ratio() const { return resampler_.ratio(); }
   std::uint64_t underruns() const { return underruns_; }
   std::size_t target_latency_frames() const { return target_latency_frames_; }
@@ -132,7 +155,14 @@ private:
     bool prepared = false;
     bool queued = false;
   };
-  std::array<Buffer, max_buffers> buffers_{};
+  // What the driver reads and writes while a buffer is queued. It lives on the heap because a driver that fails to give
+  // its buffers back keeps them: that storage is then left allocated on purpose (abandon_device).
+  struct DeviceStorage {
+    std::array<Buffer, max_buffers> buffers{};
+    HANDLE completion = nullptr;
+  };
+  std::unique_ptr<DeviceStorage> storage_;
+  WaveDriver &driver_;
   std::array<std::int16_t, max_frames_per_buffer * 2> pending_{};
   std::size_t pending_frames_ = 0;
   std::size_t frames_per_buffer_ = 512;
@@ -150,12 +180,18 @@ private:
       1.0 / static_cast<double>(gt4::pacing::guest_vblank_rate)};
   std::vector<std::int16_t> converted_;
   HWAVEOUT device_ = nullptr;
-  HANDLE event_ = nullptr;
+  std::uint64_t devices_lost_ = 0, devices_reopened_ = 0;
+  ULONGLONG next_open_ms_ = 0, open_retry_ms_ = 0;  // paced mode: when a lost device is looked for again
+  ULONGLONG progress_ms_ = 0;                       // when the device last finished a buffer or had none queued
   std::function<bool()> pump_messages_;
   std::uint64_t received_ = 0, submitted_ = 0, completed_ = 0, canceled_ = 0;
   std::uint64_t empty_queue_ = 0, waits_ = 0;
   std::uint64_t underruns_ = 0, overflow_frames_ = 0;
   std::size_t peak_ = 0;
+  MMRESULT open_device();
+  bool release_device();
+  void lose_device(const char *operation, MMRESULT result);
+  void reopen_device();
   std::size_t reap();
   std::size_t queued_device_buffers() const;
   bool wait_for(Buffer *buffer);

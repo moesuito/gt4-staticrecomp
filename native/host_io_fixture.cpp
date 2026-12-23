@@ -4,15 +4,157 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <iterator>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 void require(bool value, const char *label) {
   if (!value)
     throw std::runtime_error(label);
 }
+// Issues #268 and #307: an output device that goes away while the game runs. The fake driver plays each buffer when the
+// clock moves on, and can lose its device, refuse to give its buffers back, or stop playing without an error.
+class FakeWaveDriver final : public WaveDriver {
+public:
+  bool present = true, failing = false, stalled = false;
+  int opens = 0, closes = 0;
+  ULONGLONG clock = 1000;
+  std::vector<WAVEHDR *> playing;
+
+  UINT device_count() override { return present ? 1u : 0u; }
+  MMRESULT open(HWAVEOUT *device, const WAVEFORMATEX &, HANDLE) override {
+    if (!present || failing)
+      return MMSYSERR_NODRIVER;
+    ++opens;
+    *device = reinterpret_cast<HWAVEOUT>(this);
+    return MMSYSERR_NOERROR;
+  }
+  MMRESULT prepare(HWAVEOUT, WAVEHDR *) override { return answer(); }
+  MMRESULT write(HWAVEOUT, WAVEHDR *header) override {
+    if (failing)
+      return MMSYSERR_INVALHANDLE;
+    header->dwFlags &= ~static_cast<DWORD>(WHDR_DONE);
+    playing.push_back(header);
+    return MMSYSERR_NOERROR;
+  }
+  MMRESULT reset(HWAVEOUT) override {
+    if (!failing)
+      finish_all();
+    return answer();
+  }
+  MMRESULT unprepare(HWAVEOUT, WAVEHDR *) override { return answer(); }
+  MMRESULT close(HWAVEOUT) override {
+    ++closes;
+    return answer();
+  }
+  ULONGLONG now_ms() override { return clock; }
+
+  void advance(ULONGLONG ms) {
+    clock += ms;
+    if (!stalled && !failing)
+      finish_all();
+  }
+  // The device disappears: every later call on its handle fails and its buffers never come back.
+  void unplug() {
+    present = false;
+    failing = true;
+  }
+  void plug_in() {
+    present = true;
+    failing = stalled = false;
+    playing.clear();
+  }
+
+private:
+  MMRESULT answer() const { return failing ? MMSYSERR_INVALHANDLE : MMSYSERR_NOERROR; }
+  void finish_all() {
+    for (WAVEHDR *header : playing)
+      header->dwFlags |= WHDR_DONE;
+    playing.clear();
+  }
+};
+
+// One guest frame of the paced path: 800 samples in, one VBlank out.
+void play_frames(AudioOutput &audio, FakeWaveDriver &driver, int count) {
+  std::array<std::int16_t, 800 * 2> silence{};
+  for (int frame = 0; frame < count; ++frame) {
+    require(audio.push(silence.data(), 800), "a lost device never refuses samples");
+    audio.pump();
+    driver.advance(16);
+  }
+}
+
+void check_lost_audio_device() {
+  {
+    // The device is unplugged while playing and comes back later.
+    FakeWaveDriver driver;
+    AudioOutput audio(nullptr, gt4::pacing::Mode::paced, AudioDevice::system, driver);
+    play_frames(audio, driver, 60);
+    require(audio.completed_frames() > 0 && audio.devices_lost() == 0, "the fake device plays");
+    driver.unplug();
+    play_frames(audio, driver, 600);
+    require(audio.devices_lost() == 1 && audio.devices_reopened() == 0, "one loss, no device to open");
+    require(driver.opens == 1, "no open is tried while Windows lists no device");
+    require(!audio.silent() && audio.queued_frames() == 0, "nothing is queued without a device");
+    const std::uint64_t before = audio.completed_frames();
+    driver.plug_in();
+    play_frames(audio, driver, 180);
+    require(audio.devices_reopened() == 1 && driver.opens == 2, "the new device is opened once");
+    require(audio.completed_frames() > before + 48000, "sound plays again");
+    require(audio.resampler_ratio() >= 0.995 && audio.resampler_ratio() <= 1.005, "ratio bounded after the return");
+    audio.close(true);
+    require(driver.closes == 2, "both devices were closed");
+  }
+  {
+    // The default device changes: the old handle dies while another device is there, so sound is back in about a second.
+    FakeWaveDriver driver;
+    AudioOutput audio(nullptr, gt4::pacing::Mode::paced, AudioDevice::system, driver);
+    play_frames(audio, driver, 60);
+    driver.failing = true;
+    play_frames(audio, driver, 1);
+    driver.plug_in();
+    play_frames(audio, driver, 80);
+    require(audio.devices_lost() == 1 && audio.devices_reopened() == 1, "a switched device plays again");
+  }
+  {
+    // The driver answers every call but finishes no buffer.
+    FakeWaveDriver driver;
+    AudioOutput audio(nullptr, gt4::pacing::Mode::paced, AudioDevice::system, driver);
+    play_frames(audio, driver, 60);
+    driver.stalled = true;
+    play_frames(audio, driver, 100);
+    require(audio.devices_lost() == 0, "a short stall is not a loss");
+    play_frames(audio, driver, 40);
+    require(audio.devices_lost() == 1, "a device that stops playing is lost");
+  }
+  {
+    // Closing a dead device, by close() and by the destructor, ends normally: this was the crash of both issues.
+    for (const auto mode : {gt4::pacing::Mode::audio, gt4::pacing::Mode::paced}) {
+      FakeWaveDriver driver;
+      AudioOutput audio(nullptr, mode, AudioDevice::system, driver);
+      std::array<std::int16_t, 64> samples{};
+      require(audio.push(samples.data(), 32), "samples before the loss");
+      driver.unplug();
+    }
+  }
+  {
+    // Audio mode: the sink turns silent, so the caller paces the game with the frame clock.
+    FakeWaveDriver driver;
+    AudioOutput audio(nullptr, gt4::pacing::Mode::audio, AudioDevice::system, driver);
+    std::array<std::int16_t, 512 * 2> block{};
+    require(audio.push(block.data(), 512) && !audio.silent(), "audio mode plays");
+    driver.unplug();
+    for (int count = 0; count < 20; ++count)
+      require(audio.push(block.data(), 512), "audio mode accepts samples after the loss");
+    require(audio.silent() && audio.devices_lost() == 1, "audio mode turns silent");
+    audio.close(true);
+  }
+  std::fprintf(stderr, "PASS: a lost audio device never stops the game; paced mode opens the next one\n");
+}
+
 // This fixture opens only its own virtual device; it does not select or send haptics to physical pads.
 void check_standardized_sdl_triggers() {
   require(SDL_InitSubSystem(SDL_INIT_GAMEPAD), "SDL gamepad fixture initialization");
@@ -232,6 +374,7 @@ int main() {
             "focus loss neutral");
     std::fprintf(stderr, "PASS: XInput mapping, pressures, signed axes, "
                          "digital keyboard, focus, rumble\n");
+    check_lost_audio_device();
     AudioOutput audio;
     // Silence: the checks below count frames, timing and queue bounds only, so
     // zeroed PCM keeps the test off the speakers without changing any assertion.

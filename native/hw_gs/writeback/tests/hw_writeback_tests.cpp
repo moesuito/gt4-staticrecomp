@@ -19,12 +19,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../../core2/core2_gpu.hpp"
 #include "../../core2/core2_renderer.hpp"
+#include "../../core2/core2_variant_scale.hpp"
 #include "../../cpuref/cpuref_draw.hpp"
 #include "../../cpuref/cpuref_memory.hpp"
 #include "../../memory/hw_memory.hpp"
@@ -56,6 +58,7 @@ struct Headless {
     bool interlock = false;
     bool independentBlend = false;
     bool dualSourceBlend = false;
+    gt4::hw::DeviceProfile profile;  // TASK-179: the capability probe, with the features enabled below
 
     bool Create(std::string& error) {
         if (!gt4::hw::vulkan_loader::load_loader(error)) return false;
@@ -119,6 +122,9 @@ struct Headless {
         gt4_hw_vkGetPhysicalDeviceFeatures2(physical, &supportedFeatures);
         enabledFeatures.independentBlend = supportedFeatures.features.independentBlend;
         enabledFeatures.dualSrcBlend = supportedFeatures.features.dualSrcBlend;
+        // TASK-179: largePoints and shaderStorageImageArrayDynamicIndexing where the device has them, as the game's device.
+        profile = gt4::hw::vulkan_loader::probe_device_profile(instance, physical);
+        gt4::hw::vulkan_loader::enable_profile_features(profile, enabledFeatures);
         dualSourceBlend = supportedFeatures.features.dualSrcBlend == VK_TRUE;
         independentBlend = supportedFeatures.features.independentBlend == VK_TRUE;
         dev.pEnabledFeatures = &enabledFeatures;
@@ -4237,11 +4243,552 @@ cpuref::CaptureWriter Core2OverlapCapture() {
     return capture;
 }
 
+// ---- TASK-168: palette segments ------------------------------------------------------------------------------------
+// The shared pieces of the palette segment captures: a 64 x 64 CT32 display at page 0, GS register words through A+D.
+struct SegmentCapture {
+    cpuref::CaptureWriter capture;
+    static uint64_t Rgbaq(uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); }
+    static uint64_t Xyz(uint32_t x, uint32_t y) { return uint64_t{x * 16} | (uint64_t{y * 16} << 16); }
+    static uint64_t Uv(uint32_t u, uint32_t v) { return uint64_t{u * 16} | (uint64_t{v * 16} << 16); }
+    static uint64_t Frame(uint64_t page, uint32_t fbmsk = 0) { return page | (uint64_t{1} << 16) | (uint64_t{fbmsk} << 32); }
+    static uint64_t Blit(uint64_t dbp, uint64_t dpsm) { return (dbp << 32) | (uint64_t{1} << 48) | (dpsm << 56); }
+    // TEX0: base (blocks), TBW 1, PSM, TW = TH = log2, TCC, TFX, CBP (blocks), CPSM CT32, CSM1, CSA 0, CLD 1 when `load`.
+    static uint64_t Tex0(uint64_t blocks, uint64_t psm, uint64_t log2, uint64_t tfx, uint64_t cbpBlocks, bool load) {
+        return blocks | (uint64_t{1} << 14) | (psm << 20) | (log2 << 26) | (log2 << 30) | (uint64_t{1} << 34) | (tfx << 35) |
+               (cbpBlocks << 37) | (uint64_t{load ? 1u : 0u} << 61);
+    }
+    static constexpr uint64_t kSprite = 6, kTme = 1u << 4, kAbe = 1u << 6, kFst = 1u << 8;
+
+    SegmentCapture() {
+        capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+        capture.Privileged(0x12000010u, uint64_t{2} << 13);
+        capture.Privileged(0x12000070u, uint64_t{1} << 9);  // DISPFB1: page 0, FBW 1, CT32
+        capture.Privileged(0x12000080u, (uint64_t{63} << 32) | (uint64_t{63} << 44));
+    }
+    void Ad(const std::vector<uint64_t>& words) {
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE},
+                                                     words));
+    }
+    // A width x height upload of 32-bit words `pixel(x, y)` at block `dbp` (TBW 1), or 8-bit texels (T8) when `t8`.
+    void Upload(uint64_t dbp, uint32_t width, uint32_t height, bool t8, const std::function<uint32_t(uint32_t, uint32_t)>& pixel) {
+        Ad({Blit(dbp, t8 ? 0x13 : 0x00), 0x50, 0, 0x51, uint64_t{width} | (uint64_t{height} << 32), 0x52, 0, 0x53});
+        std::vector<uint64_t> data;
+        const uint32_t perWord = t8 ? 8u : 2u;
+        for (uint32_t i = 0; i < width * height / perWord; ++i) {
+            uint64_t word = 0;
+            for (uint32_t n = 0; n < perWord; ++n) {
+                const uint32_t p = i * perWord + n;
+                const uint64_t value = pixel(p % width, p / width);
+                word |= t8 ? (value & 0xFFu) << (8 * n) : (value & 0xFFFFFFFFu) << (32 * n);
+            }
+            data.push_back(word);
+        }
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(data.size() / 2), true, false, 0, 2, {}, data));
+    }
+    // The T8 indices every capture samples: index = (x + 5y) & 255, 64 x 64 at page 12.
+    static constexpr uint64_t kT8 = 12;
+    void UploadT8() {
+        Upload(kT8 * 32, 64, 64, true, [](uint32_t x, uint32_t y) { return (x + 5u * y) & 255u; });
+    }
+    // A 16 x 16 CT32 palette (CSM1) at block `cbp`, its colours from `seed`.
+    void UploadPalette(uint64_t cbp, uint32_t seed) {
+        Upload(cbp, 16, 16, false, [seed](uint32_t x, uint32_t y) {
+            const uint32_t e = x + 16u * y;
+            return ((0x40u + ((e + seed) & 0x3Fu)) << 24) | ((e * 0x030201u + seed * 0x0A0B0Cu) & 0xFFFFFFu);
+        });
+    }
+    // Scissor 64 x 64, no XYOFFSET, depth test ALWAYS and no depth writes, FRAME at `page`, blending (Cs - Cd) As + Cd.
+    static std::vector<uint64_t> Setup(uint64_t page) {
+        return {(uint64_t{63} << 16) | (uint64_t{63} << 48), 0x40, 0, 0x18, (uint64_t{1} << 16) | (uint64_t{1} << 17), 0x47,
+                uint64_t{1} << 32, 0x4E, Frame(page), 0x4C, (uint64_t{1} << 2) | (uint64_t{1} << 6), 0x42};
+    }
+    // A T8 sprite through the palette at `cbp` (loaded first when `load`): (x, y) to (x + w, y + h), texels from (u, v).
+    static void T8Sprite(std::vector<uint64_t>& words, uint64_t cbp, bool load, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                         uint32_t u, uint32_t v, bool blend) {
+        const std::vector<uint64_t> part = {Tex0(kT8 * 32, 0x13, 6, 0, cbp, load), 0x06, kSprite | kTme | kFst | (blend ? kAbe : 0u),
+                                            0x00, Rgbaq(0x80808080u), 0x01, Uv(u, v), 0x03, Xyz(x, y), 0x05,
+                                            Uv(u + w, v + h), 0x03, Xyz(x + w, y + h), 0x05};
+        words.insert(words.end(), part.begin(), part.end());
+    }
+};
+
+// TASK-168: GT4's player view: one T8 texture drawn again and again, a CLUT load before each sprite that only changes its
+// palette (CT32, CSM1, from GS memory). `palettes` palettes, eight per page from page 40 (four blocks each), uploaded with
+// new colours every frame; the 12 x 12 sprites blend over each other, so their order matters. Each frame starts with an
+// uploaded 16 x 16 texture stretched over the whole 64 x 64 frame (a GPU draw, so the target covers the frame from the
+// first draw on: a target grown under later batches differs from one made for their union in the first frame).
+cpuref::CaptureWriter Core2PaletteSegmentsCapture(uint32_t frames, uint32_t palettes) {
+    SegmentCapture c;
+    constexpr uint64_t kPalettePage = 40, kBackground = 16;
+    auto paletteBlock = [](uint32_t k) { return kPalettePage * 32 + 32u * (k / 8u) + 4u * (k % 8u); };
+    c.UploadT8();
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        c.Upload(kBackground * 32, 16, 16, false, [frame](uint32_t x, uint32_t y) {
+            return 0x80000000u | (((x + 16u * y) * 0x020406u + frame * 0x090807u) & 0xFFFFFFu);
+        });
+        for (uint32_t k = 0; k < palettes; ++k) c.UploadPalette(paletteBlock(k), 7u * k + 131u * frame);
+        std::vector<uint64_t> words = SegmentCapture::Setup(0);
+        const std::vector<uint64_t> clear = {
+            SegmentCapture::Tex0(kBackground * 32, 0x00, 4, 1, 0, false), 0x06,
+            SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u), 0x01,
+            SegmentCapture::Uv(0, 0), 0x03, SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Uv(16, 16), 0x03,
+            SegmentCapture::Xyz(64, 64), 0x05};
+        words.insert(words.end(), clear.begin(), clear.end());
+        for (uint32_t k = 0; k < palettes; ++k) {
+            SegmentCapture::T8Sprite(words, paletteBlock(k), true, (k * 7u) % 52u, (k * 11u + frame) % 52u, 12, 12,
+                                     (k * 3u) % 48u, (k * 5u) % 48u, true);
+        }
+        // The first palette again (a load: the last one was another), and one more sprite.
+        SegmentCapture::T8Sprite(words, paletteBlock(0), true, 20, 20, 24, 24, 8, 8, true);
+        c.Ad(words);
+        c.capture.FrameEnd(frame);
+    }
+    return c.capture;
+}
+
+// TASK-168: a row the batch already names is never taken by its next segment. Frame 0 fills the whole row ring (1024 new
+// palettes); frame 1 starts with frame 0's second palette (its row, 1, still holds it), then new palettes: the ring's
+// next row is 0, then 1, which the first segment names and must keep.
+cpuref::CaptureWriter Core2PaletteRowPinCapture() {
+    SegmentCapture c;
+    constexpr uint64_t kPalettePage = 40, kBackground = 16;
+    auto paletteBlock = [](uint32_t k) { return kPalettePage * 32 + 32u * (k / 8u) + 4u * (k % 8u); };
+    c.UploadT8();
+    const std::vector<std::vector<uint32_t>> seeds = {
+        [] {
+            std::vector<uint32_t> all;
+            for (uint32_t k = 0; k < 1024u; ++k) all.push_back(1000u + k);
+            return all;
+        }(),
+        {1001u, 5000u, 5001u, 5002u, 5003u, 5004u, 5005u}};
+    for (uint32_t frame = 0; frame < seeds.size(); ++frame) {
+        c.Upload(kBackground * 32, 16, 16, false, [frame](uint32_t x, uint32_t y) {
+            return 0x80000000u | (((x + 16u * y) * 0x020406u + frame * 0x090807u) & 0xFFFFFFu);
+        });
+        for (uint32_t k = 0; k < seeds[frame].size(); ++k) c.UploadPalette(paletteBlock(k), seeds[frame][k]);
+        std::vector<uint64_t> words = SegmentCapture::Setup(0);
+        const std::vector<uint64_t> clear = {
+            SegmentCapture::Tex0(kBackground * 32, 0x00, 4, 1, 0, false), 0x06,
+            SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u), 0x01,
+            SegmentCapture::Uv(0, 0), 0x03, SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Uv(16, 16), 0x03,
+            SegmentCapture::Xyz(64, 64), 0x05};
+        words.insert(words.end(), clear.begin(), clear.end());
+        for (uint32_t k = 0; k < seeds[frame].size(); ++k) {
+            // Frame 1's first sprite is large, so a wrong row for it shows.
+            const uint32_t size = frame == 1 && k == 0 ? 40u : 12u;
+            SegmentCapture::T8Sprite(words, paletteBlock(k), true, frame == 1 && k == 0 ? 0u : (k * 7u) % 52u,
+                                     frame == 1 && k == 0 ? 0u : (k * 11u) % 52u, size, size, 0, 0, frame == 0);
+        }
+        c.Ad(words);
+        c.capture.FrameEnd(frame);
+    }
+    return c.capture;
+}
+
+// TASK-168: the loads that must keep ending the batch in core 2. A palette drawn on the GPU (a decal copy of an uploaded
+// texture into page 18, IN-408) is loaded under a pending T8 batch: the load reads a drawn target, so the batch ends; the
+// next load from memory finds the batch's palette loaded on the GPU, so it ends that batch too; the last load from memory,
+// after a palette from memory, keeps its batch (two segments).
+cpuref::CaptureWriter Core2PaletteSegmentsGpuCapture(uint32_t frames) {
+    SegmentCapture c;
+    constexpr uint64_t kSource = 16, kClutGpu = 18, kClutMemory = 40, kClutMemory2 = 41;  // pages
+    c.UploadT8();
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        c.Upload(kSource * 32, 16, 16, false, [frame](uint32_t x, uint32_t y) {
+            return 0x80000000u | (((x + 16u * y) * 0x050301u + frame * 0x101010u) & 0xFFFFFFu);
+        });
+        c.UploadPalette(kClutMemory * 32, 11u + frame);
+        c.UploadPalette(kClutMemory2 * 32, 57u + 3u * frame);
+        std::vector<uint64_t> words = SegmentCapture::Setup(kClutGpu);
+        const std::vector<uint64_t> gpuPalette = {
+            SegmentCapture::Tex0(kSource * 32, 0x00, 4, 1, 0, false), 0x06,
+            SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u), 0x01,
+            SegmentCapture::Uv(0, 0), 0x03, SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Uv(16, 16), 0x03,
+            SegmentCapture::Xyz(16, 16), 0x05,
+            SegmentCapture::Frame(0), 0x4C, SegmentCapture::kSprite, 0x00, SegmentCapture::Rgbaq(0x80000000u), 0x01,
+            SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Xyz(64, 64), 0x05};
+        words.insert(words.end(), gpuPalette.begin(), gpuPalette.end());
+        SegmentCapture::T8Sprite(words, kClutMemory * 32, true, 0, 0, 24, 24, 0, 0, false);
+        SegmentCapture::T8Sprite(words, kClutGpu * 32, true, 24, 0, 24, 24, 8, 0, false);
+        SegmentCapture::T8Sprite(words, kClutMemory2 * 32, true, 0, 24, 24, 24, 16, 8, false);
+        SegmentCapture::T8Sprite(words, kClutMemory * 32, true, 24, 24, 24, 24, 4, 20, false);
+        c.Ad(words);
+        c.capture.FrameEnd(frame);
+    }
+    return c.capture;
+}
+
+// TASK-168: a T8 sprite batch over a drawn 32-bit target (GT4's tone sequence, CORE2-SPEC 7.2) whose palette changes between
+// its sprites: ToneHook takes one palette per batch, so core 2 hands it the segments one by one. The 32 x 32 target at
+// page 0 (the display) is drawn on the GPU from an uploaded texture; the 8-wide sprites read it as T8 into page 4.
+cpuref::CaptureWriter Core2PaletteSegmentsToneCapture(uint32_t frames) {
+    SegmentCapture c;
+    constexpr uint64_t kSource = 16, kDraw = 4, kClutA = 40, kClutB = 41;  // pages
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        c.Upload(kSource * 32, 16, 16, false, [frame](uint32_t x, uint32_t y) {
+            return 0x80000000u | (((x + 16u * y) * 0x030507u + frame * 0x0F0F0Fu) & 0xFFFFFFu);
+        });
+        c.UploadPalette(kClutA * 32, 5u + frame);
+        c.UploadPalette(kClutB * 32, 77u + frame);
+        std::vector<uint64_t> words = SegmentCapture::Setup(0);
+        const std::vector<uint64_t> target = {
+            SegmentCapture::Tex0(kSource * 32, 0x00, 4, 1, 0, false), 0x06,
+            SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u), 0x01,
+            SegmentCapture::Uv(0, 0), 0x03, SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Uv(16, 16), 0x03,
+            SegmentCapture::Xyz(32, 32), 0x05,
+            SegmentCapture::Frame(kDraw), 0x4C};
+        words.insert(words.end(), target.begin(), target.end());
+        const auto t8OverTarget = [&](uint64_t cbp, uint32_t x) {
+            const std::vector<uint64_t> part = {
+                SegmentCapture::Tex0(0, 0x13, 5, 0, cbp, true), 0x06,
+                SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u),
+                0x01, SegmentCapture::Uv(x, 0), 0x03, SegmentCapture::Xyz(x, 0), 0x05, SegmentCapture::Uv(x + 8, 32), 0x03,
+                SegmentCapture::Xyz(x + 8, 32), 0x05};
+            words.insert(words.end(), part.begin(), part.end());
+        };
+        t8OverTarget(kClutA * 32, 0);
+        t8OverTarget(kClutB * 32, 8);
+        t8OverTarget(kClutA * 32, 16);
+        c.Ad(words);
+        c.capture.FrameEnd(frame);
+    }
+    return c.capture;
+}
+
+// TASK-168b: GT4's tone sequence as the player's view sends it: the run's first draw reads the 32-bit target (one 8 x 32 T8
+// sprite, its own batch: the next TEX0 changes the texture base), then the copy-back strips read the T8 page at page 12
+// with a CLUT load before each 8 x 32 sprite, one batch of three palette segments. ToneHook skips every strip (a run is
+// going on, the same shape and FBMSK) without reading its palette, so core 2 skips the segments without a batch each.
+cpuref::CaptureWriter Core2PaletteSegmentsToneRunCapture(uint32_t frames) {
+    SegmentCapture c;
+    constexpr uint64_t kSource = 16, kDraw = 4, kClutA = 40, kClutB = 41;  // pages
+    c.UploadT8();
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        c.Upload(kSource * 32, 16, 16, false, [frame](uint32_t x, uint32_t y) {
+            return 0x80000000u | (((x + 16u * y) * 0x030507u + frame * 0x0F0F0Fu) & 0xFFFFFFu);
+        });
+        c.UploadPalette(kClutA * 32, 9u + frame);
+        c.UploadPalette(kClutB * 32, 61u + frame);
+        std::vector<uint64_t> words = SegmentCapture::Setup(0);
+        const std::vector<uint64_t> target = {
+            SegmentCapture::Tex0(kSource * 32, 0x00, 4, 1, 0, false), 0x06,
+            SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u), 0x01,
+            SegmentCapture::Uv(0, 0), 0x03, SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Uv(16, 16), 0x03,
+            SegmentCapture::Xyz(32, 32), 0x05,
+            SegmentCapture::Frame(kDraw), 0x4C};
+        words.insert(words.end(), target.begin(), target.end());
+        const auto strip = [&](uint64_t base, uint64_t cbp, uint32_t x) {
+            const std::vector<uint64_t> part = {
+                SegmentCapture::Tex0(base, 0x13, 5, 0, cbp, true), 0x06,
+                SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u),
+                0x01, SegmentCapture::Uv(x, 0), 0x03, SegmentCapture::Xyz(x, 0), 0x05, SegmentCapture::Uv(x + 8, 32), 0x03,
+                SegmentCapture::Xyz(x + 8, 32), 0x05};
+            words.insert(words.end(), part.begin(), part.end());
+        };
+        strip(0, kClutA * 32, 0);  // the run's first draw, over the target at page 0
+        strip(SegmentCapture::kT8 * 32, kClutB * 32, 8);
+        strip(SegmentCapture::kT8 * 32, kClutA * 32, 16);
+        strip(SegmentCapture::kT8 * 32, kClutB * 32, 24);
+        c.Ad(words);
+        c.capture.FrameEnd(frame);
+    }
+    return c.capture;
+}
+
+// TASK-168b: T8 sprites over a 32-bit target (ShuffleSource finds it) with a CLUT load before each, but not of the tone
+// sequence's shape (12 x 12): ToneHook would leave each segment's batch to the normal path, so core 2 draws the batch whole.
+cpuref::CaptureWriter Core2PaletteSegmentsNoShuffleCapture(uint32_t frames) {
+    SegmentCapture c;
+    constexpr uint64_t kSource = 16, kDraw = 4, kClutA = 40, kClutB = 41;  // pages
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        c.Upload(kSource * 32, 16, 16, false, [frame](uint32_t x, uint32_t y) {
+            return 0x80000000u | (((x + 16u * y) * 0x050709u + frame * 0x0B0B0Bu) & 0xFFFFFFu);
+        });
+        c.UploadPalette(kClutA * 32, 13u + frame);
+        c.UploadPalette(kClutB * 32, 87u + frame);
+        std::vector<uint64_t> words = SegmentCapture::Setup(0);
+        const std::vector<uint64_t> target = {
+            SegmentCapture::Tex0(kSource * 32, 0x00, 4, 1, 0, false), 0x06,
+            SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u), 0x01,
+            SegmentCapture::Uv(0, 0), 0x03, SegmentCapture::Xyz(0, 0), 0x05, SegmentCapture::Uv(16, 16), 0x03,
+            SegmentCapture::Xyz(32, 32), 0x05,
+            SegmentCapture::Frame(kDraw), 0x4C};
+        words.insert(words.end(), target.begin(), target.end());
+        const auto sprite = [&](uint64_t cbp, uint32_t x, uint32_t y) {
+            const std::vector<uint64_t> part = {
+                SegmentCapture::Tex0(0, 0x13, 5, 0, cbp, true), 0x06,
+                SegmentCapture::kSprite | SegmentCapture::kTme | SegmentCapture::kFst, 0x00, SegmentCapture::Rgbaq(0x80808080u),
+                0x01, SegmentCapture::Uv(x, y), 0x03, SegmentCapture::Xyz(x, y), 0x05, SegmentCapture::Uv(x + 12, y + 12), 0x03,
+                SegmentCapture::Xyz(x + 12, y + 12), 0x05};
+            words.insert(words.end(), part.begin(), part.end());
+        };
+        sprite(kClutA * 32, 0, 0);
+        sprite(kClutB * 32, 12, 4);
+        sprite(kClutA * 32, 20, 16);
+        c.Ad(words);
+        c.capture.FrameEnd(frame);
+    }
+    return c.capture;
+}
+
+// hw_core2_palette_segments (TASK-168): GT4_CORE2_PALETTE_SEGMENTS on CLUT loads that only change the palette of the pending
+// batch's T8 texture. The same images and GS memory with the switch off and on, at 1x and 2x; with it on, one batch per
+// run of loads (its sprites drawn with a palette row each); loads from a drawn target, or after a GPU palette, still end
+// the batch; a T8 batch over a 32-bit target goes to the tone hook segment by segment; TASK-168b: a tone run's copy-back
+// strips form no segment (the batch filter ends the batch at their loads), and T8 sprites over a 32-bit target that are
+// not of the tone sequence's shape are drawn whole. The switch is off by default (owner, 2026-11-05), so the "on" runs set
+// it to 1.
+int TestCore2PaletteSegments(const gpu::VulkanHandles& handles) {
+    const char* kSwitch = "GT4_CORE2_PALETTE_SEGMENTS";
+    const char* kOn = "1";
+    int failures = 0;
+    constexpr uint32_t kFrames = 3;
+    for (uint32_t scale : {1u, 2u}) {
+        const std::string tag = scale == 1 ? " at 1x" : " at 2x";
+        failures += CheckCore2Ab(handles, ("four palettes" + tag).c_str(), Core2PaletteSegmentsCapture(kFrames, 3), kFrames,
+                                 kSwitch, true,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  segmented batches %llu / %llu, segments %llu / %llu, rows written %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentsDrawn),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentsDrawn),
+                                                 static_cast<unsigned long long>(off.stats.paletteRowsWritten),
+                                                 static_cast<unsigned long long>(on.stats.paletteRowsWritten));
+                                     return off.stats.paletteSegmentBatches == 0 && on.stats.paletteSegmentBatches == kFrames &&
+                                                    on.stats.paletteSegmentsDrawn == 4u * kFrames
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale, kOn);
+        // Many palettes (the row ring): 1100 a frame, new every frame. Batches of 256 segments (the most a batch holds),
+        // five a frame, and more palettes in a frame than the 1024 rows: rows are taken again while earlier batches of
+        // the frame that name them may still wait to be recorded.
+        constexpr uint32_t kRingFrames = 2, kPalettes = 1100, kBatchesPerFrame = 5;
+        failures += CheckCore2Ab(handles, ("the palette row ring" + tag).c_str(), Core2PaletteSegmentsCapture(kRingFrames, kPalettes),
+                                 kRingFrames, kSwitch, true,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  segmented batches %llu / %llu, segments %llu / %llu, rows written %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentsDrawn),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentsDrawn),
+                                                 static_cast<unsigned long long>(off.stats.paletteRowsWritten),
+                                                 static_cast<unsigned long long>(on.stats.paletteRowsWritten));
+                                     return off.stats.paletteSegmentBatches == 0 &&
+                                                    on.stats.paletteSegmentBatches == kBatchesPerFrame * kRingFrames &&
+                                                    on.stats.paletteSegmentsDrawn == (kPalettes + 1u) * kRingFrames &&
+                                                    on.stats.paletteRowsWritten > 1024u
+                                                ? 0
+                                                : 1;
+                                 },
+                                 true, scale, kOn);
+        failures += CheckCore2Ab(handles, ("a row named by an earlier segment" + tag).c_str(), Core2PaletteRowPinCapture(), 2,
+                                 kSwitch, true,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  segmented batches %llu / %llu, rows written %llu / %llu, row hits %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(off.stats.paletteRowsWritten),
+                                                 static_cast<unsigned long long>(on.stats.paletteRowsWritten),
+                                                 static_cast<unsigned long long>(off.stats.paletteRowHits),
+                                                 static_cast<unsigned long long>(on.stats.paletteRowHits));
+                                     return off.stats.paletteSegmentBatches == 0 && on.stats.paletteSegmentBatches == 5u &&
+                                                    on.stats.paletteRowsWritten == 1024u + 6u && on.stats.paletteRowHits == 1u
+                                                ? 0
+                                                : 1;
+                                 },
+                                 true, scale, kOn);
+        failures += CheckCore2Ab(handles, ("loads from a GPU palette" + tag).c_str(), Core2PaletteSegmentsGpuCapture(kFrames),
+                                 kFrames, kSwitch, false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  segmented batches %llu / %llu, segments %llu / %llu, GPU CLUT loads %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentsDrawn),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentsDrawn),
+                                                 static_cast<unsigned long long>(off.stats.clutTargetLoads),
+                                                 static_cast<unsigned long long>(on.stats.clutTargetLoads));
+                                     return off.stats.paletteSegmentBatches == 0 && on.stats.paletteSegmentBatches == kFrames &&
+                                                    on.stats.paletteSegmentsDrawn == 2u * kFrames && off.stats.clutTargetLoads > 0 &&
+                                                    on.stats.clutTargetLoads == off.stats.clutTargetLoads
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale, kOn);
+        failures += CheckCore2Ab(handles, ("T8 over a 32-bit target" + tag).c_str(), Core2PaletteSegmentsToneCapture(kFrames),
+                                 kFrames, kSwitch, false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  split batches %llu / %llu, tone runs %llu / %llu, tone draws skipped %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentSplits),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentSplits),
+                                                 static_cast<unsigned long long>(off.stats.toneRuns),
+                                                 static_cast<unsigned long long>(on.stats.toneRuns),
+                                                 static_cast<unsigned long long>(off.stats.toneDrawsSkipped),
+                                                 static_cast<unsigned long long>(on.stats.toneDrawsSkipped));
+                                     return off.stats.paletteSegmentSplits == 0 && on.stats.paletteSegmentSplits == kFrames &&
+                                                    on.stats.toneRuns == off.stats.toneRuns && off.stats.toneRuns > 0 &&
+                                                    on.stats.toneDrawsSkipped == off.stats.toneDrawsSkipped
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale, kOn);
+        // TASK-168b: the copy-back strips of a tone run: the batch filter ends the strip batch at each of its two loads
+        // that keep the texture, so no segment forms and every strip reaches ToneHook as with the switch off.
+        failures += CheckCore2Ab(handles, ("a tone run's copy-back strips" + tag).c_str(), Core2PaletteSegmentsToneRunCapture(kFrames),
+                                 kFrames, kSwitch, false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  loads refused during a tone run %llu / %llu, segmented batches %llu / %llu, "
+                                                 "split batches %llu / %llu, tone runs %llu / %llu, tone draws skipped %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentToneRefusals),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentToneRefusals),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentSplits),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentSplits),
+                                                 static_cast<unsigned long long>(off.stats.toneRuns),
+                                                 static_cast<unsigned long long>(on.stats.toneRuns),
+                                                 static_cast<unsigned long long>(off.stats.toneDrawsSkipped),
+                                                 static_cast<unsigned long long>(on.stats.toneDrawsSkipped));
+                                     return off.stats.paletteSegmentToneRefusals == 0 &&
+                                                    on.stats.paletteSegmentToneRefusals == 2u * kFrames &&
+                                                    on.stats.paletteSegmentBatches == 0 && on.stats.paletteSegmentSplits == 0 &&
+                                                    off.stats.toneRuns == kFrames && on.stats.toneRuns == off.stats.toneRuns &&
+                                                    on.stats.toneDrawsSkipped == off.stats.toneDrawsSkipped
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale, kOn);
+        // TASK-168b: T8 sprites over a 32-bit target that no segment's batch would give the tone hook: drawn whole.
+        failures += CheckCore2Ab(handles, ("T8 over a 32-bit target, not a shuffle" + tag).c_str(),
+                                 Core2PaletteSegmentsNoShuffleCapture(kFrames), kFrames, kSwitch, false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  segmented batches %llu / %llu, drawn whole without the tone hook %llu / %llu, "
+                                                 "split batches %llu / %llu, tone runs %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentBatches),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentsWholeNoTone),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentsWholeNoTone),
+                                                 static_cast<unsigned long long>(off.stats.paletteSegmentSplits),
+                                                 static_cast<unsigned long long>(on.stats.paletteSegmentSplits),
+                                                 static_cast<unsigned long long>(off.stats.toneRuns),
+                                                 static_cast<unsigned long long>(on.stats.toneRuns));
+                                     return off.stats.paletteSegmentBatches == 0 && on.stats.paletteSegmentBatches == kFrames &&
+                                                    on.stats.paletteSegmentsWholeNoTone == kFrames &&
+                                                    on.stats.paletteSegmentSplits == 0 && on.stats.toneRuns == 0 &&
+                                                    off.stats.toneRuns == 0
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale, kOn);
+    }
+    std::printf("hw_core2_palette_segments: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_tone_early_drop (TASK-168b): GT4_CORE2_TONE_EARLY_DROP. A tone run's copy-back strips are dropped as the front
+// end emits them instead of in OnBatch: the same images and GS memory with the switch off and on, at 1x and 2x, the same
+// tone runs and skipped draws (four per frame: the run's first draw and three strips), and three early drops per frame
+// with it on (the strips after the run's first draw, which starts the run in OnBatch).
+// T8 sprites over a 32-bit target that are not of the shuffle shape start no run: nothing is dropped.
+int TestCore2ToneEarlyDrop(const gpu::VulkanHandles& handles) {
+    const char* kSwitch = "GT4_CORE2_TONE_EARLY_DROP";
+    int failures = 0;
+    constexpr uint32_t kFrames = 3;
+    for (uint32_t scale : {1u, 2u}) {
+        const std::string tag = scale == 1 ? " at 1x" : " at 2x";
+        failures += CheckCore2Ab(handles, ("a tone run's copy-back strips" + tag).c_str(), Core2PaletteSegmentsToneRunCapture(kFrames),
+                                 kFrames, kSwitch, false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     std::printf("  early drops %llu / %llu, tone runs %llu / %llu, tone draws skipped %llu / %llu\n",
+                                                 static_cast<unsigned long long>(off.stats.toneDropsOnArrival),
+                                                 static_cast<unsigned long long>(on.stats.toneDropsOnArrival),
+                                                 static_cast<unsigned long long>(off.stats.toneRuns),
+                                                 static_cast<unsigned long long>(on.stats.toneRuns),
+                                                 static_cast<unsigned long long>(off.stats.toneDrawsSkipped),
+                                                 static_cast<unsigned long long>(on.stats.toneDrawsSkipped));
+                                     return off.stats.toneDropsOnArrival == 0 && on.stats.toneDropsOnArrival == 3u * kFrames &&
+                                                    off.stats.toneRuns == kFrames && on.stats.toneRuns == off.stats.toneRuns &&
+                                                    on.stats.toneDrawsSkipped == off.stats.toneDrawsSkipped &&
+                                                    off.stats.toneDrawsSkipped == 4u * kFrames
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale);
+        failures += CheckCore2Ab(handles, ("T8 over a 32-bit target, not a shuffle" + tag).c_str(),
+                                 Core2PaletteSegmentsNoShuffleCapture(kFrames), kFrames, kSwitch, false,
+                                 [](const Core2AbRun& off, const Core2AbRun& on) {
+                                     return off.stats.toneDropsOnArrival == 0 && on.stats.toneDropsOnArrival == 0 &&
+                                                    on.stats.toneRuns == 0 && off.stats.toneRuns == 0
+                                                ? 0
+                                                : 1;
+                                 },
+                                 false, scale);
+    }
+    std::printf("hw_core2_tone_early_drop: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 int TestCore2OverlapOrder(const gpu::VulkanHandles& handles) {
     const int failures = CheckCore2Ab(handles, "overlapping strips and sprites", Core2OverlapCapture(), 1,
                                       "GT4_CORE2_GROUP_DISJOINT", false,
                                       [](const Core2AbRun&, const Core2AbRun&) { return 0; }, false, 1, "1");
     std::printf("hw_core2_overlap_order: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_point_quads (TASK-179): on a device without largePoints core 2 draws each point as two triangles (hw_vertex.vert,
+// HWR_POINT_QUAD) instead of a point gl_PointSize = scale wide. The square must be the same: blended points, many of them
+// on the same pixels (their order matters), through a GEQUAL depth test that also writes depth, at 2x and 3x. The
+// images and GS memory with GT4_CORE2_POINT_QUADS=1 must equal those of the points drawn as points.
+cpuref::CaptureWriter Core2PointsCapture() {
+    cpuref::CaptureWriter capture;
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x, uint32_t y, uint32_t z) { return uint64_t{x} | (uint64_t{y} << 16) | (uint64_t{z} << 32); };
+    capture.Privileged(0x12000000u, 1u | (1u << 5) | (0xFFu << 8));
+    capture.Privileged(0x12000010u, uint64_t{2} << 13);
+    capture.Privileged(0x12000070u, uint64_t{1} << 9);
+    capture.Privileged(0x12000080u, (uint64_t{63} << 32) | (uint64_t{63} << 44));
+    auto ad = [&](const std::vector<uint64_t>& words) {
+        capture.Gif(1, cpuref::CaptureWriter::Packet(static_cast<uint32_t>(words.size() / 2), true, false, 0, 0, {0xE},
+                                                     words));
+    };
+    uint32_t seed = 4242u;
+    auto next = [&seed](uint32_t range) {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 16) % range;
+    };
+    std::vector<uint64_t> words = {(uint64_t{127} << 16) | (uint64_t{127} << 48), 0x40,  // scissor 128 x 128
+                                   0, 0x18,                                                 // XYOFFSET 0
+                                   (uint64_t{1} << 16) | (uint64_t{2} << 17), 0x47,         // ZTE, GEQUAL
+                                   16, 0x4E,                                                // Z32 at page 16, written
+                                   uint64_t{2} << 16, 0x4C,                                 // CT32 at page 0, FBW 2
+                                   0x44, 0x42,                                              // (Cs - Cd) * As + Cd
+                                   0u | (1u << 3) | (1u << 6), 0x00};                       // points, Gouraud, blend
+    uint32_t x = 0, y = 0;
+    for (int p = 0; p < 900; ++p) {
+        if (p % 3 != 0) {  // two in three on a new pixel, the rest on the one before (sub-pixel positions differ)
+            x = next(60 * 16);
+            y = next(60 * 16);
+        }
+        words.push_back(rgbaq(0x10000000u | (next(0x70u) << 24) | next(0x1000000u)));
+        words.push_back(0x01);
+        words.push_back(xyz(x + next(16), y + next(16), next(0x10000u) << 16));
+        words.push_back(0x05);
+    }
+    ad(words);
+    capture.FrameEnd(0);
+    return capture;
+}
+
+int TestCore2PointQuads(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    for (uint32_t scale : {2u, 3u}) {
+        const std::string tag = "points at " + std::to_string(scale) + "x";
+        failures += CheckCore2Ab(handles, tag.c_str(), Core2PointsCapture(), 1, "GT4_CORE2_POINT_QUADS", false,
+                                 [](const Core2AbRun&, const Core2AbRun&) { return 0; }, false, scale, "1");
+    }
+    std::printf("hw_core2_point_quads: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
 
@@ -5163,8 +5710,8 @@ int TestCore2PrepareShaders(const gpu::VulkanHandles& handles) {
 
 // hw_core2_shader_guard (TASK-170): a prepare that ends inside a variant compile (a driver that ends the process there,
 // simulated with GT4_CORE2_TEST_COMPILE_ABANDON) leaves the guard; the next prepare compiles one variant at a time (a
-// parallel run left several keys in flight) or quarantines the one key in flight, and a later prepare finishes without the
-// quarantined variants.
+// parallel run left several keys in flight) or marks the one key in flight a suspect (TASK-170c); the same key ending a
+// second run is quarantined, and a later prepare finishes without the quarantined variants.
 int TestCore2ShaderGuard(const gpu::VulkanHandles& handles) {
     namespace fs = std::filesystem;
     const fs::path folder = fs::temp_directory_path() / ("gt4_shader_guard_test_" + std::to_string(_getpid()));
@@ -5190,8 +5737,8 @@ int TestCore2ShaderGuard(const gpu::VulkanHandles& handles) {
         }
         run.guard = renderer.ShaderGuard();
         run.ready = renderer.PrepareShaders([&](std::size_t, std::size_t all) { run.total = all; }, error);
-        std::printf("  %s: ready %d, %zu variants, %zu quarantined, serial %d\n", what, run.ready ? 1 : 0, run.total,
-                    run.guard.quarantined, run.guard.serial ? 1 : 0);
+        std::printf("  %s: ready %d, %zu variants, %zu quarantined, %zu suspects, serial %d\n", what, run.ready ? 1 : 0,
+                    run.total, run.guard.quarantined, run.guard.suspects, run.guard.serial ? 1 : 0);
         return run;
     };
     const Run clean = prepare("a clean prepare", "");
@@ -5201,26 +5748,84 @@ int TestCore2ShaderGuard(const gpu::VulkanHandles& handles) {
     // A run that ends inside its 4th compile leaves compiling.bin.
     const Run died = prepare("ends inside a compile", "4");
     if (died.ready || !fs::exists(folder / "compiling.bin", ignored)) ++failures;
-    // The next start reads it: one prepare at a time from now on, one quarantined variant if one key was in flight.
+    // The next start reads it: one prepare at a time from now on. One key in flight is only a suspect (TASK-170c), never
+    // quarantined at the first end; several keys name nobody. The suspect compiles again and is cleared.
     const Run after = prepare("after it", "");
-    if (!after.ready || !after.guard.serial || after.guard.quarantined > 1 || fs::exists(folder / "compiling.bin", ignored)) {
+    if (!after.ready || !after.guard.serial || after.guard.quarantined != 0 || after.guard.suspects > 1 ||
+        fs::exists(folder / "compiling.bin", ignored) || fs::exists(folder / "suspects.bin", ignored)) {
         ++failures;
     }
-    if (after.total + after.guard.quarantined != clean.total) ++failures;
+    if (after.total != clean.total) ++failures;
 
-    // A one-at-a-time run that ends inside its 2nd compile: exactly that variant is quarantined.
+    // Strike one: a one-at-a-time run ends inside its 2nd compile. That key is a suspect, not quarantined...
     fs::remove(folder / "prepared.bin", ignored);
     const Run diedSerial = prepare("one at a time, ends inside a compile", "2");
     if (diedSerial.ready || !fs::exists(folder / "compiling.bin", ignored)) ++failures;
     fs::remove(folder / "prepared.bin", ignored);
-    const Run quarantinedRun = prepare("after it", "");
-    if (!quarantinedRun.ready || !quarantinedRun.guard.serial || quarantinedRun.guard.quarantined != after.guard.quarantined + 1 ||
-        quarantinedRun.total + quarantinedRun.guard.quarantined != clean.total || !fs::exists(folder / "quarantine.bin", ignored)) {
+    const Run suspected = prepare("after strike one", "");
+    if (!suspected.ready || !suspected.guard.serial || suspected.guard.suspects != 1 || suspected.guard.quarantined != 0 ||
+        suspected.total != clean.total) {
         ++failures;
     }
-    // The quarantine stays for the next starts; a damaged guard file is ignored.
-    const Run again = prepare("the next start", "");
-    if (again.guard.quarantined != quarantinedRun.guard.quarantined || !again.guard.serial) ++failures;
+    // ...it was compiled again (the total is the whole list) and, compiling fine, is cleared.
+    if (fs::exists(folder / "suspects.bin", ignored) || fs::exists(folder / "quarantine.bin", ignored) == false) ++failures;
+    fs::remove(folder / "prepared.bin", ignored);
+    const Run cleared = prepare("the suspect compiled fine", "");
+    if (cleared.guard.suspects != 0 || cleared.guard.quarantined != 0 || cleared.total != clean.total) ++failures;
+
+    // Two strikes on the same key: it ends two runs in a row (the same 2nd compile of the same list) and is quarantined.
+    fs::remove(folder / "prepared.bin", ignored);
+    prepare("strike one again", "2");
+    fs::remove(folder / "prepared.bin", ignored);
+    prepare("strike two", "2");
+    fs::remove(folder / "prepared.bin", ignored);
+    const Run quarantinedRun = prepare("after strike two", "");
+    if (!quarantinedRun.ready || !quarantinedRun.guard.serial || quarantinedRun.guard.quarantined != 1 ||
+        quarantinedRun.guard.suspects != 0 || quarantinedRun.total + quarantinedRun.guard.quarantined != clean.total ||
+        !fs::exists(folder / "quarantine.bin", ignored) || fs::exists(folder / "suspects.bin", ignored)) {
+        ++failures;
+    }
+    // rc14 files (quarantine.bin and no suspects.bin) load as they are, and the quarantine stays.
+    const Run again = prepare("the next start, rc14 layout", "");
+    if (again.guard.quarantined != 1 || again.guard.suspects != 0 || !again.guard.serial) ++failures;
+
+    // A new suspect next to the quarantine; another driver's files start clean; a damaged suspects.bin is ignored.
+    fs::remove(folder / "prepared.bin", ignored);
+    prepare("a different key ends a run", "2");
+    fs::remove(folder / "prepared.bin", ignored);
+    const Run twoKinds = prepare("a suspect beside the quarantine", "1");
+    if (twoKinds.guard.suspects != 1 || twoKinds.guard.quarantined != 1) ++failures;
+    if (!fs::exists(folder / "suspects.bin", ignored)) ++failures;
+    fs::remove(folder / "compiling.bin", ignored);  // the run that just ended inside its first compile
+    auto copyGuard = [&](const char* from, const char* to) {
+        std::error_code copyError;
+        fs::copy_file(folder / from, folder / to, fs::copy_options::overwrite_existing, copyError);
+    };
+    copyGuard("suspects.bin", "suspects.keep");
+    copyGuard("quarantine.bin", "quarantine.keep");
+    for (const char* name : {"suspects.bin", "quarantine.bin"}) {
+        std::fstream file(folder / name, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(24);  // the driver version of the header (magic 8, shader set 8, vendor 4, device 4)
+        const std::uint32_t otherDriver = 0x7777u;
+        file.write(reinterpret_cast<const char*>(&otherDriver), sizeof otherDriver);
+    }
+    fs::remove(folder / "prepared.bin", ignored);
+    const Run otherDriver = prepare("another driver's files", "");
+    if (!otherDriver.ready || otherDriver.guard.quarantined != 0 || otherDriver.guard.suspects != 0 || otherDriver.guard.serial ||
+        otherDriver.total != clean.total) {
+        ++failures;
+    }
+    copyGuard("suspects.keep", "suspects.bin");
+    copyGuard("quarantine.keep", "quarantine.bin");
+    {
+        std::ofstream garbage(folder / "suspects.bin", std::ios::binary | std::ios::trunc);
+        garbage << "not a guard file";
+    }
+    fs::remove(folder / "prepared.bin", ignored);
+    const Run damagedSuspects = prepare("a damaged suspects.bin", "");
+    if (!damagedSuspects.ready || damagedSuspects.guard.suspects != 0 || damagedSuspects.guard.quarantined != 1) ++failures;
+
+    // A damaged quarantine.bin is ignored too.
     {
         std::ofstream garbage(folder / "quarantine.bin", std::ios::binary | std::ios::trunc);
         garbage << "not a guard file";
@@ -5237,8 +5842,10 @@ int TestCore2ShaderGuard(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
-// hw_core2_shader_cache (IN-489): GT4_HW_SHADER_CACHE keeps the variants between sessions: a second session finds them,
-// the pictures do not change, and damaged files only cost the time to compile again.
+// hw_core2_shader_cache (IN-489, TASK-204): GT4_HW_SHADER_CACHE keeps the variants between sessions. A play session
+// records what it needs (TASK-204: it draws those with the uber pipeline and compiles nothing); the launcher's prepare
+// compiles the list; the next session recreates those variants from the disk cache, so the pictures do not change.
+// Damaged files only cost the time to compile again.
 int TestCore2ShaderCache(const gpu::VulkanHandles& handles) {
     namespace fs = std::filesystem;
     const fs::path folder = fs::temp_directory_path() / ("gt4_shader_cache_test_" + std::to_string(_getpid()));
@@ -5257,13 +5864,51 @@ int TestCore2ShaderCache(const gpu::VulkanHandles& handles) {
     Core2AbRun first, second, damaged;
     session("first session", first);
     const auto variantsSize = fs::file_size(folder / "variants.bin", ignored);
+    std::printf("  after the first session: variants.bin %llu bytes, %llu variants deferred, %llu pipelines\n",
+                static_cast<unsigned long long>(variantsSize), static_cast<unsigned long long>(first.stats.specDeferred),
+                static_cast<unsigned long long>(first.stats.specPipelines));
+    // TASK-204: the play session compiles nothing; it records the variants for the prepare.
+    if (handles.pixelInterlock && (variantsSize <= 24u || first.stats.specDeferred == 0)) ++failures;
+    if (first.stats.specPipelines != 0) {
+        std::printf("  the first session compiled %llu pipelines during play\n",
+                    static_cast<unsigned long long>(first.stats.specPipelines));
+        ++failures;
+    }
+    // The launcher's prepare compiles the recorded list into the disk cache. TASK-206: at the session's own render scale
+    // (`ReplayCore2Ab` below runs at 2x), because the prepared list is the one a session at that scale asks for.
+    std::size_t recorded = 0;
+    {
+        core2::Gpu prepare;
+        std::string error;
+        if (!prepare.Init(handles, 2, 1.0f, error)) {
+            std::printf("  the prepare did not start: %s\n", error.c_str());
+            ++failures;
+        } else {
+            std::size_t total = 0;
+            if (!prepare.PrepareShaders([&](std::size_t, std::size_t all) { total = all; }, error, &recorded)) {
+                std::printf("  the prepare failed: %s\n", error.c_str());
+                ++failures;
+            }
+            std::printf("  prepare: %zu variants, %zu recorded by the session\n", total, recorded);
+            if (recorded == 0) ++failures;
+        }
+    }
     const auto compiledSize = fs::file_size(folder / "pipelines.bin", ignored);
-    std::printf("  after the first session: variants.bin %llu bytes, pipelines.bin %llu bytes\n",
-                static_cast<unsigned long long>(variantsSize), static_cast<unsigned long long>(compiledSize));
-    if (handles.pixelInterlock && (variantsSize <= 24u || compiledSize == 0u)) ++failures;
+    std::printf("  after the prepare: variants.bin %llu bytes, pipelines.bin %llu bytes\n",
+                static_cast<unsigned long long>(fs::file_size(folder / "variants.bin", ignored)),
+                static_cast<unsigned long long>(compiledSize));
+    if (handles.pixelInterlock && compiledSize == 0u) ++failures;
     session("second session", second);
+    std::printf("  second session: %llu pipelines created from the disk cache, %llu deferred\n",
+                static_cast<unsigned long long>(second.stats.specPipelines),
+                static_cast<unsigned long long>(second.stats.specDeferred));
     if (second.images != first.images) {
         std::printf("  the second session's pictures differ\n");
+        ++failures;
+    }
+    // The second session found the prepared list in the disk cache instead of compiling it again.
+    if (handles.pixelInterlock && second.stats.specPipelines == 0) {
+        std::printf("  the second session did not recreate the prepared variants\n");
         ++failures;
     }
     if (fs::file_size(folder / "variants.bin", ignored) < variantsSize) {
@@ -5284,6 +5929,401 @@ int TestCore2ShaderCache(const gpu::VulkanHandles& handles) {
     _putenv_s("GT4_HW_SHADER_CACHE", "");
     fs::remove_all(folder, ignored);
     std::printf("hw_core2_shader_cache: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_no_ingame_compile (TASK-204): a play session never compiles a variant it has not seen before. An unknown key
+// is recorded in variants.bin, drawn with the uber pipeline, and the pictures are the ones the in-play compile drew
+// (GT4_CORE2_INGAME_COMPILE=1, the A/B). The stamp follows variants.bin, so a key a session records makes the next
+// prepare run again. A key left in compiling.bin by a session in play is quarantined at its first strike; the launcher's
+// prepare keeps the two strikes of TASK-170c.
+int TestCore2NoIngameCompile(const gpu::VulkanHandles& handles) {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / ("gt4_no_ingame_compile_test_" + std::to_string(_getpid()));
+    std::error_code ignored;
+    fs::remove_all(folder, ignored);
+    _putenv_s("GT4_HW_SHADER_CACHE", folder.string().c_str());
+    int failures = 0;
+    const auto capture = CacheFixtureCapture();
+    auto run = [&](bool compileInPlay, Core2AbRun& out, const char* what) {
+        std::string error;
+        if (!ReplayCore2Ab(handles, capture, "GT4_CORE2_INGAME_COMPILE", compileInPlay, out, error, 0, 2, {},
+                           compileInPlay ? "1" : "0")) {
+            std::printf("  %s: replay failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        return true;
+    };
+    auto count_in_file = [&]() -> std::uint32_t {
+        const std::vector<std::uint8_t> bytes = [&] {
+            std::ifstream file(folder / "variants.bin", std::ios::binary | std::ios::ate);
+            if (!file) return std::vector<std::uint8_t>{};
+            std::vector<std::uint8_t> data(static_cast<std::size_t>(file.tellg()));
+            file.seekg(0);
+            file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            return data;
+        }();
+        if (bytes.size() < 24) return 0;
+        std::uint32_t count = 0;
+        std::memcpy(&count, bytes.data() + 20, sizeof count);  // magic 8, shaderSet 8, keyWords 4, count 4
+        return count;
+    };
+
+    // 1. Play with the default: the keys are recorded for the next prepare and drawn with the uber pipeline.
+    _putenv_s("GT4_CORE2_SPECIALIZE", "sync");  // deterministic, but no compile happens in play
+    Core2AbRun deferred, compiled;
+    const bool deferredOk = run(false, deferred, "play without the switch");
+    const std::uint32_t recordedKeys = count_in_file();
+    const bool compiledOk = run(true, compiled, "play with GT4_CORE2_INGAME_COMPILE=1");
+    _putenv_s("GT4_CORE2_SPECIALIZE", "");
+    if (deferredOk) {
+        std::printf("  play: %llu variants deferred, %llu uber batches caused by them, %llu pipelines created, %u recorded\n",
+                    static_cast<unsigned long long>(deferred.stats.specDeferred),
+                    static_cast<unsigned long long>(deferred.stats.specDeferredBatches),
+                    static_cast<unsigned long long>(deferred.stats.specPipelines), recordedKeys);
+        if (deferred.stats.specPipelines != 0 || deferred.stats.specialisedBatches != 0) ++failures;
+        if (deferred.stats.specDeferred == 0 && handles.pixelInterlock) ++failures;
+        if (deferred.stats.specDeferredBatches == 0 && handles.pixelInterlock) ++failures;
+        if (deferred.stats.specDeferredBatches != deferred.stats.uberBatches && handles.pixelInterlock) ++failures;
+        if (recordedKeys != deferred.stats.specDeferred && handles.pixelInterlock) ++failures;
+    }
+    if (compiledOk) {
+        std::printf("  play with the switch: %llu pipelines created, %llu specialised batches, %llu deferred\n",
+                    static_cast<unsigned long long>(compiled.stats.specPipelines),
+                    static_cast<unsigned long long>(compiled.stats.specialisedBatches),
+                    static_cast<unsigned long long>(compiled.stats.specDeferred));
+        if (compiled.stats.specPipelines == 0 && handles.pixelInterlock) ++failures;
+        if (compiled.stats.specDeferred != 0) ++failures;
+    }
+    // The uber fallback draws the same pixels as the in-play compile: every frame of both runs is identical.
+    if (deferredOk && compiledOk) {
+        std::size_t different = 0, frames = std::min(deferred.images.size(), compiled.images.size());
+        for (std::size_t frame = 0; frame < frames; ++frame) different += deferred.images[frame] != compiled.images[frame];
+        std::printf("  pixels: %zu of %zu frames differ between the uber fallback and the in-play compile\n", different, frames);
+        if (deferred.images.size() != compiled.images.size() || different != 0) ++failures;
+    }
+
+    // 2. The stamp follows the list: after the prepare it is ready; one more recorded key asks for another prepare.
+    auto prepare_work = [&](std::size_t* recorded, std::size_t* total, const char* what) -> bool {
+        core2::Gpu prepare;
+        std::string error;
+        if (!prepare.Init(handles, 1, 1.0f, error)) {
+            std::printf("  %s: did not start: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        bool worked = false;
+        *total = 0;
+        const bool ready = prepare.PrepareShaders([&](std::size_t, std::size_t all) { worked = true; *total = all; }, error, recorded);
+        if (!ready) {
+            std::printf("  %s: failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        std::printf("  %s: worked %d, %zu variants, %zu recorded\n", what, worked ? 1 : 0, *total, *recorded);
+        return worked;
+    };
+    std::size_t recordedNow = 0, totalNow = 0;
+    prepare_work(&recordedNow, &totalNow, "a prepare for the recorded keys");
+    if (recordedNow == 0) ++failures;
+    if (prepare_work(&recordedNow, &totalNow, "the same prepare again")) ++failures;  // nothing to do
+    // Grow the list: a key the prepare must compile (a copy of a recorded one with another Format field).
+    {
+        const std::vector<std::uint8_t> bytes = [&] {
+            std::ifstream file(folder / "variants.bin", std::ios::binary | std::ios::ate);
+            if (!file) return std::vector<std::uint8_t>{};
+            std::vector<std::uint8_t> data(static_cast<std::size_t>(file.tellg()));
+            file.seekg(0);
+            file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            return data;
+        }();
+        if (bytes.size() >= 24 + 132) {  // header + one 33-word key
+            std::vector<std::uint8_t> grown = bytes;
+            std::vector<std::uint8_t> key(grown.end() - 132, grown.end());
+            key[0] ^= 0x01u;  // another Format value
+            grown.insert(grown.end(), key.begin(), key.end());
+            std::uint32_t count = 0;
+            std::memcpy(&count, grown.data() + 20, sizeof count);
+            ++count;
+            std::memcpy(grown.data() + 20, &count, sizeof count);
+            std::ofstream file(folder / "variants.bin", std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char*>(grown.data()), static_cast<std::streamsize>(grown.size()));
+        } else {
+            std::printf("  variants.bin has no key to copy (%zu bytes)\n", bytes.size());
+            ++failures;
+        }
+    }
+    if (!prepare_work(&recordedNow, &totalNow, "a prepare after the list grew")) ++failures;
+    if (recordedNow == 0) ++failures;
+
+    // 3. One strike in play quarantines; the launcher's prepare keeps its two strikes.
+    auto abandoned_play = [&](const char* what) {
+        _putenv_s("GT4_CORE2_TEST_COMPILE_ABANDON", "1");
+        _putenv_s("GT4_CORE2_SPECIALIZE", "sync");
+        Core2AbRun died;
+        run(true, died, what);
+        _putenv_s("GT4_CORE2_TEST_COMPILE_ABANDON", "");
+        _putenv_s("GT4_CORE2_SPECIALIZE", "");
+        if (!fs::exists(folder / "compiling.bin", ignored)) {
+            std::printf("  %s: no compiling.bin was left\n", what);
+            ++failures;
+        }
+    };
+    auto guard_state = [&](const char* prepareEnv, const char* what, std::size_t wantQuarantined, std::size_t wantSuspects) {
+        _putenv_s("GT4_HW_SHADER_PREPARE", prepareEnv);
+        core2::Gpu renderer;
+        std::string error;
+        if (!renderer.Init(handles, 1, 1.0f, error)) {
+            std::printf("  %s: did not start: %s\n", what, error.c_str());
+            ++failures;
+            _putenv_s("GT4_HW_SHADER_PREPARE", "");
+            return;
+        }
+        const core2::Gpu::ShaderGuardState guard = renderer.ShaderGuard();
+        _putenv_s("GT4_HW_SHADER_PREPARE", "");
+        std::printf("  %s: %zu quarantined, %zu suspects, serial %d\n", what, guard.quarantined, guard.suspects,
+                    guard.serial ? 1 : 0);
+        if (guard.quarantined != wantQuarantined || guard.suspects != wantSuspects) ++failures;
+    };
+    abandoned_play("a play session that stopped inside its first compile");
+    guard_state("1", "the launcher prepare after that strike", 0, 1);
+    abandoned_play("a second play session that stopped inside a compile");
+    guard_state("", "a play session after that strike", 1, 0);
+
+    _putenv_s("GT4_HW_SHADER_CACHE", "");
+    fs::remove_all(folder, ignored);
+    std::printf("hw_core2_no_ingame_compile: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// hw_core2_prepare_scale (TASK-206): the render scale is part of the CoreGS 2.0 key (TASK-205), so the list the prepare
+// compiles is the one a session at the session's own scale asks for. The fixture checks the prepare-time transformation
+// over the shipped corpus (the counts at 1x/2x/4x/6x, the two shapes of a key and their push words, no duplicates), a real
+// prepare at 4x (the file holds exactly the expanded list, the stamp names the scale), that a 1x session does not use a 4x
+// prepare (it defers and compiles nothing, TASK-204) and that a prepare at the session's scale is used (nothing deferred,
+// the same pixels), and the cap.
+int TestCore2PrepareScale(const gpu::VulkanHandles& handles) {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / ("gt4_prepare_scale_test_" + std::to_string(_getpid()));
+    std::error_code ignored;
+    fs::remove_all(folder, ignored);
+    _putenv_s("GT4_HW_SHADER_CACHE", folder.string().c_str());
+    int failures = 0;
+    using Key = std::vector<std::uint32_t>;
+    constexpr std::size_t kKeyWords = core2::kVariantKeyWords;
+    // The shipped corpus, exactly as core2_gpu.cpp builds kKnownVariantWords.
+    constexpr std::uint32_t shipped[] = {
+#include "../core2/core2_known_variants.inc"
+    };
+    static_assert(sizeof(shipped) % (kKeyWords * 4) == 0, "the shipped corpus is a whole number of keys");
+    const std::size_t shippedKeys = sizeof(shipped) / (kKeyWords * 4);
+
+    // 1. The transformation over the shipped corpus. Every key of a session at S samples an image at 1x (the atlas, a
+    // replacement image, a mipmapped game texture, a 1x effect target) or a target at S, and the two frame flags follow
+    // the frame: set above 1x where the draw keeps them, cleared at 1x. Every other word is the recorded one.
+    auto shape_ok = [&](const std::uint32_t* key, std::uint32_t scale, const std::uint32_t* twin) {
+        const std::uint32_t push = twin[core2::kVariantPushSlot];
+        const std::uint32_t textureScale = push & core2::kPushSampledScaleMask;
+        if (textureScale != 1 && textureScale != scale) return false;
+        std::uint32_t flags = 0;
+        if (scale > 1) {
+            if (key[core2::kVariantZtestSlot] != 0) flags |= core2::kPushDepthFromPosition;
+            if (key[core2::kVariantDitherSlot] != 0) flags |= core2::kPushDitherFine;
+        }
+        if ((push & core2::kPushFrameScaleMask) != flags) return false;
+        for (std::size_t word = 0; word < kKeyWords; ++word) {
+            if (word != core2::kVariantPushSlot && twin[word] != key[word]) return false;
+        }
+        return true;
+    };
+    // The real counts of the 644-key shipped corpus (TASK-208, measured 2026-11-07 on an RX 9060 XT): after the expansion
+    // and the dedupe of the whole corpus, before the card filters of variants_to_prepare. 315 is the corpus with the scale
+    // taken out; above 1x every textured key adds the target shape, which adds 91 distinct keys and is the same for any
+    // scale because the shape replaces the scale with 1 or S. (TASK-206 measured 255 and 336 on the 544-key corpus.)
+    struct Expected {
+        std::uint32_t scale;
+        std::size_t keys;
+    };
+    const Expected expected[] = {{1, 315}, {2, 406}, {4, 406}, {6, 406}};
+    for (const Expected& want : expected) {
+        std::set<Key> unique;
+        std::size_t written = 0, twoShapes = 0;
+        bool shapes = true;
+        for (std::size_t i = 0; i < shippedKeys; ++i) {
+            const std::uint32_t* key = shipped + i * kKeyWords;
+            std::uint32_t twins[2][kKeyWords];
+            const std::size_t count = core2::variant_scaled_keys(key, want.scale, twins);
+            written += count;
+            if (count == 2) ++twoShapes;
+            for (std::size_t twin = 0; twin < count; ++twin) {
+                unique.emplace(twins[twin], twins[twin] + kKeyWords);
+                shapes = shapes && shape_ok(key, want.scale, twins[twin]);
+            }
+        }
+        std::printf("  %ux: %zu shipped keys -> %zu written (%zu with both shapes) -> %zu distinct\n", want.scale, shippedKeys,
+                    written, twoShapes, unique.size());
+        if (written == 0 || unique.size() > written || !shapes) ++failures;
+        if (unique.size() != want.keys) {
+            std::printf("  %ux: %zu distinct keys, the fixture expects %zu\n", want.scale, unique.size(), want.keys);
+            ++failures;
+        }
+        // At 1x both shapes are one key: the expansion is the identity of a 1x corpus (the flags are cleared).
+        if (want.scale == 1 && (written != shippedKeys || twoShapes != 0)) ++failures;
+        if (want.scale > 1 && twoShapes == 0) ++failures;
+    }
+
+    auto read_keys = [&](std::vector<Key>& keys) {
+        keys.clear();
+        std::ifstream file(folder / "variants.bin", std::ios::binary | std::ios::ate);
+        if (!file) return false;
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(file.tellg()));
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        constexpr std::size_t kHeader = 8 + 8 + 4 + 4;  // magic, shaderSet, keyWords, count
+        if (bytes.size() < kHeader) return false;
+        std::uint32_t count = 0;
+        std::memcpy(&count, bytes.data() + 20, sizeof count);
+        if (bytes.size() != kHeader + std::size_t{count} * kKeyWords * 4) return false;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            Key key(kKeyWords);
+            std::memcpy(key.data(), bytes.data() + kHeader + std::size_t{i} * kKeyWords * 4, kKeyWords * 4);
+            keys.push_back(std::move(key));
+        }
+        return true;
+    };
+    // The scale the stamp recorded: the last word of prepared.bin (TASK-206; the file's layout is PreparedStamp in
+    // core2_gpu.cpp and its magic says which layout).
+    auto stamped_scale = [&]() -> std::uint32_t {
+        std::ifstream file(folder / "prepared.bin", std::ios::binary | std::ios::ate);
+        if (!file) return 0;
+        const auto size = static_cast<std::size_t>(file.tellg());
+        if (size < 4) return 0;
+        file.seekg(static_cast<std::streamoff>(size - 4));
+        std::uint32_t scale = 0;
+        file.read(reinterpret_cast<char*>(&scale), sizeof scale);
+        return scale;
+    };
+    auto prepare = [&](std::uint32_t scale, const char* what, std::size_t* total, std::size_t* added) {
+        core2::Gpu renderer;
+        std::string error;
+        bool worked = false;
+        *total = 0;
+        *added = 0;
+        if (!renderer.Init(handles, scale, 1.0f, error)) {
+            std::printf("  %s: init failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        std::size_t recorded = 0;
+        const bool ready = renderer.PrepareShaders([&](std::size_t, std::size_t all) { worked = true; *total = all; }, error, &recorded, added);
+        std::printf("  %s: ready %d, worked %d, %zu keys (%zu added for the scale, %zu recorded)\n", what, ready ? 1 : 0,
+                    worked ? 1 : 0, *total, *added, recorded);
+        if (!ready) {
+            std::printf("  %s: failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        return worked;
+    };
+
+    // 2. A prepare at 4x: the file holds the expanded list, every key is one a 4x session can ask for, no duplicate, and
+    // the stamp names the scale.
+    std::size_t total4 = 0, added4 = 0;
+    const bool worked4 = prepare(4, "the first prepare at 4x", &total4, &added4);
+    if (!worked4 || total4 == 0 || added4 == 0) ++failures;
+    std::vector<Key> file4;
+    if (!read_keys(file4)) {
+        std::printf("  4x: variants.bin cannot be read\n");
+        ++failures;
+    } else {
+        std::set<Key> unique(file4.begin(), file4.end());
+        std::size_t wrongShape = 0;
+        for (const Key& key : file4) {
+            const std::uint32_t push = key[core2::kVariantPushSlot];
+            const std::uint32_t textureScale = push & core2::kPushSampledScaleMask;
+            std::uint32_t flags = 0;
+            if (key[core2::kVariantZtestSlot] != 0) flags |= core2::kPushDepthFromPosition;
+            if (key[core2::kVariantDitherSlot] != 0) flags |= core2::kPushDitherFine;
+            if ((textureScale != 1 && textureScale != 4) || (push & core2::kPushFrameScaleMask) != flags) ++wrongShape;
+        }
+        std::printf("  4x: variants.bin holds %zu keys, %zu distinct, %zu of another shape\n", file4.size(), unique.size(),
+                    wrongShape);
+        if (file4.size() != total4 || unique.size() != file4.size() || wrongShape != 0) ++failures;
+    }
+    if (stamped_scale() != 4) {
+        std::printf("  4x: prepared.bin names scale %u\n", stamped_scale());
+        ++failures;
+    }
+    if (prepare(4, "the same prepare at 4x again", &total4, &added4)) ++failures;  // ready: nothing to do
+
+    // 3. A 1x session does not use a list prepared for 4x: it compiles nothing and records what it asks for (TASK-204).
+    const auto capture = CacheFixtureCapture();
+    auto session = [&](std::uint32_t scale, const char* what, Core2AbRun& run) -> bool {
+        std::string error;
+        if (!ReplayCore2Ab(handles, capture, "GT4_CORE2_NO_SUCH_SWITCH", true, run, error, 0, scale)) {
+            std::printf("  %s: replay failed: %s\n", what, error.c_str());
+            ++failures;
+            return false;
+        }
+        std::printf("  %s: %llu pipelines, %llu deferred, %llu specialised batches\n", what,
+                    static_cast<unsigned long long>(run.stats.specPipelines),
+                    static_cast<unsigned long long>(run.stats.specDeferred),
+                    static_cast<unsigned long long>(run.stats.specialisedBatches));
+        return true;
+    };
+    Core2AbRun onFour, onOne;
+    const bool onFourOk = session(1, "a 1x session on the 4x prepare", onFour);
+    if (onFourOk && handles.pixelInterlock) {
+        if (onFour.stats.specPipelines != 0) ++failures;
+        if (onFour.stats.specDeferred == 0) ++failures;
+    }
+
+    // 4. A prepare at the session's scale: the list is the 1x one (the expansion adds nothing at 1x) and the next 1x
+    // session recreates every variant from the disk cache with nothing deferred, drawing the same pixels.
+    std::size_t total1 = 0, added1 = 0;
+    const bool worked1 = prepare(1, "a prepare at 1x", &total1, &added1);
+    if (!worked1 || added1 != 0 || total1 == 0) ++failures;
+    if (stamped_scale() != 1) ++failures;
+    std::vector<Key> file1;
+    if (read_keys(file1)) {
+        std::size_t wrongShape = 0;
+        for (const Key& key : file1) {
+            const std::uint32_t push = key[core2::kVariantPushSlot];
+            if ((push & core2::kPushSampledScaleMask) != 1 || (push & core2::kPushFrameScaleMask) != 0) ++wrongShape;
+        }
+        std::printf("  1x: variants.bin holds %zu keys, %zu with another shape\n", file1.size(), wrongShape);
+        if (!file1.empty() && wrongShape != 0) ++failures;
+    }
+    if (prepare(1, "a prepare at 1x on a session's list", &total1, &added1)) ++failures;  // nothing to do now
+    const bool onOneOk = session(1, "a 1x session on the 1x prepare", onOne);
+    if (onOneOk) {
+        if (onOne.stats.specDeferred != 0) ++failures;
+        if (handles.pixelInterlock && onOne.stats.specPipelines == 0) ++failures;
+        if (onFourOk && onOne.images != onFour.images) {
+            std::printf("  the pixels differ between the deferred and the prepared session\n");
+            ++failures;
+        }
+    }
+
+    // 5. The cap: with a small cap the prepare writes exactly that many keys, never a duplicate and never more.
+    fs::remove_all(folder, ignored);
+    _putenv_s("GT4_CORE2_TEST_SPEC_CAP", "8");
+    std::size_t totalCapped = 0, addedCapped = 0;
+    if (prepare(4, "a prepare at 4x under a cap of 8", &totalCapped, &addedCapped) && totalCapped != 8) ++failures;
+    _putenv_s("GT4_CORE2_TEST_SPEC_CAP", "");
+    std::vector<Key> capped;
+    if (read_keys(capped)) {
+        std::set<Key> unique(capped.begin(), capped.end());
+        std::printf("  cap 8: variants.bin holds %zu keys, %zu distinct\n", capped.size(), unique.size());
+        if (capped.size() != 8 || unique.size() != capped.size()) ++failures;
+    } else {
+        ++failures;
+    }
+
+    _putenv_s("GT4_HW_SHADER_CACHE", "");
+    fs::remove_all(folder, ignored);
+    std::printf("hw_core2_prepare_scale: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
 
@@ -5951,6 +6991,22 @@ int TestCore2GpuClut(const gpu::VulkanHandles& handles) {
                              "GT4_CORE2_SLOTS", false, [](const Core2AbRun&, const Core2AbRun&) { return 0; });
     failures += CheckCore2Ab(handles, "submission slots, GPU palettes", Core2GpuPaletteCapture(4), 4, "GT4_CORE2_SLOTS",
                              true, [](const Core2AbRun&, const Core2AbRun&) { return 0; });
+    // TASK-178: the first submission after a waited one (a readback) sent after K batches, here 1, must give the same images
+    // and memory as the plain cadence; the rule must have run (submissions by it with K, none off).
+    auto afterWaitCounters = [](const char* what) {
+        return [what](const Core2AbRun& off, const Core2AbRun& on) {
+            std::printf("  %s: drains %llu / %llu, submissions after a wait %llu / %llu\n", what,
+                        static_cast<unsigned long long>(off.stats.drains), static_cast<unsigned long long>(on.stats.drains),
+                        static_cast<unsigned long long>(off.stats.afterWaitSubmissions),
+                        static_cast<unsigned long long>(on.stats.afterWaitSubmissions));
+            return off.stats.drains > 0 && off.stats.afterWaitSubmissions == 0 && on.stats.afterWaitSubmissions > 0 ? 0 : 1;
+        };
+    };
+    failures += CheckCore2Ab(handles, "submit after a wait, stream over a GPU-read render", Core2StreamOverRenderCapture(6), 6,
+                             "GT4_CORE2_SUBMIT_AFTER_WAIT", true, afterWaitCounters("stream over a GPU-read render"), false, 2,
+                             "1");
+    failures += CheckCore2Ab(handles, "submit after a wait, GPU-read ageing", Core2GpuReadAgeingCapture(72), 72,
+                             "GT4_CORE2_SUBMIT_AFTER_WAIT", true, afterWaitCounters("GPU-read ageing"), true, 2, "1");
     // IN-429 / IN-430: batched readbacks and merged dirty rectangles give the same images and memory.
     auto readbackCounters = [](const char* what) {
         return [what](const Core2AbRun& off, const Core2AbRun& on) {
@@ -5989,6 +7045,142 @@ int TestCore2GpuClut(const gpu::VulkanHandles& handles) {
     }
     _putenv_s("GT4_CORE2_PATCH_BITS", "");
     std::printf("hw_core2_gpu_clut: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// TASK-186: replays a capture under an arbitrary set of environment switches (the effect toggles), for the
+// equivalence checks below. The switches are read at init, so they are cleared as soon as the renderer exists.
+bool ReplayWithEnv(const gpu::VulkanHandles& handles, const cpuref::CaptureWriter& capture,
+                   const std::vector<std::pair<const char*, const char*>>& env, Core2AbRun& out, std::string& error,
+                   uint32_t scale = 2) {
+    for (const auto& [name, value] : env) _putenv_s(name, value);
+    _putenv_s("GT4_HW_CORE", "2");
+    writeback::Renderer renderer;
+    _putenv_s("GT4_HW_CORE", "");
+    renderer.SetScale(scale, static_cast<float>(scale));
+    const bool ready = renderer.Init(handles, error);
+    for (const auto& [name, value] : env) {
+        (void)value;
+        _putenv_s(name, "");
+    }
+    if (!ready) return false;
+    if (!renderer.Core2()) {
+        error = "GT4_HW_CORE=2 did not select core 2";
+        return false;
+    }
+    writeback::WritebackReplayTarget target(renderer);
+    cpuref::ReplaySummary summary;
+    const bool ok = cpuref::ReplayCapture(capture.Bytes(), target, summary,
+                                          [&](uint64_t, const cpuref::FrameImage& image) {
+                                              std::vector<uint8_t> rgb;
+                                              for (const display::Rgba8& p : image.image.pixels) {
+                                                  rgb.push_back(p.r);
+                                                  rgb.push_back(p.g);
+                                                  rgb.push_back(p.b);
+                                              }
+                                              out.images.push_back(std::move(rgb));
+                                              const uint8_t* slm = renderer.Slm();
+                                              out.memory.emplace_back(slm, slm + kGsMemoryBytes);
+                                          },
+                                          error);
+    if (const core2::Core2Counters* stats = renderer.Core2Stats()) out.stats = *stats;
+    if (renderer.Failed()) error += " " + renderer.LastError();
+    return ok && !renderer.Failed();
+}
+
+// hw_core2_effect_toggles (TASK-186, owner 2026-11-06): Performance Mode is a set of independent effect switches now.
+// Every effect on must be the picture of today's accurate mode, each new GT4_CORE2_PERF_<ITEM> switch must mean exactly
+// what the older A/B switch of that item means (the same picture and the same GS memory), every item together must be
+// what GT4_CORE2_PERFORMANCE=1 did, and the flare table must be answered as zeros under the new name, on a 64 x 8
+// download.
+int TestCore2EffectToggles(const gpu::VulkanHandles& handles) {
+    int failures = 0;
+    std::string error;
+    const auto sheen = Core2RoadSheenCapture();
+    Core2AbRun new_off, old_off, bundle, all_off_names, all_on, by_default;
+    const bool replayed =
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_PERF_ROAD_SHEEN", "1"}}, new_off, error) &&
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_ROAD_SHEEN", "0"}}, old_off, error) &&
+        ReplayWithEnv(handles, sheen,
+                      {{"GT4_CORE2_PERF_ROAD_SHEEN", "1"}, {"GT4_CORE2_PERF_FLARES", "1"},
+                       {"GT4_CORE2_EFFECTS_1X", "1"}}, all_off_names, error) &&
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_PERFORMANCE", "1"}}, bundle, error) &&
+        ReplayWithEnv(handles, sheen, {{"GT4_CORE2_PERF_ROAD_SHEEN", "0"}, {"GT4_CORE2_PERF_FLARES", "0"}}, all_on,
+                      error) &&
+        ReplayWithEnv(handles, sheen, {}, by_default, error);
+    if (!replayed) {
+        std::printf("  replay failed: %s\n", error.c_str());
+        ++failures;
+    } else {
+        // 1. Every effect on is today's accurate mode: the explicit 0 switches change nothing.
+        const bool same_default = all_on.images == by_default.images && all_on.memory == by_default.memory;
+        std::printf("  every effect on against the default: pictures %s\n", same_default ? "identical" : "DIFFER");
+        if (!same_default) ++failures;
+        // 2. The new road sheen switch is the old one.
+        const bool same_old = new_off.images == old_off.images && new_off.memory == old_off.memory;
+        std::printf("  road sheen: new switch skips %llu pass(es), old switch %llu, pictures %s\n",
+                    static_cast<unsigned long long>(new_off.stats.roadSheensSkipped),
+                    static_cast<unsigned long long>(old_off.stats.roadSheensSkipped), same_old ? "identical" : "DIFFER");
+        if (!same_old || new_off.stats.roadSheensSkipped == 0) ++failures;
+        // 3. Every effect together is the old Performance Mode bundle (the small effect targets at 1x are the bundle's third
+        // item, effectTargets1x_).
+        const bool same_bundle = all_off_names.images == bundle.images && all_off_names.memory == bundle.memory;
+        std::printf("  all effects off against GT4_CORE2_PERFORMANCE=1: pictures %s\n", same_bundle ? "identical" : "DIFFER");
+        if (!same_bundle) ++failures;
+    }
+
+    // 4. The flare table: GT4_CORE2_PERF_FLARES=1 answers GT4's 64 x 8 visibility table as zeros, exactly as
+    // GT4_GS_HIDE_FLARES=1 (the older name and the GSdx path's switch) does.
+    auto flare_answer = [&](const char* name, const char* value, std::vector<std::uint32_t>& words) {
+        if (name != nullptr) _putenv_s(name, value);
+        _putenv_s("GT4_HW_CORE", "2");
+        writeback::Renderer renderer;
+        _putenv_s("GT4_HW_CORE", "");
+        if (name != nullptr) _putenv_s(name, "");
+        renderer.SetScale(2, 2.0f);
+        std::string init_error;
+        if (!renderer.Init(handles, init_error) || !renderer.Core2()) return false;
+        auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+        auto xyz = [](uint32_t x, uint32_t y) { return uint64_t{x * 16} | (uint64_t{y * 16} << 16); };
+        std::vector<Qword> stream;
+        stream.push_back(PackedTag(14, true, 0, {0xE}));
+        stream.push_back(Qword{uint64_t{0} | (uint64_t{1} << 16), 0x4C});
+        stream.push_back(Qword{uint64_t{64} | (uint64_t{1} << 32), 0x4E});
+        stream.push_back(Qword{(uint64_t{63} << 16) | (uint64_t{63} << 48), 0x40});
+        stream.push_back(Qword{0, 0x18});
+        stream.push_back(Qword{(uint64_t{1} << 16) | (uint64_t{1} << 17), 0x47});
+        stream.push_back(Qword{6, 0x00});
+        stream.push_back(Qword{rgbaq(0x80336699u), 0x01});
+        stream.push_back(Qword{xyz(0, 0), 0x05});
+        stream.push_back(Qword{xyz(64, 8), 0x05});
+        stream.push_back(Qword{uint64_t{0} | (uint64_t{1} << 16), 0x50});
+        stream.push_back(Qword{0, 0x51});
+        stream.push_back(Qword{uint64_t{64} | (uint64_t{8} << 32), 0x52});
+        stream.push_back(Qword{1, 0x53});
+        stream.push_back(Qword{0, 0x7F});
+        if (!renderer.GifTransfer(1, reinterpret_cast<const uint8_t*>(stream.data()), stream.size() * sizeof(Qword))) {
+            return false;
+        }
+        words.assign(64 * 8, 0xFFFFFFFFu);
+        return renderer.ReadFifo(words.data(), words.size() * 4) == words.size() * 4;
+    };
+    std::vector<std::uint32_t> by_new, by_old, by_none;
+    if (!flare_answer("GT4_CORE2_PERF_FLARES", "1", by_new) || !flare_answer("GT4_GS_HIDE_FLARES", "1", by_old) ||
+        !flare_answer(nullptr, "", by_none)) {
+        std::printf("  flare table: the streams could not be read\n");
+        ++failures;
+    } else {
+        const auto zeros = [](const std::vector<std::uint32_t>& words) {
+            return std::all_of(words.begin(), words.end(), [](std::uint32_t word) { return word == 0u; });
+        };
+        const auto drawn = [](const std::vector<std::uint32_t>& words) {
+            return std::all_of(words.begin(), words.end(), [](std::uint32_t word) { return word == 0x80336699u; });
+        };
+        std::printf("  flare table: new switch %s, old switch %s, every effect on %s\n", zeros(by_new) ? "zeros" : "NOT zeros",
+                    zeros(by_old) ? "zeros" : "NOT zeros", drawn(by_none) ? "the drawn words" : "NOT the drawn words");
+        if (!zeros(by_new) || by_new != by_old || !drawn(by_none)) ++failures;
+    }
+    std::printf("hw_core2_effect_toggles: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
 
@@ -6583,6 +7775,7 @@ int main(int argc, char** argv) {
     handles.pixelInterlock = headless.interlock;
     handles.independentBlend = headless.independentBlend;
     handles.dualSourceBlend = headless.dualSourceBlend;
+    handles.profile = headless.profile;  // TASK-179
     gpu::GpuDrawer drawer;
     if (!drawer.Init(handles, error)) {
         std::printf("%s: GPU drawer init failed: %s\n", name.c_str(), error.c_str());
@@ -6622,6 +7815,8 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_interlaced_present") return TestCore2InterlacedPresent(handles);
     if (name == "hw_core2_cpu_sprites") return TestCore2CpuSprites(handles);
     if (name == "hw_core2_gpu_clut") return TestCore2GpuClut(handles);
+    if (name == "hw_core2_palette_segments") return TestCore2PaletteSegments(handles);
+    if (name == "hw_core2_tone_early_drop") return TestCore2ToneEarlyDrop(handles);
     if (name == "hw_core2_drawn_page_test") return TestCore2DrawnPageTest(handles);
     if (name == "hw_core2_width_grace") return TestCore2WidthGrace(handles);
     if (name == "hw_core2_glm_memo") return TestCore2GlmMemo(handles);
@@ -6638,13 +7833,17 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_rop") return TestCore2Rop(handles);
     if (name == "hw_core2_road_sheen") return TestCore2RoadSheen(handles);
     if (name == "hw_core2_shader_cache") return TestCore2ShaderCache(handles);
+    if (name == "hw_core2_no_ingame_compile") return TestCore2NoIngameCompile(handles);
     if (name == "hw_core2_prepare_shaders") return TestCore2PrepareShaders(handles);
+    if (name == "hw_core2_prepare_scale") return TestCore2PrepareScale(handles);
     if (name == "hw_core2_shader_guard") return TestCore2ShaderGuard(handles);
     if (name == "hw_core2_delayed_downloads") return TestCore2DelayedDownloads(handles);
     if (name == "hw_core2_compute_fills") return TestCore2ComputeFills(handles);
     if (name == "hw_core2_self_texture") return TestCore2SelfTexture(handles);
     if (name == "hw_core2_texture_replacement") return TestCore2TextureReplacement(handles);
     if (name == "hw_core2_overlap_order") return TestCore2OverlapOrder(handles);
+    if (name == "hw_core2_point_quads") return TestCore2PointQuads(handles);
+    if (name == "hw_core2_effect_toggles") return TestCore2EffectToggles(handles);
     if (name == "hw_core2_present_scale") return TestCore2PresentScale(handles);
     if (name == "hw_core2_forced_bilinear") return TestCore2ForcedBilinear(handles);
     std::printf("unknown test: %s\n", name.c_str());

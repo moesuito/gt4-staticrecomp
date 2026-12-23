@@ -1,5 +1,590 @@
 # Current Status
 
+## TASK-216: 1.3.0-rc17, the corrections (owner, 2026-12-22)
+
+On `release/1.3.0-rc17` (from `v1.3.0-rc16`): the slowdown with a wheel, the crash when the sound device goes away, wheel fixes
+(G920, pedals at rest), the 360 camera switch (PR #300), cut disc images refused, mrbean56's launcher fixes and TASK-211. Notes:
+`docs/release-notes/1.3.0-rc17.md`; evidence: journal 2026-12-22. Test build slice427 (plain, both
+games, `docs/inputs/slice427-*.json`), distribution `private/slice427-dist-130-rc17`. CTest: Spec II 320 passed,
+1 known skip (q07), 0 failed of 321. v2.00 317 passed, 1 known skip and 3 failed at the first run; the three pass now
+(`hw_core2_prepare_scale` failed under load, 3 of 3 alone; two MTVU fixtures timed out on the 15.6 ms Windows timer, fixed).
+Python 811 OK with each game's build. `cargo test --workspace`: 810 passed, 1 failed, 9 ignored; the failure is the flaky
+`flow_audit` copy-stays test already noted for rc16, 8 of 8 when repeated, its cause Unknown.
+v2.00 without a wheel: 11 of 11 night-race frames identical to the build before the fixes.
+**Published as the pre-release `v1.3.0-rc17`** (owner, 2026-12-22) with the PGO + ThinLTO builds of slice428
+(`docs/inputs/slice428-*.json`, distribution `private/slice428-dist-130-rc17`); evidence in the journal. Not in `main` yet: PR #311
+waits for the owner. Next: rc18 with our own menu over the game (TASK-218).
+
+## TASK-211: launch straight into a game from Steam (`--skip-launcher`) (owner, 2026-11-09; rc17)
+
+On `task/211-rc17-launcher-flags` (from the published rc16 package at 7e069b4b). `GT4Recomp.exe` now takes
+`--skip-launcher` and `--game=retail|spec2`: the launcher starts its normal start-up hidden, runs the Play button's own
+path (`commands::start_play`, shared by both callers), stays alive while the game runs and exits when the game process
+ends, so Steam/Big Picture gets the process back. Without `--game` it uses the game played last and logs it; a game that
+is not ready (or a bad `--game`) opens the launcher window with the usual message, and a game already running is
+refused. The CoreGS 2.0 shader prepare of the Play button is skipped in the hidden path (its progress needs the window;
+the game compiles what it needs, TASK-204). Launcher only: no game build, no installer, no package. Steam setup
+documented in `docs/launcher/LAUNCHER-PLAN.md` section 16 and `docs/tasks/RC17-COUCH-AND-INGAME.md`; journal 2026-11-09.
+`cargo test --workspace` **797 passed, 0 failed, 9 ignored** (baseline 784). The real from-Steam launch is the owner's
+test; the in-game Quit (TASK-212) stays the primary exit.
+
+## TASK-208 PGO: the rc16 distribution build, PGO + ThinLTO for both games (owner, 2026-11-08/09)
+
+On `task/208-rc16-pgo` (from `task/208-both-game-variants` at 8ccafcf8, no source change). The owner approved the complete
+rc16 build: **PGO + ThinLTO, both v2.00 and Spec II**, replacing the plain both-game test build's executables as what
+`v1.3.0-rc16` will ship. Builds `private/slice419-pgo-v200` and `-spec2`; pins `docs/inputs/slice419-pcsx2.json` and
+`slice419-spec2.json`; distribution `private/slice419-dist-130-rc16-pgo` (both games); journal 2026-11-09.
+
+- **Recipe (rc15's `pgo-all.sh`, adapted with one warm shader cache per training scale).**
+  `private/slice419-tools/pgo419.sh <v200|spec2> <out>`: the EE library from `private/slice419-units-*` with
+  `-fprofile-generate`, the game with `GT4_HW_PGO=generate`; a cache prepared with `--prepare-shaders --prepare-scale N`
+  for every training scale (TASK-204/206), so training draws the specialised pipelines of a shipped session instead of
+  recording and drawing uber; training with `LLVM_PROFILE_FILE` per scene; `llvm-profdata merge`; then the
+  `-fprofile-use` EE library and the game with `GT4_HW_PGO=use` and `GT4_HW_THINLTO=ON` from fresh build folders. The
+  profile is private and outside git.
+- **The EE units did not change.** `private/slice419-units-v200`/`-spec2` are copies of the rc15 folders
+  `slice413-units-v200`/`-spec2`, verified by inventory digest (`83387682...` 328 files; `7105d292...` 348 files, equal to
+  the rc15 receipts) and, one level up, the producer folders in the main checkout still carry the receipts' source digests
+  (`32feca3b...` and `e436aa0a...`): TASK-204/206/208 changed `native/`, not the translation.
+- **Training scenes.** Spec II: George V Paris 1x with `GT4_CORE2_PERFORMANCE=1` (196 pipelines, deferred 0), George V
+  Paris 2x (245, deferred 0), Spec II night race 2x (245, deferred 0). v2.00: night race 2x (245, deferred 0), Arcade 1x
+  (196, deferred 0). Profiles: v2.00 **19,965,280 bytes** `c3cbdb16...`, Spec II **22,493,104 bytes** `21ce33b9...`.
+- **Games.** v2.00 `gt4vulkan.exe` **94,676,992 bytes** `ef4bae93...`, EE library `ps2game.lib` **153,294,132 bytes**
+  `bcc183cb...`; Spec II `gt4vulkan-spec2.exe` **102,429,696 bytes** `a0bc1d39...`, EE library **173,151,140 bytes**
+  `3090cd22...` (rc15: 94,659,072 / 102,409,216 and 153,294,102 / 173,151,140). CMakeCache of both carries
+  `GT4_HW_PGO=use`, `GT4_HW_THINLTO=ON` and the merged profile; 203 build rules compile with `-fprofile-use` and
+  `-flto=thin`, 348 EE units with the profile, 348 with `-fprofile-generate` in the instrumented pass.
+- **4x gates, both games, PGO exe and the 644 list.** Spec II George V Paris B-Spec 2,400 VBlanks: deferred 75 keys /
+  2,645,167 uber batches; prepare at 4x 245 variants, 49 added, 0 failed; prepared **0 deferred, 0 deferral uber**, 245
+  pipelines recreated in 231.9 ms, **4 of 4 frames identical**, 178 residual startup uber; `gpu_busy` 5.28 -> 3.79
+  ms/VBlank, wall 7.97 -> 7.41. v2.00 night race 4x 11,500 VBlanks: deferred 97 keys / 3,287,021 uber; prepare 245 (49
+  added); prepared **0 deferred, 0 deferral uber** (184.9 ms), **9 of 9 identical**, 58 residual uber; `gpu_busy` 5.27 ->
+  3.94, wall 7.20 -> 6.61 (measured again with `GT4_HW_PROFILE_EVERY=60`).
+- **PGO against the plain rc16 test build (same scene, list and cache, headless).** Prepared Spec II 4x Paris: wall 8.44
+  -> **7.41 ms/VBlank** (-12%) with `gpu_busy` 3.78 -> 3.79 (unchanged): the gain is on the processor side. v2.00 4x
+  night: wall 7.36 -> **6.61 ms** (-10%), `gpu_busy` 4.15 -> 3.94.
+- **Identity against the rc15 PGO builds** (`slice413-dist-130-rc15`): Spec II three laps 1x, `state.bin` identical
+  (212,992 bytes), clock 0 differs, **24/35/35 frames identical**, IDENTITY-OK; Spec II 6x **12/12**; v2.00 night 3x
+  `state.bin` identical (131,072 bytes; 12,097 VBlanks both, 4,786 racing) and **10/10**; v2.00 Arcade 3x **14/14**;
+  VU1/VU0 0 interpreted and 0 mismatches (Spec II 24,096,768 / 3,973,120 calls, 236,448 / 39,731 verified; v2.00
+  36,249,600 / 5,615,616, 355,388 / 56,156 - the rc15 sample counts exactly); MTVU 8,032 frames 0 mismatches; `wrong=0`.
+- **Tests.** `hw_core2_*` **36 of 36** (127.0 s). Full CTest **320 passed, 1 known skip**
+  (`hw_replace_q07_pcsx2_dumps`), **0 failed of 321** on each PGO build (480.6 s v2.00, 511.9 s Spec II). Python **804 OK**
+  (57 environment skips) - a first run had one flaky failure in `test_standalone_start` (empty stdout) that passes alone
+  and in the repeated full run. Launcher `cargo test --workspace` **784 passed, 9 ignored, 0 failed** (a first run had one
+  flaky failure in the `flow_audit` copy-stays test, green alone and in the repeat; no launcher change).
+- **Distribution.** `private/slice419-dist-130-rc16-pgo`: `gt4.exe`, `gt4-spec2.exe`, the nine shaders, SDL3, the three
+  CRT DLLs, four licences and `MANIFEST.json` (19 named, 20 in the folder). Every file checked against the two new pins by
+  size and SHA-256 (wrong=0); `--portable-check` reports the installed shader folder complete (9 of 9, no build-time
+  fallback) for both; both boot headless from the folder to frame 1800 (v2.00 8,847,570,492 cycles, Spec II
+  8,847,383,449).
+- **Packaged and published as the pre-release `v1.3.0-rc16` (2026-11-09).** Worktree `gt4-wt-208-rc16-pgo-package`,
+  branch `task/208-rc16-pgo-package`; the distribution used unchanged (no game rebuilt). Re-verified here:
+  **138 checks, 0 problems** (file set, MANIFEST, both pins and pinned artifacts, nine shaders, SDL3, licences, CRT DLLs,
+  no build or user path). Launchers `-Label rc16` **19,456,512 bytes `56bb6dd4...`** (installer) and **19,418,112
+  `8dd5b6dd...`** (portable); `GT4Recomp-Setup-1.3.0-rc16.exe` **52,386,977 `1154374c...`**, `GT4Recomp-1.3.0-rc16-portable.zip`
+  **81,522,954 `7b32e66e...`**, `SHA256SUMS` **197 `b184d790...`**; both payloads extracted and checked file by file,
+  **56 comparisons, 0 differences**, both games in each. Launcher 784/9, focus 413/413 en-US and 420/420 pt-BR, nav-test
+  265/265, 918 locale keys, no JS error. Full and launcher notes made public (release-candidate warning; persistent PGO
+  bullets synced into the 1.3.0 launcher notes in both languages). The old plain draft was deleted; the PGO draft
+  **id 438753811** was **published as a pre-release, not Latest**:
+  https://github.com/moesuito/gt4-staticrecomp/releases/tag/v1.3.0-rc16.
+- **Not done.** The owner's in-game test of this PGO build. The plain `slice418-dist-130-rc16` kit stays as the test build
+  it was.
+
+## TASK-208: the mapped CoreGS 2.0 variants ship in both games (owner, 2026-11-07; implemented, both-game test build)
+
+On `task/208-both-game-variants` (from `task/206-rc16-package` at 52fea56e, with `task/205-variant-coverage` at 71452b90
+merged). Decision 0080; builds `private/slice418-build` (v2.00) and `private/slice418-spec2-build` (Spec II), both plain;
+pins `docs/inputs/slice418-pcsx2.json` and `docs/inputs/slice418-spec2.json`; distribution
+`private/slice418-dist-130-rc16` (both games); journal 2026-11-07.
+
+- **Why.** TASK-205's final mapping: **644 keys = the 544 shipped + 100 new**, 204 draw-state signatures (60 new). The
+  owner wants them shipped in both GT4 v2.00 and Spec II; a one-game build is invalid (AGENTS.md).
+- **What.** The shipped `core2_known_variants.inc` is the TASK-205 candidate (644 rows x 33 words, 644 distinct, the 544
+  old keys all present, 0 lost), one list shared by both games. The TASK-206 prepare expansion is unchanged; with the
+  larger corpus it gives **315 distinct keys at 1x** (644 written) and **406 at 2x/4x/6x** (917 written, 273 both shapes)
+  before the card filters, and **245 variants at 4x on this card** (49 targets, against 175). The `hw_core2_prepare_scale`
+  fixture's expected counts were updated to those real numbers.
+- **Both games, plain (no PGO, no ThinLTO).** v2.00 `3aa564e8...` 90,179,072 bytes; Spec II `c0bbb047...` 97,212,416 bytes
+  (`GT4_TARGET=spec2`, `GT4_EE_PROFILE=spec2` with the TASK-166 aspect-hooked Spec II EE library, the slice276 IOP runtime
+  and the Spec II VU0 tables). Both `GT4_RELEASE_DISTRIBUTION=ON`; no build or user path in either binary.
+- **4x gate, Spec II** (George V Paris, B-Spec, 2,400 VBlanks): deferred 75 keys, 0 pipelines, 2,645,167 uber batches;
+  prepare at 4x 245 variants, 49 added, 0 failed (3.1 s end to end, 2.8 s of it start-up); prepared **0 deferred keys, 0
+  deferral-caused uber batches, 4 of 4 frames identical** (pipelines recreated from the cache in 193.7 ms); `gpu_busy`
+  **5.67 against 3.78 ms/VBlank** (1.89 ms, -33%), wall 8.81 against 8.36; 53 residual startup uber batches (not
+  deferrals).
+- **4x gate, v2.00** (night race, 4x, 11,500 VBlanks): deferred 97 keys, 3,287,021 uber batches; prepare 245 variants
+  (3.1 s end to end); prepared **0 deferred, 0 deferral-caused uber, 9 of 9 frames identical** (recreated in 183.9 ms);
+  `gpu_busy` **5.71 against 4.15 ms/VBlank** over four race blocks, wall 8.01 against 7.36.
+- **Identity against the published rc15 PGO builds:** Spec II three laps (state.bin identical, 24/35/35 frames), Spec II 6x
+  12/12, v2.00 night 3x (state identical, 10/10), v2.00 Arcade 3x 14/14; VU1/VU0 verify mismatches 0, MTVU 8,032 frames 0
+  mismatches; gates script `wrong=0`.
+- **52-track spot check** (Spec II, 1x, prepared 196): Nordschleife, Tsukuba, Infineon Sports, Hong Kong: **0 deferred, 0
+  deferral-caused uber** in all four; `variants.bin` still 196.
+- **Tests.** `hw_core2_*` **36 of 36**; full CTest **320/321 each** (1 known skip, 0 failed; 482.0 s and 458.2 s); launcher
+  784/9 (unchanged task), Python 804 OK (57 environment skips in this fresh worktree).
+- **Not done.** Owner in-game test of both games; installer and portable zip (the packaging step); TASK-207 standby.
+
+## TASK-206: the prepare expands the shader variants over the session's render scale (owner, 2026-11-07; implemented, owner test build)
+
+On `task/206-scale-expansion` (from `task/205-variant-coverage` at c0e37897). Decision 0079; builds `private/slice417-build`
+(v2.00, plain) and `private/slice417-spec2-build` (Spec II, for the gate); pin `docs/inputs/slice417-pcsx2.json`; kit
+`private/slice417-dist-task206`; journal entry.
+
+- **Why.** TASK-205 (Confirmed): the render scale is part of the pipeline key, the 544 shipped keys hold no 4x key, and a
+  4x session asks for a parallel set of every state it touches (the player's 44 keys in one lap) drawn with the uber
+  pipeline until the next prepare: +1.91 ms of `gpu_busy` per VBlank at 4x, measured. The owner approved option 1 of
+  section 5 of `docs/SHADER-VARIANT-COVERAGE.md`.
+- **What.** `--prepare-shaders --prepare-scale N` (the CoreGS 2.0 internal multiplier; the launcher passes the same number
+  its session sends as `GT4_HW_SCALE`, `launch::coregs20_scale`; absent: the old scale 1, said in the log).
+  `variants_to_prepare` expands every shipped and recorded key over that scale (`core2_variant_scale.hpp`): the 1x shape
+  (sampled image at 1x) and, above 1x and for a key that samples a texture image, the target shape (the same image drawn at
+  the scale); push bits 28/30 follow the frame and are cleared at 1x. `PreparedStamp` carries the scale (magic
+  `GT4PREP2`), so a cache prepared for another scale is refused and the session defers and records (TASK-204). The expanded
+  list is what `variants.bin` holds and the prepare logs `N variants for Sx (R recorded, K added for the scale)`. No
+  shader, key-format or specialisation change; the shipped `.inc` is untouched.
+- **Counts (RX 9060 XT, 544-key corpus, before the card filters).** 1x 255 distinct keys; 2x/4x/6x **336** (795 written,
+  251 keys with both shapes). The card keeps **175 at 4x** (136 x 1x shapes + 39 targets) where it kept 300, and **142 at
+  1x**.
+- **The 4x gate (headless, Spec II George V Paris, B-Spec, 2,400 VBlanks).** Deferred run: 75 keys recorded, 2,645,167
+  uber batches. `--prepare-shaders --prepare-scale 4`: 175 variants in 130.6 ms, `shaders added 39`. Prepared run:
+  **0 deferred keys, 0 deferral-caused uber batches, 175 pipelines from the disk cache, 4 of 4 dumped frames identical**;
+  residual 13 uber batches at startup before the pipelines were recreated. Race intervals: `gpu_busy` **5.71 against 3.78
+  ms/VBlank** (deferred against prepared), wall 8.96 against 8.76 - TASK-205's 5.69/3.78 within 0.02.
+- **Tests.** `hw_core2_*` **36 of 36** (new `hw_core2_prepare_scale`), launcher `cargo test --workspace` **784 passed, 9
+  ignored, 0 failed**, Python suite in the journal. No PR; the rc16 test build below is the upload.
+- **1.3.0-rc16 test build (2026-11-07).** The same v2.00 game in an rc16 kit (`private/release-130-rc16-out`):
+  installer `GT4Recomp-Setup-1.3.0-rc16.exe` 27,914,921 bytes `0733f4f6...`, portable zip
+  `GT4Recomp-1.3.0-rc16-portable.zip` 42,118,027 bytes `c62d978b...`, `SHA256SUMS`; uploaded as the GitHub **draft**
+  `v1.3.0-rc16` (pre-release, not published, not Latest). Payloads checked file by file, cargo 784, focus 413/413
+  en-US and 420/420 pt-BR, nav-test 265/265, locale keys 918 in both. **v2.00 only: no Spec II in this build.**
+
+## TASK-205: map every CoreGS 2.0 shader variant and what creates one (owner, 2026-11-07; analysis, no runtime change)
+
+On `task/205-variant-coverage` (from `task/204-no-ingame-compile` at c462fd45), builds
+`private/slice416-spec2-build` (plain Spec II) and `private/slice417-v200-build` (plain v2.00), both the rc15 recipe.
+Doc `docs/SHADER-VARIANT-COVERAGE.md`, tools `scripts/coregs2_bench/variant_decode.py` and `variant_survey.py`,
+journal entry.
+
+- **The pattern (Confirmed by construction + the survey).** A key is a 33-word draw state, not a track or car. The 544
+  shipped keys are 144 draw-state signatures expanded over scales 1/2/3/6 (105 signatures only at 1x, none at 4x). The
+  push word holds the sampled texture's scale (bits 0-19) and the scaled-frame flags (28/30), so each render scale is a
+  separate variant universe: the 300 storage-path keys this card prepares project to 136 keys at 4x, all new. The rc15
+  player's 44 new keys in one lap are the first slice of that set. The second source is material combinations the
+  recorded scenes never used (mip, SCANSMK — 0 keys in the list and IN-530, region-clamp wraps, alpha-test/blend,
+  raw CT24); the car slots added one field value, `Tfx=Highlight2`. No per-draw value is in the key and nothing grows
+  without bound (scale 1-12, aniso 0-7, ROP bounded); the design issue is the bounded scale multiplication. Two
+  proposals, not applied: prepare-side scale expansion (no shader change) or taking the scale out of the key (owner
+  decision).
+- **The survey.** 52 Arcade tracks (45 B-Spec; the 7 Dirt & Snow in A-Spec because B-Spec never starts there): 155
+  distinct keys, 69 new, 38 new signatures, 117 of the 144 shipped signatures seen, 4,046 repeated keys. All 67 1x runs
+  (plus A-Spec, four car slots, menus and car setup): 160 keys, 72 new, 41 signatures. Union with the shipped list 616
+  keys (372 on this card after the plain/ROP filters), under `kMaxSpecPipelines` (2048). A-Spec adds nothing; car slots
+  5/10 add 5 keys; slot 0 never starts a race; slots 17/24 add none.
+- **Follow-up (both games and every mode, 2026-11-07).** A plain v2.00 build (`private/slice417-v200-build`) and the
+  Spec II build ran the modes the first pass left pending. **v2.00 (7 runs, 142 distinct keys, 62 new):** photo mode
+  48/20 (the first `Zformat=Z16` states), used-car showroom 28/7, license B-1 79/27, Arcade Clubman with car showroom
+  76/8, GT Mode B-Spec night race 96/31, A-Spec night race 68/14, Casa menu 1/0. **Spec II GT Mode:** license test
+  66/19, used-car dealer/tuning car display 9/3, photo lab album 1/0, license menu 1/0, event screen 1/0. The Spec II
+  save is on the bench card (`BASCUS-97436GAMEDATA`), so no owner save is needed. **Final: 81 runs, 191 distinct keys,
+  100 new, 60 new signatures**, 5,524 repeated keys; candidate `candidate-final.inc` **644 keys** (400 kept on this
+  card after the 167 plain/77 ROP filters), under the 2048 cap. **Blocked:** split-screen race (needs a second
+  controller; menus recorded), replay (saves exist, loader entry not found), Spec II GT Mode race (event screen
+  reached, rules/car entry not completed), Spec II photo mode (**disabled by the mod**) and the Spec II rotating
+  showroom (dealer/tuning display recorded; the v2.00 showroom is measured). Details in `docs/SHADER-VARIANT-COVERAGE.md`.
+- **Fallback cost.** George V Paris at 4x, repeated: deferred 5.69 ms gpu_busy / 8.90 ms wall per VBlank against
+  prepared 3.78 / 8.44 (1.91 ms GPU, +50%; wall +5%). At 1x TASK-204's night race was within noise (6.51 vs 6.54). A
+  first-encounter 4x session is ~2 ms/frame heavier until the next prepare — enough to cost a frame at the margin, not
+  the 1 s compile hitch (removed by TASK-204).
+- **Player loop (design only).** Launcher card after `deferred=N`, one validated export (variants.bin + the log bundle,
+  no automatic upload), merge-tool shader-set/key-size refusal, en-US/pt-BR guide.
+- **Not done:** launcher UI or export code; the blocked runs above; no PR, no release.
+
+## TASK-204: CoreGS 2.0 never compiles a pipeline during play (owner, 2026-11-07; reviewed, owner test build ready, ships with rc16)
+
+On `task/204-no-ingame-compile` (from `release/1.3.0-rc15` at f86d53d9), worktree
+`C:\Antigravity\gt4-wt-204-no-ingame-compile`, builds `private/slice414-*` (evidence) and `private/slice415-*` (owner
+test build). Decision 0078.
+
+- **Cause (player report, rc15, RX 6750 XT, driver 25.10.30.02, 4x):** `0xC0000005` inside a pipeline compile on the
+  `spec_worker` thread. His log: 301 variants recreated at start in 227.7 ms (disk-cache hits), then 44 new keys requested
+  **during play**, `compile_ms` 227.7 -> 26,517.1 ms (max 1,047.9 ms), and `compiling.bin` left with the key in flight.
+  The TASK-170 guard covers the prepare; in-play compiles had no retry or quarantine. `prepared.bin` did not hash
+  `variants.bin`, so after a session recorded keys the prepare said "ready" and the game compiled them itself.
+- **Fix:** `specialised_pipeline` never compiles in play — an unknown key is recorded in `variants.bin`, returns null and
+  the batch keeps the uber pipeline (same pixels); the start recreates only the variants a matching `prepared.bin`
+  vouches for (disk-cache hits); `PreparedStamp` now carries the hash and count of `variants.bin`, so recorded keys make
+  the next Play's prepare run; a key in `compiling.bin` at a game start is quarantined at its **first** strike (the
+  prepare keeps TASK-170c's two); `GT4_CORE2_INGAME_COMPILE=1` restores the old compile (off by default, A/B).
+  Logging: `[core2] ... deferred=N deferred_uber_batches=M`; the prepare prints `shaders recorded R` and the launcher
+  logs `shaders: R recorded keys compiled`.
+- **Pixels (headless v2.00 night race, 1x, 11,500 VBlanks, dumps from 6500 every 600):** default run 0 pipelines, 97 keys
+  deferred, 3,153,803 uber batches caused by them; switch-on run 97 pipelines and 35,498.9 ms of driver compile (max
+  503.1 ms): **9 of 9 frames byte-identical** (SHA-256). After `--prepare-shaders` on that cache: 328 variants recreated
+  in 256.5 ms, 3 new keys deferred, **9 of 9 identical** again; the prepare then compiled those 3 (331 variants, 31
+  recorded) and a fourth run recreated 331 in 349.3 ms with 0 deferred, **9 of 9 identical**.
+- **Tests:** new `hw_core2_no_ingame_compile` (record + uber + never compiled; the stamp follows `variants.bin`; one
+  strike in play quarantines, the prepare keeps two) and `hw_core2_shader_cache` reworked to record -> prepare (306
+  variants, 6 recorded) -> recreate; `hw_core2_*` 35 of 35; launcher `cargo test --workspace` 783 passed, 9 ignored.
+- **Reviewed (independent, 2026-11-07):** the diff matches decision 0078; no behaviour defect found. Fixed: three stale
+  comments/log texts in `gt4l-tauri/src/commands.rs` that still said the game compiles as it plays. Residual risk
+  (Hypothesis, would need a design decision): `prepared_for` checks only the `pipelines.bin` header, so a cache whose
+  header matches but whose body the driver rejects would be compiled at the start; proving it needs a `pipelines.bin` hash
+  in the stamp.
+- **Checks rerun on this branch (2026-11-07):** `hw_core2_*` 35 of 35 in `slice414-build` and again in the owner build
+  `slice415-build`; launcher `cargo test --workspace` 783 passed, 9 ignored; headless v2.00 night race 9 of 9 identical
+  frames (default: 0 pipelines, 97 keys deferred, 3,153,803 uber batches caused; switch: 97 pipelines, 106.4 ms of
+  compile, 1.8 ms max). Python suite: 804 run, 1 failure pre-existing on the rc15 baseline (`test_gs_live` still expects
+  `GT4_GS_SCALE=1.5` to be refused; TASK-200 added the fractional scales), 58 skipped.
+- **Owner test build ready (1.3.0-rc16 test, plain, no PGO, v2.00):** `private/slice415-build` ->
+  `gt4vulkan.exe` 90,161,664 bytes `c94e7da6...`; pin `docs/inputs/slice415-pcsx2.json` (executable plus the `aspect` EE
+  library); kit `private/slice415-dist-task204` with the 19-file `game\` distribution and
+  `GT4Recomp-1.3.0-rc16-portable.zip` 42,108,777 bytes `3b43bded...`; portable launcher 19,400,192 bytes `c9031c69...`.
+- **Not done:** the owner in-game test of the slice415 kit (CoreGS 2.0 at 4x, a new scene mid-lap); Spec II is not in
+  this build; no rc16 release, installer or upload.
+
+## TASK-198: the 1.3.0-rc15 release build with PGO and ThinLTO (owner, 2026-11-06)
+
+On `task/198-rc15-pgo` (from `release/1.3.0-rc15` at b9a55c72, TASK-194 merged). The owner approved rc15 and asked for the
+optimised build ("com as otimizações"); the orchestrator publishes it as the pre-release `v1.3.0-rc15`.
+
+- **The recipe is rc14's** (`private/task134-tools/final14.sh`): `scripts/coregs2_bench/pgo-all.sh` per game with `EE_GENERATED`
+  pointing at the rc14 hooked units (copied from the TASK-134 worktree; the inventory digests equal the slice407 receipts:
+  `83387682...` v2.00 and `7105d292...` Spec II, so the EE side is the rc14/rc15 code). The instrumented build trained on the
+  three recorded Spec II scenes (George V Paris twice, the Spec II night race) and the two v2.00 scenes (night race, Arcade),
+  with a warm 300-variant shader cache; the profile was merged and both the EE library and the game rebuilt with
+  `GT4_HW_PGO=use` and `GT4_HW_THINLTO=ON`.
+- **Games slice413** (PGO `049a8c6e...` v2.00 94,659,072 bytes, `f3b59ddc...` Spec II 102,409,216 bytes; EE libraries
+  `1e782517...` and `2d21b147...`; profiles `19,963,240` and `22,491,096` bytes) in `private/slice413-game`,
+  `private/slice413-ee-v200` and `private/slice413-ee-spec2`, with new pins `docs/inputs/slice413-pcsx2.json` and
+  `slice413-spec2.json` (the slice409 USB capsule and the rc15 wheel code included). Distribution
+  `private/slice413-dist-130-rc15` (19 files).
+- **Gates** against the rc14 PGO builds (`private/task134-tools/gates6.sh`, wrong=0): the three Spec II laps (24, 35 and 35
+  identical frames), the v2.00 night race (10 of 10, simulation state identical), the Arcade path (14 of 14) and Spec II at 6x
+  (12 of 12); VU1 236,448 and VU0 39,731 samples on Spec II, VU1 355,388 and VU0 56,156 on v2.00, MTVU 8,032 frames, every
+  check with 0 differences.
+- **Tests:** CTest 318 of 319 on each game (`hw_replace_q07_pcsx2_dumps` skipped, as in rc15; 605.7 s and 584.4 s), Python 804
+  (57 skipped), launcher `cargo test --workspace` 778 passed (9 ignored), the wheel and DFP fixtures `native_usb_dfp` and
+  `native_wheel` on both builds, focus checks 413/413 en-US and 420/420 pt-BR, nav-test 265/265, locale keys 917 in both,
+  no JS errors. Headless smoke boot of both games to their title screens (`build/evidence/smoke/`): v2.00 at frame 1800
+  (640x448, 64,490 colours, 21,405 primitives, 8,847,541,754 cycles — the same cycle count as the rc15 test build); Spec II at
+  frame 1800 on its own card (26,024 colours, the Spec II title with Arcade / Gran Turismo).
+- **Release files:** launchers labelled rc15 (`private/slice413-launchers-rc15`; installer build `c802114a...` 19,450,368 bytes,
+  portable `c0dc2ab6...` 19,395,584 bytes); installer `GT4Recomp-Setup-1.3.0-rc15.exe` (`0d809f4f...`, 52,379,244 bytes) and
+  portable zip `GT4Recomp-1.3.0-rc15-portable.zip` (`0bcd48ae...`, 81,504,579 bytes) in `private/release-130-rc15-pgo-out` with
+  `SHA256SUMS`, rebuilt with TASK-200 (gt4-gs 1.3.0 pin and the new notes). Contents checked against their sources: 20 of 20
+  installer payload files and 25 zip entries equal by sha256, both games equal to the slice413 pins.
+- **Release notes:** the full note and both launcher notes now describe the optimised build (a line in New/Good to know), the
+  gates above, the real test counts, and the Beta-channel update path; the wheel instruction no longer mentions the removed
+  "Racing wheel in the game" switch (TASK-189).
+- **Found and fixed:** the dev mock (`ui/dev/mock-data.js`) kept `ffb.centering_spring` as the page's `"game"`/`"off"` token
+  instead of the boolean `gt4l_core` stores, so the two Centring spring focus checks failed on a truthy `"off"`; the mock now
+  normalises exactly like `WheelConfig::set_setting`, and both languages pass.
+- **TASK-199 merged (2026-11-06):** `origin/release/1.3.0-rc15` at 265487b5 (info cards drawn in a top layer; the TASK-200
+  record) was merged here at 75828b9a, with the TASKS/STATUS/journal conflicts resolved by keeping both sides and the rc15
+  launcher notes keeping TASK-199's bullet in both languages. The games, the EE libraries and the pins are untouched; only
+  the two launchers, the installer and the zip were rebuilt and the launcher tests re-run.
+- **Waiting on:** the orchestrator's pre-release (never published by an agent) and the owner's in-game test of this build.
+
+## TASK-200: fractional GSdx scales and OpenGL in gt4-gs 1.3.0, in rc15 (owner, 2026-11-06)
+
+Merged into rc15: launcher `task/200-gsdx-scales-opengl` (0311cc5a) into `task/198-rc15-pgo` (ea09266d), fork
+`task/200-fractional-scales-opengl` (a47553a3c) into `gt4gs/main` (4c980f21c) and tagged `gt4gs-v1.3.0`. **gt4-gs 1.3.0 is a
+GitHub draft pre-release**; the orchestrator publishes it with rc15.
+
+- **What gt4-gs already did.** The GS core takes a fractional `[EmuCore/GS] upscale_multiplier` (a float; the Qt and
+  ImGui lists once offered 1.25x, 1.5x, 1.75x, 2.5x and 3.5x and dropped them in 2025 without touching the GS). The fork
+  refused them only in its settings allow-list. OpenGL was compiled in and the backend already followed `Renderer = 12`;
+  the allow-list refused that too. The smallest fork change is the allow-list (and its SHA256SUMS); no renderer code.
+- **gt4-gs 1.3.0.** The allow-list takes 1.25, 1.5, 1.75, 2.5 and `Renderer = 12`; an allow extension keeps the
+  pre-TASK-186 blending values (1/2/4/5) so an older launcher that runs it is unaffected; the version string says 1.3.0.
+  Package `gt4-gs-1.3.0-windows-x64.zip` `3995f036...` 13,024,001 bytes and the source archive `e5e30ab5...` from
+  `gt4gs/release-local.ps1 -Draft`; the draft is a pre-release, which every launcher's automatic picker ignores. A
+  headless replay with `upscale_multiplier = 2.5` on Vulkan exits 0 with the driver line and no "ignoring" line. OpenGL
+  in a headless replay crashes inside the AMD OpenGL driver (`atio6axx.dll`, `ChoosePixelFormat` for PCSX2's PBuffer
+  window) while a minimal WGL probe succeeds; the live path uses the game window, so the owner's in-game test is the gate.
+- **Launcher.** The Render scale is a percentage of the screen's automatic multiplier `k`: 100% is exactly `k` and never
+  below the screen, and 50% on 4K is half of 6x. The multiplier is `k x percentage / 100` snapped to the accepted value
+  closest to it (an exact tie goes up), whole numbers only up to gt4-gs 1.2.1 and with 1.25/1.5/1.75/2.5 from 1.3.0,
+  written with a dot. The TASK-105 integrated-GPU 1x default (`4f76bb07`) is removed and the additive TASK-118 ladder
+  (`92d6053e`) is replaced. Labels show the 16:9 picture: width `640 x multiplier`, height `floor(width x 9 / 16)`.
+  OpenGL joins the Graphics API list after Direct3D 11; Automatic never resolves to it. `RENDERER_MINIMUM` and
+  `RENDERER_PINNED` are 1.3.0: the launcher installs the pinned pre-release by tag, verifies it against that release's
+  `SHA256SUMS`, keeps a newer stable if one exists, and an installed 1.2.1 moves to the 1.3.0 folder (1.2.1 stays as the
+  previous version for rollback). Older launchers never see a pre-release.
+- **Release files (rc15).** Launchers `c802114a...` (installer build, 19,450,368 bytes) and `c0dc2ab6...` (portable,
+  19,395,584 bytes); installer `GT4Recomp-Setup-1.3.0-rc15.exe` `0d809f4f...` 52,379,244 bytes and zip
+  `GT4Recomp-1.3.0-rc15-portable.zip` `0bcd48ae...` 81,504,579 bytes in `private/release-130-rc15-pgo-out` with
+  `SHA256SUMS`; 20/20 installer game files and 25 zip entries equal to their sources, both games equal to the slice413
+  pins.
+- **Tests:** `cargo test --workspace` 783 passed (9 ignored); focus checks 357/357 en-US and 364/364 pt-BR; nav-test
+  260/260; locale parity included. No real installer run: the session is not elevated and the installer requires admin;
+  its payload was checked file by file.
+- **Not done:** the GitHub release (the orchestrator publishes) and the owner's in-game test of the scales and OpenGL.
+
+## TASK-199: info cards draw above everything (owner, 2026-11-06)
+
+On `task/199-tooltip-layer` (from `release/1.3.0-rc15`). The owner sent a phone screenshot from Settings > Graphics: the
+info card of "Reflexo do sol e flares das luzes" had the next row's textures-folder line drawn through it, and the row's
+own value over its right edge.
+
+- **Cause.** The row entrance animation (`.enter-item`, `settings.js enterAnimation`, `animation-fill-mode: both`) leaves a
+  `transform` on every row, and a transform makes the row its own stacking context. The card was a child of the row's "i"
+  with `z-index: 20`, which only ordered it inside its own row, so every later row was painted over it.
+- **Fix.** One top layer for every card: `ui.js` moves the open card into `.popover-layer` on the `body` (`position: fixed`,
+  `z-index: 20`: above the page, below a dialog, the migration bar and the toast), places it from its "i" (right and 8 px
+  up; left near the right edge, up near the bottom), follows `resize` and `scroll` and keeps it inside the window; the CSS
+  caps its size to the viewport and lets a long card scroll. It goes back under its "i" when it closes; `.is-shown` replaces
+  the two old CSS rules, so a tap, a second tap, a tap outside, a tap on the card and B all close it as before. Every page's
+  "i" (Settings, Controls, Wheel, Achievements) and the header cards use the same path; a card whose row goes away with a
+  tab change is removed. The card gained a soft shadow.
+- **Tests.** `dev/focus-check.js` `tipLayerChecks`: 17 checks (`document.elementFromPoint` at the card's centre and four
+  corners, inside the window, on the owner's row over the textures line, the first row, a middle row, the last row scrolled
+  to the end, Controls and Wheel headers; the layer, second click, tap outside, tap on the card, keys/pad focus).
+  411 of 413 en-US and 418 of 420 pt-BR, the two failures being the pre-existing TASK-194 Centring spring checks (394/396
+  and 401/403 on the branch before this change); nav-test 265/265; launcher `cargo test --workspace` 714 passed, 9 ignored,
+  one failure in the 1.2.x data migration (`flow_audit::a_1_2_x_install_moves_into_games_gt4_at_the_first_start`), which does
+  not touch the UI. The same `elementFromPoint` assertions were run over every page with an "i" (42 cards: General 5,
+  Graphics 17, Controls 9, Wheel 8, Achievements 3) and at 1366x768, 2400x1080, 1080x2400 and 420x900, and the screenshots
+  were inspected: no card is covered and none leaves the window. A dialog still paints above a card (z-index 30 against the
+  layer's 20) and opening one closes the card through the pointerdown path. Evidence: `build/evidence/t199/`.
+- **Not done:** no release and no build (the owner asked for none); the Android branch still has to take the UI commit.
+
+## TASK-194: force feedback like PCSX2, the Centring spring row, and the rc15 test build (owner, 2026-11-06)
+
+On `task/194-rc15-build` (from `release/1.3.0-rc15` at a4acb3bd, which already has TASK-186, 188, 189, 192 and 193). The
+owner drives GT4 with a Logitech G27 and says PCSX2 does not pull the wheel to the centre in a race. The reference's
+behaviour came from a prose summary only (`scratchpad/dfp-pcsx2-oracle.summary.txt`, written by a PCSX2-tainted research
+agent); no PCSX2 source was opened by this task and no GPL code was copied.
+
+- **No default spring.** The DFP "default spring on" command (`F4`) is accepted and ignored, as PCSX2 ignores it: no default
+  centring spring is ever decoded or played. `F5` and "set default spring" stay harmless. A USB reset calls the decoder's
+  `reset()`, which now recomputes an empty force set, so a reset in the middle of a session cannot bring a spring back.
+  `DfpForces` lost its `autocenter`/`autocenter_strength` fields; the census line prints the forces that exist.
+- **A spring stop stops the spring.** `EffectPlan` is now an array of `PlannedEffect { active, params }`. With
+  `[ffb] centering_spring = "game"`, a spring stop (`23 0B`) makes the spring inactive and `DfpHapticPlayer` calls the new
+  `HapticSink::stop(kind)` (`SDL_StopHapticEffect`) instead of sending a zero-saturation spring. The decoder keeps each slot's
+  effect type and a download order, so a spring downloaded on another slot replaces the old parameters (one host spring, as
+  in PCSX2) instead of the first active slot's values staying on the wheel. Effects are now created on their first use:
+  constant always while focused, spring/damper/friction only when the game asks for one.
+- **Per-side friction.** `DfpForces` carries `friction_left`/`friction_right`; `21 0E 80 FF 20` is 0.5 left, 1.0 right and a
+  0.125 clip, instead of the max of the two on both sides.
+- **Damper floor 0.** `FfbConfig::damper` defaults to 0 (PCSX2 applies no damper and GT4 sends none in a race), the shipped
+  G27 preset sets `damper = 0.0`, and there is no damper effect at all when the game sends none and the floor is 0.
+  `centering_spring` stays `off` by default.
+- **Launcher row.** Settings > Wheel > Force feedback > *Centring spring*: Off (default) or Follow the game, with an info
+  tooltip, in en-US and pt-BR. `gt4l-core/src/wheel.rs` learned `ffb.centering_spring` (`"off"`/`"game"`, plus a 1.2.x amount
+  or boolean and the British spelling), writes it as a token and keeps the round trip; `set_wheel_setting` accepts
+  `"off"`/`"game"` and a boolean. The damping row starts at 0%. The family template and the mock carry 0 too.
+- **Fixtures.** `native_usb_dfp`: GT4's exact bytes (boot, the menu spring `21 0B 7F 7F 77 00 80` and its `23 0B` stop,
+  friction, the racing variable force), `F4`/`F5`/`0E` changing nothing, a second slot's spring replacing the first, one stop
+  per slot, and a USB reset in the middle of a session (no spring after it, and `F4` again changes nothing). `native_wheel`:
+  the plan (no default spring, a stop is an inactive effect, per-side friction, the floor at 0) and the player (created on
+  first use, a spring stop calls `stop spring`, the same spring again is one run with no update). Launcher tests: the key's
+  parse, both spellings, the 1.2.x amount, the refusals, the round trip and `set_wheel_setting` in both forms.
+- **Build (slice412, plain, no PGO).** Both games from `build/412-v200` and `build/412-spec2` with the slice407 EE libraries
+  and the slice409 USB capsule: pins `docs/inputs/slice412-pcsx2.json` (`gt4vulkan.exe` `c0753942...`, 90,207,232 bytes) and
+  `slice412-spec2.json` (`gt4vulkan-spec2.exe` `99d83d63...`, 97,189,888 bytes); distribution
+  `private/slice412-dist-130-rc15d` (19 files). Launchers labelled rc15 (installer build `7c39a614...` 19,366,400 bytes,
+  portable `938470a9...` 19,378,176 bytes); installer `GT4Recomp-Setup-1.3.0-rc15.exe` (`13d4067e...`, 48,232,221 bytes) and
+  portable zip `GT4Recomp-1.3.0-rc15-portable.zip` (`9aec9196...`, 75,732,931 bytes) in `private/release-130-rc15d-out` with
+  `SHA256SUMS`. Contents checked against their sources: 24 of 24 installer payload files and 24 of 24 zip files equal by
+  sha256 (the WebView2 bootstrapper included).
+- **Tests.** CTest 318 of 319 on each game (`hw_replace_q07_pcsx2_dumps` skipped, as in rc15; 696.9 s and 577.9 s); Python
+  804 (57 skipped); launcher `cargo test --workspace` 778 passed (9 ignored); focus checks 427/427 en-US and 434/434 pt-BR;
+  nav-test 293/293; locale keys 917 in both. No gates6: the change touches no physics, no game logic and no rendering. Smoke
+  boot, headless, both games to their title screen (`build/evidence/smoke/`): v2.00 at frame 1800 (640x448, 21,405
+  primitives, 55k-64k colours) and Spec II at frame 1800 with its own save card (`private/coregs2-bench/cards/`), 218,626
+  primitives, the GT4 Spec II title with the Arcade / Gran Turismo menu.
+- **Not done:** the GitHub draft is the orchestrator's step; PGO only on the owner's word (the brief asked for a plain build).
+
+## TASK-193: an option row changes only through its arrows (owner report from his phone, 2026-11-06)
+
+On `task/193-option-arrows` (from `release/1.3.0-rc15` at eeefb1b9). The owner tapped the left arrow of an option row
+(`< value >`) on the Android launcher, which shares this UI, and the row moved forward: the whole control was one hit box, so a
+tap that landed next to the small arrow stepped forward. His words: "tira essa hitbox da linha e coloca só da seta pra
+esquerda e da direita".
+
+- **Only the arrows change the value with a pointer.** The control's own click handler no longer steps on a pointer click; the
+  left arrow steps back and the right arrow forward, as they already did. A keyboard, pad or assistive click still steps
+  forward: `GT4.input.stepsFromActivation(detail)` (`js/input-rules.js`) tells a click with no click count (`detail` 0, which is
+  what `nav.js` `activate()` and assistive technology produce) from a mouse, finger or pen click (count 1 and up). Left/Right on
+  a focused row, A/Enter and the row focus are unchanged.
+- **Bigger invisible hit areas, same look.** Each arrow keeps its drawn 24 x 24 px box (the hover ring is now drawn on a
+  pseudo-element at the same 24 px size), and the hit area around it grew: **32 x 32 px with a mouse**, **44 x 44 px with a
+  finger** (`--selector-arrow-hit` in `css/app.css`, `44px` in the `pointer: coarse` block). Negative margins take the padding
+  back, so the glyph, the value and the row layout do not move; the deeper box paints above the value's edge, and it never
+  reaches the middle third of the value (checked). The touch rule that padded the arrow with `inset: -12px` is gone.
+- **Label wrap (the TASK-189 nit).** `.row .k > span:first-child` now states `overflow-wrap: normal` and `hyphens: manual`, and
+  the label never gets a `min-width: 0` box: a word is never split, the control gives way instead (`.wh-panel .row .ctl` may
+  shrink, the value ends with an ellipsis). A mid-word break could not be reproduced on this checkout before the change
+  (measured at 900, 960, 1024, 1200 and 1366 px, both languages, the Wheel page with the steering, throttle and cross cards):
+  the rule is now explicit and gated.
+- **Tests.** `dev/focus-check.js` has 24 new checks (`optionPointerChecks`, run after the Wheel checks): a click on a row's label
+  or value changes nothing (and writes nothing), the left arrow steps back, the right arrow forward, the arrows are 32 x 32 px
+  with a mouse and 44 x 44 px on touch (the `pointer: coarse` rule is read from the stylesheet), they never reach the middle of
+  the value, the glyph stays centred in the drawn box, Left/Right and A still step, and a toggle row and a Wheel card row follow
+  the same rule. They fail on the previous behaviour (reproduced by temporarily restoring the old handler: 14 failures).
+  `dev/nav-test.js` has 5 new unit cases for `stepsFromActivation`.
+- **Results.** Focus checks **392/392 en-US** and **399/399 pt-BR** (368 and 375 before), nav-test **265/265** (260 before), no
+  JS errors; locale keys unchanged (925 in both). No Rust changed, so no `cargo test`. Real hit-testing in headless Edge:
+  1366x768 mouse (32 x 32: a click 13 px from the glyph centre steps, 22 px does not) and 2400x1080 with touch (44 x 44: 20 px
+  steps, 40 px does not; Chromium's touch adjustment still snaps a tap 26 px out to the arrow). Screenshots at 1366x768 and
+  2400x1080 (Graphics and Wheel, before and after) and the hover ring: `build/evidence/t193/`.
+- **Cherry-pickable.** The UI commit touches only `launcher/crates/gt4l-tauri/ui/` (JS, CSS, dev checks, the dev README) so it
+  applies to the Android branch as it is.
+
+## TASK-188: saves when the install and the save library are on different drives (issue #208, 2026-11-06)
+
+On `task/188-cross-drive-saves` (from `release/1.3.0-rc15` at 110cacad), the fix for the player with the game on `F:` and
+`%APPDATA%` on `C:`: the runtime card `<install>\data\games\<game>\runtime\card.ps2` and the card backups
+`%APPDATA%\GT4Recomp\games\<game>\backups` are on different volumes there, and the launcher moved the card between them with
+`fs::rename`, which Windows refuses (`ERROR_NOT_SAME_DEVICE`, os error 17). Consequences seen in the report: Delete did
+nothing (the park failed before the Recycle Bin call), New save failed with the error text, and the stale card on `F:` was
+harvested again at the next Play, so a save deleted by hand in `%APPDATA%` came back.
+
+- New `gt4l_core::moves`: `move_path`/`move_path_with` keep the atomic rename on one volume (the library's replace guarantees
+  stay) and, across volumes (`ERROR_NOT_SAME_DEVICE` 17, `EXDEV` 18), copy, check every file against its source (size and
+  SHA-256), place the copy through a staging name on the destination's volume, then remove the source. A failed check keeps the
+  source and removes only the half copy; empty folders are kept; a link or special file is refused rather than lost. `MoveOps`
+  injects the rename and the copy, so a test reports another volume on CI's single volume.
+- `delete_active` and `new_save` (gt4l-tauri `saves.rs`) park the card through it (`park_runtime_card`), so the card leaves
+  whatever drive it lives on before the save is removed and the next Play builds a card without it. The pre-1.0 library
+  migration parks the old folders through the same mover (`gt4saves::migration::migrate` takes a `Mover`).
+- Audit: 51 `fs::rename` sites in `launcher/crates` (45 in product code) — every one either stays inside one folder (temporary
+  file to its target, `Active` to `Save NN`, staging to `prepared`, a `gs` version folder, the portable update's own folders)
+  or already has its own cross-volume path (`relocate`, `games_layout`, the installer's swap). Only the three sites above can
+  cross volumes in a supported layout (installer, portable, custom data folder, chosen textures folder, OneDrive).
+- Tests: 8 unit tests on the helper, 3 new flow tests (delete, New save, harvest with the card and the library under different
+  roots and a rename that reports another volume), a migration test for the park mover. Launcher `cargo test --workspace` 769
+  passed (9 ignored); focus checks 358/358 en-US and 365/365 pt-BR; nav-test 260/260; locale keys 925 in both.
+- Launchers labelled rc15 (installer build `7cc5df06...` 19,383,808 bytes, portable `220bbeee...` 19,310,592 bytes); installer
+  `GT4Recomp-Setup-1.3.0-rc15.exe` (`ac46f2cd...`, 48,235,834 bytes) and portable zip `GT4Recomp-1.3.0-rc15-portable.zip`
+  (`5c2f9140...`, 75,712,838 bytes) in `private/release-130-rc15c-out` with `SHA256SUMS`; the games are the unchanged slice411
+  distribution (`private/slice411-dist-130-rc15b`, `gt4.exe` `f0fc8970...`, `gt4-spec2.exe` `64a6dcb0...`). Contents checked
+  against their sources: 48 of 48 files equal by sha256 (24 installer payload files, 24 zip files, plus `PORTABLE.txt`), 20 of
+  20 game files present. Draft only; no publish.
+
+## TASK-189: the Wheel page after the owner's G27 test (2026-11-06)
+
+On `task/189-wheel-page-polish` (from `release/1.3.0-rc15` at 110cacad). The owner tested the rc15 draft with his Logitech G27:
+the wheel drawing and the buttons are right and stay untouched; the rest of the page follows his list.
+
+- **One action to map.** A click on a control of the drawing (or its Map button, or A on the pad) opens a small capture popup
+  named for the control, which waits for the button, the axis or the pedal, offers Clear in the same popup, and closes on Esc,
+  B or Cancel. A click on the empty drawing only selects. The two-click "click, then Atribuir" flow is gone.
+- **No guessed mapping.** A wheel the launcher has no preset for starts with every control unassigned (`WheelConfig::unassigned`
+  on a missing or refused file and on reset; `wheel_identity::template("generic")` no longer pre-fills axis 0 and the D-pad).
+  The game's own file-format fallback (`WheelConfig::default`, `native/wheel.cpp`) is untouched.
+- **The shipped G27 preset** (`crates/gt4l-core/assets/wheel-presets/logitech-g27.toml`, the owner's own mapping, listed by USB
+  IDs in `wheel_identity::BUILTIN_PRESETS` for `046D:C29B`) applies by itself when a G27 is detected and there is no `wheel.toml`
+  yet, both at the page and at Play, and the page says which preset was applied. Another wheel gets one by adding a table entry.
+- **The "Your wheel" card is gone**; the 900-degree advice is the Rotation row's tooltip and the badge reads "Connected"
+  without the USB ID. What remains is compact and conditional: the wheel the game uses when several are connected, and the mode
+  warnings.
+- **The force feedback card is tidy** (one compact result line under Test force; the "in the last game" row only when the game
+  reported it), checked at 1366x768 and 1920x1080 (`build/evidence/t189/`).
+- **No on/off switch.** `prepare_play` calls `wheel_page::prepare_for_play`: the virtual DFP is in the game exactly when the wheel
+  status lists a wheel and out when none is; the file is written and the decision logged. An SDL3 status without a device list
+  keeps the stored value. The `[wheel] enabled` stored by a 1.3.0-rc15 file is no longer a player setting (derived at Play).
+
+Tests: `cargo test --workspace` green except `flow_audit::a_1_2_x_install_moves_into_games_gt4_at_the_first_start`, which fails
+only while a game process runs on the machine (`gt4vulkan.exe` was open; the log line is "large data: not moved now (Gran
+Turismo 4 is running)") and is unrelated. Focus checks en-US 368/368 and pt-BR 375/375, nav-test 260/260, locale keys 913 in
+both. Owner test of the next rc15 build pending.
+
+## TASK-192: the G27's slow pull to the centre is GT4's own spring, now off by default (2026-11-06)
+
+On `task/192-ffb-centering` (from `release/1.3.0-rc15` at 3df155c4), from the owner's rc15 report ("the steering is heavy and
+not natural; from the moment the game opens, the wheel keeps slowly coming back to the centre, all the time"):
+
+- **Measured first**, headless on the rc15 build with the virtual wheel (`GT4_DFP=1 GT4_DFP_TRACE=1`), through the menus and
+  the bench drives `licenca-b1` (v2.00 licence test) and `el-capitan` (Spec II time trial), plus a new headless steering sweep
+  (`GT4_DFP_TEST_STEER=60`) because GT4's racing force is a function of the wheel angle:
+  - boot: `F3`, `F4` twice, `F5` (the DFP default spring goes off and stays off), `F8 03`;
+  - menus: a high-resolution spring, type `0B`, slot 1 or 2: k = 7 (7/15 = 0.47) both sides, clip 0x80 (0.5), centred, no
+    dead band; stopped with `23 0B` before the drive;
+  - drive: no spring and no damper; friction on slot 1 (`0E`, coefficient 0x80, clip 0x20 = 0.125); the variable force (`08`)
+    on slot 0 about 100 times a second, its level following the wheel angle (mean 0x2D left, 0x80 at the centre, 0xCA right).
+- **Cause:** GT4's own centring spring, played as it was decoded. The decoder and the planner were right in kind (the
+  coefficients, clip and centre match the game's bytes); the DFP default spring was already off. In a drive there is no spring
+  at all: the aligning force is the game's tyre feedback and stays.
+- **Fix:** `[ffb] centering_spring = "off" | "game"` in `wheel.toml`, default **off**: `off` plays neither the game's spring
+  effects nor the DFP default spring, and nothing else changes (racing force, damper, friction, GT4's Strong/Weak scaling).
+  1.2.x files keep loading (an amount or a boolean: nonzero = `game`; the "centring" spelling parses too).
+- **Diagnosis for the next report:** a `[dfp] census` of the session's force commands with each type's count and latest bytes
+  and the last decoded force set, at the end of every session in `game.log` without the trace switch; the `[wheel] force
+  feedback summary` line ends with `centering spring off|game`; `dfp-forces.csv` records the steering the game last saw.
+- **Tests:** `native_usb_dfp` feeds GT4's exact bytes and checks the decoded spring, its stop, the friction and the racing
+  force; `native_wheel` checks the plan with the setting off and on, the key's tokens, spellings, 1.2.x amount, refusals, the
+  round trip and the summary line. CTest 318 of 319 on the v2.00 build (hw_replace_q07_pcsx2_dumps skipped, as in rc15);
+  Python 804 (57 skipped).
+- **Launcher row (follow-up):** Settings > Wheel > Force feedback > Centring spring (Off / Game). `gt4l-core`'s `wheel.rs`
+  refuses unknown `[ffb]` keys today, so it must learn `centering_spring` before users can set it from the UI.
+- The damper floor in the `wheel.toml` of the owner's logged session was 15% (his launcher screen at 11:46 shows Amortecimento
+  15%), which is why the pull felt slow and the steering heavy; his 0% test came after that log.
+
+## TASK-186: the Performance Mode becomes individual effect toggles on PC (2026-11-06)
+
+On `task/186-effect-toggles-pc` (from `release/1.3.0-rc15` at bdc68efd), the split TASK-180 test5 made for Android, with the
+owner's correction of the same day (the two GSdx settings the old preset also wrote are rows again, and the preset's third
+CoreGS item is a row too so that the whole bundle stays reachable):
+
+- The `performance_mode` row is gone. Graphics shows `effect_flares` (both renderers: our game code answers GT4's 64 x 8 flare
+  visibility table as zeros, so neither the night lights nor the sun is drawn and the processor never waits for the table; the
+  GSdx path through `GT4_GS_HIDE_FLARES=1` with `GT4_GS_READBACK_LOCAL=1`, CoreGS 2.0 through `GT4_CORE2_PERF_FLARES=1`),
+  `effect_road_sheen` (CoreGS 2.0 only, `GT4_CORE2_PERF_ROAD_SHEEN=1`) and `effect_targets` (CoreGS 2.0: Full resolution, the
+  default, or 1x, the preset's small-effect target choice, `GT4_CORE2_EFFECTS_1X`). No effect toggle writes the readback
+  mode.
+- `blending` ("Blending accuracy", High or Minimum, written to `accurate_blending_unit`) and `hw_download_mode` ("Readbacks",
+  Accurate by default) are GSdx player rows again, each shown only under GSdx. The table keeps the five values of the row
+  before TASK-091, but the launcher offers only Accurate and No readbacks, the two the gt4-gs 1.2.1 it runs accepts
+  (`gs_table::GT4GS_HW_DOWNLOAD_MODES`); a stored 1, 3 or 4 becomes Accurate with a log line.
+- Settings schema 8 to 9: a stored `performance_mode = "no-readbacks"` becomes every effect off, small effects 1x, Minimum
+  blending and Accurate readbacks. A schema 5 file's non-accurate `hw_download_mode` (folded into Performance Mode by schema
+  6) migrates the same way.
+- `game.ini` carries `hw_effect_flares`, `hw_effect_road_sheen` and `hw_effect_targets` for a direct CoreGS 2.0 start. The
+  Readbacks row offers only what the installed gt4-gs accepts (see above), so no choice of it does nothing on Windows.
+- The same correction is commit `0ee1a707` on `task/180-android-emulator` (schema 10 there, launcher and game.ini parts).
+
+Games slice411, plain (no PGO, no ThinLTO), the slice407 EE libraries and the slice409 USB capsule, pins
+`docs/inputs/slice411-pcsx2.json` (exe `f0fc8970...`) and `slice411-spec2.json` (`64a6dcb0...`, Spec II), distribution
+`private/slice411-dist-130-rc15b`. Launchers labelled rc15 (installer `b414318c...` 19,384,320 bytes, portable `44f919c9...`
+19,293,696 bytes); installer `GT4Recomp-Setup-1.3.0-rc15.exe` `145808d4...` and portable zip `GT4Recomp-1.3.0-rc15-portable.zip`
+`8fc51251...` in `private/release-130-rc15b-out` (contents checked against their sources: 24 of 24 zip files and every
+installer payload file equal by sha256, plus the WebView2 bootstrapper). CTest 318 of 319 on each game (q07 skipped); Python
+804 (57 skipped in the CTest entry, 39 with the build env); launcher `cargo test --workspace` 757 passed (9 ignored). Gates
+against the rc14 PGO builds (`gates6.sh`, wrong=0): the three Spec II laps, the v2.00 night race (10/10 frames, state
+identical), the Arcade path (14/14) and Spec II at 6x (12/12), VU1 236,448 / 355,388 samples and MTVU 8,032 frames with 0
+differences. Effect gates on the same exes: every effect on (explicit 0) identical to the rc15 default (frames 10/10 and 18/18,
+state identical); every item off (three rows) identical to `GT4_CORE2_PERFORMANCE=1` (10/10 frames, state identical); each row
+alone changes only its own effect (flare off: 511 and 483 words of the 512-word flare table; sheen off: 0 words; small effects
+1x: 42 words in the table) with the race clock identical in every pair. The new CoreGS 2.0 fixture `hw_core2_effect_toggles`
+and the GSdx stream fixture cover the renderer and game-side answers.
+
+## 1.3.0-rc15 test build as a GitHub draft (2026-11-05, morning)
+
+Integrated on `release/1.3.0-rc15` (merge commits, in order): `origin/main` (PR #205, the native DFP wheel of WaimateWihongi,
+and README), TASK-170b and TASK-170c (shader prepare retry, two-crash quarantine), TASK-174 and TASK-174b (presentation off the
+GS thread on one-queue GPUs, the launcher option, a richer `system.txt`), TASK-175 (performance HUD Off / FPS only / Full),
+TASK-179 (Vulkan correctness, rotation-safe present), TASK-168b (palette segments off by default; tone-run early drop and one
+CLUT walk on), TASK-178 at c73b3be8 (K=0, counters) and TASK-181 (the launcher Wheel page and the DFP fixes, USB capsule
+slice409). Not in it: TASK-180 (Android). Conflicts resolved by keeping every feature (`log_bundle.rs`, `launch.rs`,
+`standalone.cpp`, `hw_gs_backend.cpp`, the writeback handles, `core2_gpu.cpp/.hpp`, the vertex shader builds and the CTest
+lists); TASK-179's point-quad vertex stage now also carries TASK-168's palette row. The three pt-BR texts of TASK-174b's option
+were mojibake and are repaired.
+
+Games slice410, plain (no PGO, no ThinLTO), the slice407 EE libraries plus the USB capsule (pins `docs/inputs/slice410-*.json`,
+exe `7060f8bf...` v2.00, `a4d84180...` Spec II; distribution `private/slice410-dist-130-rc15`). Gates against the rc14 PGO
+builds (`gates6.sh`, wrong=0): race clock, simulation state and every compared frame identical on three Spec II laps (24, 35,
+35 frames), the v2.00 night race (10/10) and Arcade path (14/14) at 3x and Spec II at 6x (12/12); VU1 236,448 and 355,388
+samples and MTVU 8,032 frames with 0 differences. CTest 318/318 on both games (q07 skipped), Python 802 (57 skipped), launcher
+`cargo test` 750 passed (9 ignored), focus checks 357/357 and 364/364, nav-test 260/260, locale keys 909 in both.
+Launchers labelled rc15 (`private/slice410-launchers-rc15`), installer `20b438e0...` and portable zip `8534510f...`
+(`private/release-130-rc15-out`; contents equal to their sources). Uploaded as the GitHub **draft** `v1.3.0-rc15` (not
+published) for the owner's G27 test; a pre-release and PGO only on his word.
+
 ## 1.3.0-rc14: closing as a pre-release (2026-11-04, afternoon)
 
 On top of the slice407 test build: the full trigger range on by default with a fixed-width meter (TASK-161), the shader

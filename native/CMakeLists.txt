@@ -56,9 +56,11 @@ if(GT4_PERF_RUNTIME_SOURCE)
     set(GT4_PERF_ASYNC_PORT OFF)
     set(GT4_PERF_PACING_PORT OFF)
     set(GT4_GS_STREAM_PORT OFF)
-    # slice200-port is the slice191 adapter with a --portable-check entry point (main.cpp only).
+    # slice200-port is the slice191 adapter with a --portable-check entry point (main.cpp only). slice425-port is the same
+    # entry point derived by prepare_external_vulkan.py --installed-game (the hand-edited slice200 text is lost).
     if((PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice191-gs-stream-port" OR
-        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice200-port") AND
+        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice200-port" OR
+        PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice425-port") AND
        SHADERS STREQUAL "${GT4_PRIVATE_BASE}/private/slice153-pacing-shaders")
         # TASK-035 (slice191): the slice153 pacing port with the GS stream seam in gs.cpp
         # (prepare_external_vulkan.py --gs-stream-hooks); needs the slice191 runtime capsule.
@@ -271,6 +273,26 @@ if(GT4_SPU2_RUNTIME_SOURCE)
         INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop;${CMAKE_CURRENT_SOURCE_DIR}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spu2_capsule}/spu2.cpp")
 endif()
+# Issues #247, #264, #290: IOP library capsule (scripts/prepare_iop_libs_runtime.py). Replaces the donor iop/libs.cpp with the
+# derived source whose cancelled alarms are erased, so the game's USB driver no longer slows the game down with a wheel; the
+# manifest pins the derived file's SHA-256.
+set(GT4_IOP_LIBS_RUNTIME_SOURCE "" CACHE PATH "Verified IOP library capsule: derived iop/libs.cpp and runtime.json")
+if(GT4_IOP_LIBS_RUNTIME_SOURCE)
+    get_filename_component(iop_libs_capsule "${GT4_IOP_LIBS_RUNTIME_SOURCE}" ABSOLUTE)
+    if(NOT EXISTS "${iop_libs_capsule}/libs.cpp" OR NOT EXISTS "${iop_libs_capsule}/runtime.json")
+        message(FATAL_ERROR "The IOP library capsule needs libs.cpp and runtime.json")
+    endif()
+    file(READ "${iop_libs_capsule}/runtime.json" iop_libs_manifest)
+    string(JSON iop_libs_expected GET "${iop_libs_manifest}" libs_sha256)
+    file(SHA256 "${iop_libs_capsule}/libs.cpp" iop_libs_actual)
+    if(NOT iop_libs_actual STREQUAL iop_libs_expected)
+        message(FATAL_ERROR "IOP libs.cpp differs from its runtime.json pin")
+    endif()
+    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/iop/libs\\.cpp$")
+    list(APPEND RUNTIME_FILES "${iop_libs_capsule}/libs.cpp")
+    set_source_files_properties("${iop_libs_capsule}/libs.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${iop_libs_capsule}/libs.cpp")
+endif()
 # TASK-018 (native DFP wheel): USB capsule (scripts/prepare_usb_runtime.py). Replaces the donor iop/hw.cpp with the
 # derived source whose OHCI registers reach native/usb_ohci.cpp (the virtual Driving Force Pro of native/usb_dfp.cpp); the
 # manifest pins the derived file's SHA-256. Without a wheel in DFP mode the derived file answers as the donor stub.
@@ -286,7 +308,7 @@ if(GT4_USB_RUNTIME_SOURCE)
     if(NOT usb_actual STREQUAL usb_expected)
         message(FATAL_ERROR "USB hw.cpp differs from its runtime.json pin")
     endif()
-    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/iop/hw\.cpp$")
+    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/iop/hw\\.cpp$")
     list(APPEND RUNTIME_FILES "${usb_capsule}/hw.cpp")
     set_source_files_properties("${usb_capsule}/hw.cpp" PROPERTIES
         INCLUDE_DIRECTORIES "${DONOR}/runtime/src/iop;${CMAKE_CURRENT_SOURCE_DIR}")
@@ -709,7 +731,15 @@ if(GT4_PERF_RUNTIME_SOURCE)
        NOT perf_donor_head STREQUAL "1b4808793a12c45125262fd2d5f50a9ec9f7c020" OR perf_donor_dirty)
         message(FATAL_ERROR "Performance donor requires pinned clean checkout")
     endif()
+    set(perf_capsule_manifest "${perf_manifest}")
     foreach(directory IN ITEMS PORT SHADERS)
+        # The slice425 adapter has its own pin; the runtime capsule manifests name the slice200 one.
+        set(perf_manifest "${perf_capsule_manifest}")
+        if(directory STREQUAL "PORT" AND PORT STREQUAL "${GT4_PRIVATE_BASE}/private/slice425-port")
+            set(perf_port_pin "${GT4_ROOT}/docs/inputs/slice425-port.json")
+            file(READ "${perf_port_pin}" perf_manifest)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${perf_port_pin}")
+        endif()
         string(JSON perf_input_count LENGTH "${perf_manifest}" inputs "${directory}")
         math(EXPR perf_input_last "${perf_input_count} - 1")
         set(expected_input_files)
@@ -730,6 +760,7 @@ if(GT4_PERF_RUNTIME_SOURCE)
             message(FATAL_ERROR "Unexpected file in performance ${directory} capsule")
         endif()
     endforeach()
+    set(perf_manifest "${perf_capsule_manifest}")
     file(GLOB perf_files CONFIGURE_DEPENDS RELATIVE "${perf_source}" "${perf_source}/*")
     list(SORT perf_files)
     set(perf_sources system.cpp vif.cpp vu_micro.cpp)
@@ -904,7 +935,7 @@ target_include_directories(gt4_sdl3 INTERFACE "${GT4_SDL3_ROOT}/devel/SDL3-3.4.1
 target_link_libraries(gt4_sdl3 INTERFACE "${GT4_SDL3_ROOT}/${GT4_SDL3_IMPORT_LIB}")
 add_library(gt4_pad_mapping STATIC pad_mapping.cpp pad_choice.cpp input_recording.cpp)
 target_compile_options(gt4_pad_mapping PRIVATE /W4)
-add_library(native_host_io STATIC host_io.cpp frame_clock.cpp controls.cpp wheel.cpp)
+add_library(native_host_io STATIC host_io.cpp frame_clock.cpp controls.cpp wheel.cpp dfp_haptics.cpp)
 target_link_libraries(native_host_io PUBLIC gt4_pad_mapping gt4_usb)
 if(GT4_PERF_RUNTIME_SOURCE)
     target_compile_definitions(native_host_io PRIVATE GT4_PERF_PROBE)
@@ -1049,7 +1080,8 @@ target_link_libraries(host_io_fixture PRIVATE native_host_io)
 add_custom_command(TARGET host_io_fixture POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GT4_SDL3_ROOT}/${GT4_SDL3_RUNTIME_DLL}" "$<TARGET_FILE_DIR:host_io_fixture>/SDL3.dll")
 target_compile_options(host_io_fixture PRIVATE /W4)
-# Racing wheel bridge (native/wheel.hpp): config parse, source refs, steering and pedal curves, device mapping.
+# Racing wheel (native/wheel.hpp, native/dfp_haptics.hpp): wheel.toml, pedals, the DFP input, the force effect lifecycle on
+# a fake haptic sink and the haptics thread, WheelInput on an SDL3 virtual wheel.
 add_executable(wheel_fixture wheel_fixture.cpp)
 target_link_libraries(wheel_fixture PRIVATE native_host_io)
 add_custom_command(TARGET wheel_fixture POST_BUILD

@@ -39,6 +39,9 @@ struct DrawBatch {
     // IN-409: memoryTexture holds CLUT indices; their colours are row `paletteRow` of image `palettes` (-1: none).
     ImageId palettes = kNoImage;
     std::int32_t paletteRow = -1;
+    // TASK-168: every row of `palettes` the vertices name (GpuVertex::paletteRow - 1) when the batch has several palette
+    // segments, so the draw is ordered after their writes and before any rewrite of them; nullptr: `paletteRow` alone.
+    const std::vector<std::int32_t> *segmentPaletteRows = nullptr;
     // IN-428: the mip parameters of memoryTexture (0: level 0 only), packed as hw_pixel_uber.frag g_mip describes.
     std::uint32_t mipInfo = 0;
     bool forceLinear = false;  // IN-433: bilinear where the game asks for nearest (push word bit 31)
@@ -91,6 +94,10 @@ struct Core2GpuStats {
     std::uint64_t specCompileNs = 0;       // time spent compiling them
     std::uint64_t specCompileMaxNs = 0;
     std::uint64_t specFailures = 0;
+    // TASK-204: variants a play session recorded in variants.bin instead of compiling (the next prepare compiles them),
+    // and the triangle batches drawn with the uber pipeline because of them.
+    std::uint64_t specDeferred = 0;
+    std::uint64_t specDeferredBatches = 0;
     std::uint64_t submissions = 0;
     std::uint64_t waits = 0;
     std::uint64_t atlasUploads = 0;
@@ -117,6 +124,16 @@ struct Core2GpuStats {
     std::uint64_t renderPasses = 0;      // B4: render pass begins (one after every compute or transfer break)
     std::uint64_t drawFlushes = 0;       // IN-420: groups of deferred draw batches recorded in one render pass
     std::uint64_t midFrameSubmissions = 0;  // IN-410: submissions after a number of draw batches
+    std::uint64_t points = 0;      // TASK-179: point primitives drawn
+    std::uint64_t pointQuads = 0;  // TASK-179: of those, drawn as two triangles (no largePoints)
+    // TASK-178 (GT4_CORE2_SUBMIT_AFTER_WAIT): the first mid-frame submission after a waited one, sent after K batches.
+    std::uint64_t afterWaitSubmissions = 0;
+    // TASK-178 diagnostics: waited submissions (each drains the whole queue), and what follows them until the next submission.
+    std::uint64_t drains = 0;
+    std::uint64_t drainIdleNs = 0;    // GPU idle (timestamps): the drained work's last command to the next submission's first
+    std::uint64_t drainIdles = 0;     // drains measured that way
+    std::uint64_t drainGapCpuNs = 0;  // CPU: the end of the fence wait to the next vkQueueSubmit
+    std::uint64_t drainGaps = 0;
 };
 
 // IN-408: a CLUT load (07.4) whose source is a drawn 32-bit colour target, done on the GPU.
@@ -147,19 +164,26 @@ public:
     bool Ready() const;
     // IN-507: compiles what the shader cache (GT4_HW_SHADER_CACHE) lacks. Returns at once when it is ready for these shaders,
     // this card and this driver, without calling `progress`; otherwise `progress` gets (done, total), starting at 0. False
-    // when there is no cache to prepare.
+    // when there is no cache to prepare. TASK-204: `recorded` receives how many of the compiled variants came from the list
+    // the sessions recorded (variants.bin), 0 when the caller does not ask. TASK-206: the list is expanded over the
+    // renderer's scale (GT4_HW_SCALE, the session's scale) and `added` receives how many keys that expansion added beyond
+    // the 1x shapes (0 at 1x).
     using ShaderProgress = std::function<void(std::size_t done, std::size_t total)>;
-    bool PrepareShaders(const ShaderProgress &progress, std::string &error);
+    bool PrepareShaders(const ShaderProgress &progress, std::string &error, std::size_t *recorded = nullptr,
+                        std::size_t *added = nullptr);
     // TASK-170: what the compile guard read at the start (variants quarantined on this card and driver after a run died
     // inside their compile; prepares one variant at a time after a parallel prepare died).
     struct ShaderGuardState {
       std::size_t quarantined = 0;
+      std::size_t suspects = 0;  // TASK-170c: keys that ended one run; compiled again, quarantined at a second end
       bool serial = false;
     };
     ShaderGuardState ShaderGuard() const;
     // IN-431: true on an integrated GPU (its images live in system memory shared with the game); the image budgets
     // are smaller there.
     bool Integrated() const;
+    // TASK-186: the road sheen effect is off (GT4_CORE2_PERF_ROAD_SHEEN=1), for the [core2] effects log line.
+    bool RoadSheenSkipped() const;
     std::uint32_t Scale() const;
     std::uint32_t MaxNativeSide() const;  // the largest native side an image can have at this scale
 
@@ -278,6 +302,9 @@ public:
                    std::string &error);
 
     bool Submit(bool wait, std::string &error);
+    // TASK-178: batches per mid-frame submission, and after a waited submission (0: the rule is off).
+    std::uint32_t SubmitEvery() const;
+    std::uint32_t SubmitAfterWait() const;
     const Core2GpuStats &Stats() const;
     // Diagnostics: cumulative full barriers as " label[/kind]=count" (the command that needed one and its hazard).
     std::string BarrierReport() const;

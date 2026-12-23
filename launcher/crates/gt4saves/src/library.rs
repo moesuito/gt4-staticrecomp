@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! <saves>/Active/<game save>      the active game save (the one the next Play uses)
+//! <saves>/Active/.replaced/       copies the harvest moved aside when it replaced the active save (the newest 10)
 //! <saves>/Save NN/<game save>     inactive game saves, one slot per folder (ids only grow)
 //! <saves>/.backup/                copies of the active save before a harvest replaces it (the newest 10)
 //! <replays>/<replay>              every replay the library keeps
@@ -34,10 +35,12 @@ pub enum LibraryError {
     Folder(FolderError),
     /// The named item does not exist in the library.
     NotFound(String),
-    /// The item is not something this library stores (for example another game's save).
-    NotGtSave(String),
-    /// A card with no Gran Turismo 4 save or replay on it; `found` lists the names it holds.
-    NoGtSave { found: Vec<String> },
+    /// The item is not something this library stores (for example another game's save). `game` is the display name of
+    /// the game the library belongs to.
+    NotGtSave { name: String, game: &'static str },
+    /// A card with no save or replay of the library's game on it; `found` lists the names it holds and `game` is the
+    /// display name of the game the library belongs to.
+    NoGtSave { found: Vec<String>, game: &'static str },
     /// A display name that cannot be used (empty after cleaning).
     Name(String),
 }
@@ -67,9 +70,9 @@ impl fmt::Display for LibraryError {
             LibraryError::Card(error) => write!(f, "{error}"),
             LibraryError::Folder(error) => write!(f, "{error}"),
             LibraryError::NotFound(name) => write!(f, "not in the library: {name}"),
-            LibraryError::NotGtSave(name) => write!(f, "not a Gran Turismo 4 save: {name}"),
-            LibraryError::NoGtSave { found } => {
-                write!(f, "no Gran Turismo 4 save on this card (found: {})", found.join(", "))
+            LibraryError::NotGtSave { name, game } => write!(f, "not a {game} save: {name}"),
+            LibraryError::NoGtSave { found, game } => {
+                write!(f, "no {game} save on this card (found: {})", found.join(", "))
             }
             LibraryError::Name(reason) => write!(f, "{reason}"),
         }
@@ -89,11 +92,18 @@ pub struct Report {
     pub skipped: Vec<String>,
     /// The active game save was replaced; the old copy went to `<saves>/.backup`.
     pub replaced_active: bool,
+    /// An imported save became the active save, so the next Play uses it (issue #224).
+    pub activated: bool,
 }
 
 /// `Save 01`, `Save 02`, ...
 pub fn slot_name(number: u32) -> String {
     format!("Save {number:02}")
+}
+
+/// The slot number of a folder name (`Save 02` is 2), when it carries one (`Save old` is not a slot id).
+fn slot_number(name: &str) -> Option<u32> {
+    name.strip_prefix(SLOT_PREFIX)?.parse().ok()
 }
 
 /// Folder of the active game save inside the saves folder.
@@ -237,7 +247,14 @@ impl Library {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(SLOT_PREFIX))
             .collect();
-        slots.sort();
+        // Slots are numbered, not text: a library of 100 slots or more would otherwise list `Save 100` before `Save 11`.
+        // A folder that is not a slot id sorts after the numbered ones, by name.
+        slots.sort_by(|left, right| match (slot_number(left), slot_number(right)) {
+            (Some(left_number), Some(right_number)) => left_number.cmp(&right_number).then_with(|| left.cmp(right)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => left.cmp(right),
+        });
         Ok(slots)
     }
 
@@ -285,7 +302,7 @@ impl Library {
         let mut highest = 0;
         for entry in fs::read_dir(self.saves_dir())? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if let Some(number) = name.strip_prefix(SLOT_PREFIX).and_then(|n| n.parse::<u32>().ok()) {
+            if let Some(number) = slot_number(&name) {
                 highest = highest.max(number);
             }
         }
@@ -332,7 +349,10 @@ impl Library {
     /// the import fails with [`LibraryError::NoGtSave`].
     pub fn import_items(&self, items: &[Node]) -> Result<Report, LibraryError> {
         if !items.iter().any(|item| self.names.owns(&item.name())) {
-            return Err(LibraryError::NoGtSave { found: items.iter().map(Node::name).collect() });
+            return Err(LibraryError::NoGtSave {
+                found: items.iter().map(Node::name).collect(),
+                game: self.names.game_name,
+            });
         }
         let mut report = Report::default();
         for item in items {
@@ -354,6 +374,30 @@ impl Library {
     /// Imports a PCSX2 folder memory card: each save sub-folder is a raw directory.
     pub fn import_folder_card(&self, folder_card: &Path) -> Result<Report, LibraryError> {
         self.import_items(&items_of_folder_card(folder_card)?)
+    }
+
+    /// After an import: makes the imported save the active save when the library has no active save and no other save
+    /// to choose from. This is issue #224: a player imported a PCSX2 card, pressed Play, and the game asked for a new
+    /// profile, because the imported save had stayed an inactive slot. It also covers a library made by an older
+    /// launcher, where importing the same card again only finds the save it already holds.
+    ///
+    /// A library that already has an active save is never changed, and two or more saves leave the choice to the
+    /// player (Y on the Saves page). A card that brings no game save activates nothing. Sets [`Report::activated`].
+    pub fn activate_first_import(&self, report: &mut Report) -> Result<(), LibraryError> {
+        if report.activated || self.active_save()?.is_some() {
+            return Ok(());
+        }
+        let brought_a_save = report.added.iter().any(|name| name.starts_with(SLOT_PREFIX))
+            || report.unchanged.iter().any(|name| self.names.is_game_save(name));
+        if !brought_a_save {
+            return Ok(());
+        }
+        if let [slot] = self.slots()?.as_slice() {
+            let slot = slot.clone();
+            self.activate_slot(&slot)?;
+            report.activated = true;
+        }
+        Ok(())
     }
 
     /// The folder a save's name file lives in: the active save's folder for the game save, a slot's for `Save NN`.
@@ -511,11 +555,12 @@ impl Library {
                     let copy_dir = backup.join(format!("{name}-{stamp}"));
                     fs::create_dir_all(&copy_dir)?;
                     folder::export_item(&copy_dir, &before)?;
-                    // The oldest copies beyond KEPT_ACTIVE_COPIES go; a copy that cannot be removed now is tried again later.
-                    let _ = self.prune_backups();
                     report.replaced_active = true;
                 }
                 folder::export_item(&self.active_dir(), &item)?;
+                // The oldest copies beyond KEPT_ACTIVE_COPIES go, in `.replaced` too, so prune after the export. A copy
+                // that cannot be removed now is tried again later.
+                let _ = self.prune_backups();
                 report.added.push(name);
             } else if self.names.is_replay(&name) {
                 self.add_item(&item, &mut report)?;
@@ -547,8 +592,8 @@ impl Library {
     /// about 8 MB to `<backups>` and nothing removed them, 74 images in two weeks on the owner's PC). The kinds, by name:
     /// card images `<timestamp>-<card file>.ps2` ([`KEPT_CARD_BACKUPS`]), images taken before a New save or before the active save is deleted
     /// `<timestamp>-before-new-save.ps2`, `<timestamp>-before-delete.ps2` ([`KEPT_NEW_SAVE_BACKUPS`]), and copies of the active save
-    /// `<saves>/.backup/<game save>-<timestamp>` ([`KEPT_ACTIVE_COPIES`]). A name of any other form is never touched.
-    /// Returns how many were deleted.
+    /// `<saves>/.backup/<game save>-<timestamp>` and `<saves>/Active/.replaced/<game save>-<timestamp>` ([`KEPT_ACTIVE_COPIES`]).
+    /// A name of any other form is never touched. Returns how many were deleted.
     pub fn prune_backups(&self) -> Result<usize, LibraryError> {
         let mut deleted = 0;
         let backups = &self.paths.backups;
@@ -560,6 +605,13 @@ impl Library {
         if copies.is_dir() {
             let game_save = self.names.game_save;
             deleted += keep_newest(&copies, KEPT_ACTIVE_COPIES, |name| is_active_copy(name, game_save), |path| fs::remove_dir_all(path))?;
+        }
+        // `folder::export_item` moved the replaced active save here (inside `Active`, unlike `.backup`), and nothing else
+        // visits it: one full copy per harvest stayed forever before this limit.
+        let replaced = self.active_dir().join(folder::REPLACED_FOLDER_NAME);
+        if replaced.is_dir() {
+            let game_save = self.names.game_save;
+            deleted += keep_newest(&replaced, KEPT_ACTIVE_COPIES, |name| is_active_copy(name, game_save), |path| fs::remove_dir_all(path))?;
         }
         Ok(deleted)
     }
