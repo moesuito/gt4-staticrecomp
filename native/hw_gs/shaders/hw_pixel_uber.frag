@@ -611,6 +611,11 @@ void main() {
     // (a write between the two reads lowered the stored depth), the texel is sampled then. The image is never
     // changed by this read, so every pixel is exactly what it was.
     bool texel_deferred = false;
+    // The pixel needs no texel and no interlock (SPEC_EARLY_Z 2). Every early rejection only sets this flag, and ONE discard
+    // below acts on it. With a discard at each test, AMD's Windows compiler (amdvlk64.dll 32.0.21045.29003, RX 6600)
+    // read a null pointer inside vkCreateGraphicsPipelines for some specialised interlock variants and ended the process
+    // (docs/AMD-PIPELINE-CRASH.md). Keep a single exit in front of beginInvocationInterlockARB.
+    bool rejected = false;
     int uvs = 0;
     int uvt = 0;
 #if HWR_EARLY_Z
@@ -641,28 +646,33 @@ void main() {
 #if HWR_EARLY_Z
         if (SPEC_EARLY_Z != 0u && s.ztest != 0u && s.ztst >= HW_DEPTH_GEQUAL) {
             const uint z = hw_clamp_z(frag_z, s.zformat);
-            texel_deferred = !hw_depth_passes(s.ztst, z, imageLoad(hw_depth_peek, pixel).x, s.zformat);
+            const bool fails = !hw_depth_passes(s.ztst, z, imageLoad(hw_depth_peek, pixel).x, s.zformat);
             // IN-492: with GEQUAL or GREATER a stored depth only ever rises while nothing lowers it (Gpu::Draw puts a
             // barrier before such a batch when something may have), so a fragment that fails against an older word
             // also fails against the current one: it writes nothing, and need not wait for the interlock.
-            if (texel_deferred && SPEC_EARLY_Z == 2u) discard;
+            if (SPEC_EARLY_Z == 2u) {
+                rejected = fails;
+            } else {
+                texel_deferred = fails;
+            }
         }
 #endif
-        if (!texel_deferred) colour = textured_colour(uvs, uvt, frag);
+        if (!texel_deferred && !rejected) colour = textured_colour(uvs, uvt, frag);
     }
 #if HWR_EARLY_Z
-    else if (SPEC_EARLY_Z == 2u && s.ztest != 0u && s.ztst >= HW_DEPTH_GEQUAL &&
-             !hw_depth_passes(s.ztst, hw_clamp_z(frag_z, s.zformat), imageLoad(hw_depth_peek, pixel).x, s.zformat)) {
-        discard;  // IN-492
+    else if (SPEC_EARLY_Z == 2u && s.ztest != 0u && s.ztst >= HW_DEPTH_GEQUAL) {  // IN-492
+        rejected = !hw_depth_passes(s.ztst, hw_clamp_z(frag_z, s.zformat), imageLoad(hw_depth_peek, pixel).x, s.zformat);
     }
 #endif
     if (ST_FOG_ON != 0u && !texel_deferred) colour = fogged(colour);
 #if HWR_EARLY_Z
     // IN-498: a fragment the alpha test stops from writing anything (AFAIL KEEP: fences, leaves, cut-out edges) need not
     // wait for the interlock either. Fog does not change alpha, so this is the test hw_process_pixel would make.
-    if (SPEC_EARLY_Z == 2u && !texel_deferred) {
+    // A pixel the depth already rejected stays rejected, whatever this test says of its unsampled colour.
+    if (SPEC_EARLY_Z == 2u) {
         const HwWrite alpha_write = hw_alpha_test_write(s.ate, s.atst, s.afail, int(s.aref), colour.a, s.format);
-        if (!(alpha_write.rgb || alpha_write.alpha || alpha_write.depth)) discard;
+        rejected = rejected || !(alpha_write.rgb || alpha_write.alpha || alpha_write.depth);
+        if (rejected) discard;
     }
 #endif
 
