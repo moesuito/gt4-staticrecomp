@@ -1,5 +1,12 @@
 # Current Status
 
+## TASK-223: the AMD crash while shaders compile (2026-12-23)
+
+On `investigate/amd-pipeline-crash` (from `main` at 9076aad0): the cause of the TASK-170 crashes on an RX 6600 and a fix in
+`hw_pixel_uber.frag` (no `discard` in front of the interlock in the variants where it can never happen). The prepare finishes at the first attempt with nothing
+quarantined, with the same pictures and the same GPU time. Not in a release; no pins changed. Evidence and limits:
+`docs/AMD-PIPELINE-CRASH.md`.
+
 ## 1.3.0-rc18: our own menu over the game (owner, 2026-12-22 and 23)
 
 On `release/1.3.0-rc18` (from rc17): the animated menu drawn by CoreGS 2.0 over the held game, in both games and both languages
