@@ -184,7 +184,8 @@ int main(int argc, char **argv) {
 
   VkSubpassDescription subpass{};
   VkSubpassDependency self{0, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0};
+                           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                           VK_DEPENDENCY_BY_REGION_BIT};
   VkRenderPassCreateInfo passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
   passInfo.subpassCount = 1;
   passInfo.pSubpasses = &subpass;

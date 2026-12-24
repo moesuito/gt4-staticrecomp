@@ -3,7 +3,7 @@
 ## TASK-223: the AMD crash while shaders compile (2026-12-23)
 
 On `investigate/amd-pipeline-crash` (from `main` at 9076aad0): the cause of the TASK-170 crashes on an RX 6600 and a fix in
-`hw_pixel_uber.frag` (one `discard` in front of the interlock instead of several). The prepare finishes at the first attempt with nothing
+`hw_pixel_uber.frag` (no `discard` in front of the interlock in the variants where it can never happen). The prepare finishes at the first attempt with nothing
 quarantined, with the same pictures and the same GPU time. Not in a release; no pins changed. Evidence and limits:
 `docs/AMD-PIPELINE-CRASH.md`.
 

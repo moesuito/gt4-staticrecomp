@@ -611,16 +611,19 @@ void main() {
     // (a write between the two reads lowered the stored depth), the texel is sampled then. The image is never
     // changed by this read, so every pixel is exactly what it was.
     bool texel_deferred = false;
-    // The pixel needs no texel and no interlock (SPEC_EARLY_Z 2). Every early rejection only sets this flag, and ONE discard
-    // below acts on it. With a discard at each test, AMD's Windows compiler (amdvlk64.dll 32.0.21045.29003, RX 6600)
-    // read a null pointer inside vkCreateGraphicsPipelines for some specialised interlock variants and ended the process
-    // (docs/AMD-PIPELINE-CRASH.md). Keep a single exit in front of beginInvocationInterlockARB.
+    // The pixel needs no texel and no interlock (SPEC_EARLY_Z 2): the early rejections set this flag and one discard below acts
+    // on it. AMD's Windows compiler (amdvlk64.dll 32.0.21045.29003, RX 6600) reads a null pointer inside
+    // vkCreateGraphicsPipelines, and ends the process, when its optimiser proves that a discard in front of
+    // beginInvocationInterlockARB can never happen (docs/AMD-PIPELINE-CRASH.md). So these discards sit inside
+    // an `if` on specialization constants alone that is true only when the variant can really reject a pixel.
     bool rejected = false;
     int uvs = 0;
     int uvt = 0;
 #if HWR_EARLY_Z
     // IN-503: the road's sheen (Cs Ad + Cd) in the plain variant: without destination alpha the colour stays.
-    if (SPEC_EARLY_Z == 3u && (imageLoad(hw_frame, pixel).x >> 24) == 0u) discard;
+    if (SPEC_EARLY_Z == 3u) {
+        if ((imageLoad(hw_frame, pixel).x >> 24) == 0u) discard;
+    }
 #endif
     if (ST_TEX_ON != 0u) {
         if (ST_TEX_FST != 0u) {
@@ -672,7 +675,11 @@ void main() {
     if (SPEC_EARLY_Z == 2u) {
         const HwWrite alpha_write = hw_alpha_test_write(s.ate, s.atst, s.afail, int(s.aref), colour.a, s.format);
         rejected = rejected || !(alpha_write.rgb || alpha_write.alpha || alpha_write.depth);
-        if (rejected) discard;
+        const bool depth_can_reject = s.ztest != 0u && s.ztst >= HW_DEPTH_GEQUAL;
+        const bool alpha_can_reject = s.ate != 0u && s.atst != 1u && s.afail == 0u;  // not ALWAYS; KEEP
+        if (depth_can_reject || alpha_can_reject) {
+            if (rejected) discard;
+        }
     }
 #endif
 

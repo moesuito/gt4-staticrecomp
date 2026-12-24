@@ -1,7 +1,7 @@
 """The AMD pipeline compile crash (TASK-223, docs/AMD-PIPELINE-CRASH.md).
 
 Checks without a graphics card: the variant prober reads the renderer's files and names the fields right, and the pixel
-shader keeps ONE discard among its early rejections, the shape AMD's compiler accepts.
+shader has an early discard only in the variants that can reject a pixel, the shape AMD's compiler accepts.
 """
 
 import importlib.util
@@ -62,15 +62,19 @@ class ShaderContract(unittest.TestCase):
             self.assertEqual(declared[name], constant, field)
         self.assertEqual(declared['EARLY_Z'], probe.EARLY_Z_CONSTANT)
 
-    def test_one_discard_between_the_first_early_rejection_and_the_interlock(self):
+    def test_early_discards_exist_only_when_the_variant_can_reject(self):
+        """AMD's compiler crashes on a discard before the interlock that its optimiser proves can never happen."""
         start = self.source.index('bool rejected = false;')
         end = self.source.index('beginInvocationInterlockARB();', start)
-        code = re.sub(r'//[^\n]*', '', self.source[start:end])
-        # The road sheen's exit (SPEC_EARLY_Z 3) exists in the plain module's variants only.
-        code, sheen = re.subn(r'if \(SPEC_EARLY_Z == 3u &&[^;]*discard;', '', code)
-        self.assertEqual(sheen, 1)
-        self.assertEqual(re.findall(r'\bdiscard\b', code), ['discard'])
-        self.assertIn('if (rejected) discard;', code)
+        code = re.sub(r'\s+', ' ', re.sub(r'//[^\n]*', '', self.source[start:end]))
+        sheen = 'if (SPEC_EARLY_Z == 3u) { if ((imageLoad(hw_frame, pixel).x >> 24) == 0u) discard; }'
+        guarded = 'if (depth_can_reject || alpha_can_reject) { if (rejected) discard; }'
+        self.assertEqual(code.count(sheen), 1)
+        self.assertEqual(code.count(guarded), 1)
+        self.assertEqual(len(re.findall(r'\bdiscard\b', code)), 2)
+        # The guards are made of the variant's constants only, never of a value of the pixel.
+        self.assertIn('const bool depth_can_reject = s.ztest != 0u && s.ztst >= HW_DEPTH_GEQUAL;', code)
+        self.assertIn('const bool alpha_can_reject = s.ate != 0u && s.atst != 1u && s.afail == 0u;', code)
 
 
 if __name__ == '__main__':

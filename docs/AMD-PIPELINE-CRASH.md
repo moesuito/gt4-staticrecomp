@@ -6,18 +6,20 @@ TASK-223, 2026-12-23. Follows TASK-170 (the guard that quarantines a variant who
 
 - **Symptom.** `vkCreateGraphicsPipelines` ends the process (0xC0000005) for some specialised CoreGS 2.0 variants on AMD.
   Players see a shader prepare that starts over again and again, or a game that closes at boot.
-- **Cause (High confidence).** A bug in the optimiser of AMD's Windows shader compiler. It reads a null pointer
-  (`amdvlk64.dll+0xd37e6e`, read of address 0x78) on some specialised forms of `hw_pixel_uber.frag`, where several separate
-  `discard` exits stood in front of `beginInvocationInterlockARB`.
-- **Fix.** The early rejections only set a flag, and one `discard` acts on it. The same pixels are rejected before the
-  interlock as before. No driver change, no switch and no lost optimisation.
+- **Cause (Confirmed by a minimal repro).** A bug in the optimiser of AMD's Windows shader compiler. It reads a null pointer
+  (`amdvlk64.dll+0xd37e6e`, read of address 0x78) when a `discard` in front of `beginInvocationInterlockARB` can never happen and the
+  optimiser proves it. `if (pc.a != pc.a) discard;` before an interlock is enough (`tools/pipeline_probe/amd_repro`).
+- **Why it hit us.** The specialization constants turn a real rejection into one that never happens in some variants, for example an
+  alpha test that always writes something.
+- **Fix.** The early rejections set a flag, one `discard` acts on it, and that `discard` sits inside an `if` on specialization constants
+  that is true only when the variant can reject a pixel. The same pixels are rejected as before. No driver change and no switch.
 - **It is not intermittent (Confirmed on this PC).** The same variants crash every time. TASK-170 suspected otherwise.
 
 ## Setup
 
 Radeon RX 6600 (RDNA2, 1002:73ff), Adrenalin driver 32.0.21045.29003, Vulkan 1.4.315, Windows 11. GT4 v2.00, sources at
 9076aad0. Shaders built by the pinned glslangValidator. The interlock module passes `spirv-val --target-env vulkan1.2`; the Vulkan
-validation layer was not run.
+validation layer (SDK 1.4.341.1) reports nothing on the pipelines that crash.
 
 `tools/pipeline_probe` compiles one variant per process, with the renderer's device features, layouts and state and no pipeline
 cache, so each crash belongs to one variant. Known variants: 245 at 2x (236 that compiled and 9 the guard had quarantined).
@@ -51,7 +53,24 @@ Edited copies of the shader, `SPEC_EARLY_Z` 2:
 | **one flag and one `discard`** | **0 of 245** |
 | one flag and one `demote`, or no exit at all | 0 of 245 |
 
-The shipped fix against the old shader, on wider sets:
+These results first suggested that several `discard`s were the trigger. They are not: a single one is enough when it can never
+happen. The first version of the fix (c0462db9) had one flag and one unguarded `discard`. It cured the 245 known variants, and still
+crashed on others whose `discard` can never happen. The guard closes that.
+
+| 1,000 made-up variants (alpha and depth tests varied) | Crashes |
+| --- | --- |
+| one unguarded `discard` (c0462db9) | 273 |
+| guarded `discard` (the fix) | 0 |
+
+The minimal shader, one change at a time:
+
+| Change to `amd_repro/crash.frag` | Result |
+| --- | --- |
+| none; `pixel_interlock_unordered`; no images | crash |
+| `crash_realistic.frag` (the condition goes through a small function), with `discard` or with `demote` | crash |
+| the condition can be true; `if (false)`; the discard after the interlock; no interlock; optimiser off | compiles |
+
+The first version of the fix (one unguarded `discard`) against the old shader, on wider sets:
 
 | Set | Old | Fixed |
 | --- | --- | --- |
@@ -63,21 +82,25 @@ The shipped fix against the old shader, on wider sets:
 
 ## Checks of the fix
 
+On the final fix (guarded `discard`) unless a line says c0462db9, the first version.
+
 - **Prepare from an empty cache, first attempt, 0 quarantined:** 1x, 2x, 3x, 4x and 6x. The old build needed 20 attempts at 2x and
   left 9 quarantined.
-- **Pictures:** old and fixed builds at 2x, 0 differences in 60 frames of the start-up and menus (12,000 VBlanks) and in 120 frames
-  that include an Arcade race in New York (18,000 VBlanks).
-- **CTest:** the 63 renderer tests pass, among them the 13 that ended with this crash before. The other 266: 265 pass, 1 known skip.
-- **`tests/python/test_pipeline_probe.py`** fails if a second `discard` comes back in front of the interlock.
-- **GPU time (`gpu_busy`, ms per VBlank), the same race at 2x, 7 runs each, specialised pipelines in use:** driving 6.03 before and 5.94
+- **Pictures:** old and fixed builds at 2x, 0 differences in 120 frames that include an Arcade race in New York (18,000 VBlanks). On
+  c0462db9 also 0 differences in 60 frames of the start-up and menus (12,000 VBlanks).
+- **CTest:** 327 of 329 pass, among them the 13 that ended with this crash before; 1 known skip (q07). `python_native_contracts` fails on
+  one of its 822 tests: `vulkan_fixture.exe` takes about 41 s on this PC and the test allows 30 s. The fixture itself passes and does not
+  use the changed shader. It was faster earlier the same day; why is Unknown.
+- **`tests/python/test_pipeline_probe.py`** fails if an early `discard` loses its guard.
+- **GPU time (c0462db9; `gpu_busy`, ms per VBlank), the same race at 2x, 7 runs each, specialised pipelines in use:** driving 6.03 before and 5.94
   after; standing still 5.84 before and 5.83 after. Single runs vary by about 10% either way, so the fix has no measurable cost and no
   measurable gain in this scene. An earlier set of runs is not used: a stale prepare had both builds on the general pipeline.
 - **Not tested:** other tracks, night, rain, split screen, and play by hand in the window.
 
 ## Limits
 
-- **Unknown:** what exactly the compiler gets wrong. AMD's driver has no symbols here; the shader's shape was found by experiment, so
-  another shape could meet the same bug. The guard of TASK-170 stays for that reason.
+- **Unknown:** what exactly the compiler gets wrong inside, and whether other shapes meet the same fault. `GT4_CORE2_EARLY_OUT=0` still
+  does, and its variants have no early `discard`. The guard of TASK-170 stays for that reason.
 - **Unknown:** other cards and drivers. Only this RX 6600 was tested. The RX 6700 XT and RX 6750 XT reports look the same, but
   no crash address from them was compared.
 - `GT4_CORE2_EARLY_OUT=0` can still crash on AMD (10 of 245). It is a diagnostic switch, off by default.

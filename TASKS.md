@@ -4923,9 +4923,9 @@ dead zones and curves of the sticks and triggers. All go back to the launcher. W
 
 **Why.** On AMD cards the shader prepare ended the process again and again (TASK-170 quarantines the variants, it does not cure them).
 
-**State: fixed on `investigate/amd-pipeline-crash` (2026-12-23), in review; not in a release.** Several separate `discard`s in front of
-`beginInvocationInterlockARB` made AMD's shader optimiser read a null pointer for some variants, the same ones every time.
-`hw_pixel_uber.frag` now has one flag and one `discard`: 0 of 245 variants crash (9 before), the prepare finishes at the first attempt
-from 1x to 6x, the pictures are the same and the GPU time does not change. Tool: `tools/pipeline_probe`; test:
+**State: fixed on `investigate/amd-pipeline-crash` (2026-12-23), in review; not in a release.** A `discard` in front of
+`beginInvocationInterlockARB` that can never happen makes AMD's shader optimiser read a null pointer; some variants had one.
+`hw_pixel_uber.frag` now has it only in the variants that can reject a pixel: 0 of 245 variants crash (9 before), the prepare finishes at the first attempt
+from 1x to 6x, the pictures are the same and the GPU time does not change. Tool and minimal repro: `tools/pipeline_probe`; test:
 `tests/python/test_pipeline_probe.py`; evidence and limits: `docs/AMD-PIPELINE-CRASH.md`. Tested on one RX 6600 only. Open: a test by a
 player with another AMD card, a Spec II build, and a test in the game by hand.
